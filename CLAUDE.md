@@ -10,8 +10,34 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 コンポジットビデオ信号 (NTSC-J) を生成するゲーム機風の映像回路をシミュレーションする。色副搬送波の発振、タイミング生成、色差変調、Y/C/Sync の合成、出力段まで、すべてを **回路として定義** する。最終用途はエミュレータに組み込む実時間処理で、アナログビデオのグリッチ表現まで再現するのが理想。
 
-- 現状 (2026-11-20): 計画段階で、コードはまだない。ビルド・テスト・lint のコマンドを整備したら、このファイルに追記すること。
-- 決定事項、根拠、ロードマップは `docs/PLAN.md` にある。設計判断を変えたときは `docs/PLAN.md` も更新する。
+- 現状 (2026-11-20): Phase 1 (理想エンコーダ・理想受像機・計測器) が完了。次は Phase 2 (ネットリスト DSL、MNA、線形厳密離散化、ngspice 比較基盤)。
+- 決定事項、根拠、ロードマップ、進捗は `docs/PLAN.md` にある。設計判断を変えたときは `docs/PLAN.md` も更新する。
+
+## コマンド
+
+リポジトリ直下で、システムの Python 3.14 をそのまま使う (インストール不要。pytest の `pythonpath = ["."]` で import できる)。
+
+- テスト全体: `python -m pytest -q`
+- 1 件だけ: `python -m pytest -q "tests/test_roundtrip.py::test_bar_vectors"`
+- 往復デモ: `python -m compositesim roundtrip --pattern bars75 --timing 240p --yc comb --out out/bars75`
+  - 理想エンコーダ → 理想受像機の往復を行う。
+  - 計測値を表示し、`input.png` / `decoded.png` / `waveform.png` / `vectorscope.png` / `composite.npy` を `--out` に書き出す。
+  - `--pattern` は bars75 | bars100 | ramp | multiburst | smooth。`--image PATH` で任意の画像も使える。
+  - `out/` は git 管理外。
+
+## コードの規約 (全モジュール共通)
+
+- **時間と位相の基準** (`compositesim/timing.py`):
+  - フレーム先頭のサンプル n = 0 を、1 ライン目の同期前縁の 50% 点とする。
+  - 副搬送波の位相は、絶対サンプル番号 n から θ = 2πn/N で決める (N = samples_per_cycle)。フレーム番号は `frame_offset()` で絶対サンプル番号に換算する。
+  - 水平方向の位置は「ライン先頭 (同期前縁) からの秒」で表す。
+- **単位**: 内部は IRE、モジュール境界の信号はボルト (75 Ω 終端時、`VOLTS_PER_IRE`)。
+- **色の規約**:
+  - C = U sinθ + V cosθ。
+  - ベクトルスコープは U を 0°、V を 90° にとる。
+  - バーストは −U 軸 (180°)。
+- **480i の行の対応**: 出力画像の偶数行 = 第 1 フィールド、奇数行 = 第 2 フィールド。
+- **後のフェーズの回路モデルの評価**: 出力を同じ `IdealDecoder` と `measure` に通し、L0 (`IdealEncoder`) と比べる。
 
 ## 最優先の制約
 
