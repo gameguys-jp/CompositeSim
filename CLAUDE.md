@@ -10,20 +10,26 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 コンポジットビデオ信号 (NTSC-J) を生成するゲーム機風の映像回路をシミュレーションする。色副搬送波の発振、タイミング生成、色差変調、Y/C/Sync の合成、出力段まで、すべてを **回路として定義** する。最終用途はエミュレータに組み込む実時間処理で、アナログビデオのグリッチ表現まで再現するのが理想。
 
-- 現状 (2026-11-20): Phase 1 (理想エンコーダ・理想受像機・計測器) が完了。次は Phase 2 (ネットリスト DSL、MNA、線形厳密離散化、ngspice 比較基盤)。
+- 現状 (2026-11-21): Phase 2 (ネットリスト DSL、MNA、線形厳密離散化、ngspice 比較基盤、GPU のコスト計測) まで完了。次は Phase 3 (非線形デバイスと DK 法)。
 - 決定事項、根拠、ロードマップ、進捗は `docs/PLAN.md` にある。設計判断を変えたときは `docs/PLAN.md` も更新する。
 
 ## コマンド
 
 リポジトリ直下で、システムの Python 3.14 をそのまま使う (インストール不要。pytest の `pythonpath = ["."]` で import できる)。
 
-- テスト全体: `python -m pytest -q`
+- テスト全体: `python -m pytest -q` (ngspice との比較を含めて 15 秒ほど)
+  - ngspice との比較を除く: `python -m pytest -q -m "not ngspice"` (ngspice が見つからなければ自動でスキップ)
+  - GPU のテストは CUDA がなければスキップ
 - 1 件だけ: `python -m pytest -q "tests/test_roundtrip.py::test_bar_vectors"`
 - 往復デモ: `python -m compositesim roundtrip --pattern bars75 --timing 240p --yc comb --out out/bars75`
   - 理想エンコーダ → 理想受像機の往復を行う。
   - 計測値を表示し、`input.png` / `decoded.png` / `waveform.png` / `vectorscope.png` / `composite.npy` を `--out` に書き出す。
   - `--pattern` は bars75 | bars100 | ramp | multiburst | smooth。`--image PATH` で任意の画像も使える。
   - `out/` は git 管理外。
+- ngspice との比較: `python -m compositesim golden [--circuit chroma_bpf] [--div 64]`
+  - `compositesim/circuit/library.py` の線形ブロックを AC と過渡で比べ、誤差の表と図 (`out/golden/*_ac.png`、`*_tran.png`) を出す。
+- コスト計測: `python -m compositesim bench [--chunk 70]`
+  - 線形ブロックの 1 フィールドあたりの時間 (GPU 通常 / CUDA Graph、CPU 1 スレッド、float64 逐次) を出す。
 
 ## コードの規約 (全モジュール共通)
 
@@ -39,6 +45,19 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 - **480i の行の対応**: 出力画像の偶数行 = 第 1 フィールド、奇数行 = 第 2 フィールド。
 - **後のフェーズの回路モデルの評価**: 出力を同じ `IdealDecoder` と `measure` に通し、L0 (`IdealEncoder`) と比べる。
 
+## 回路コンパイラの規約 (`compositesim/circuit/`)
+
+- 流れ: `Circuit` (DSL) → `build_mna` (記述子形) → `to_state_space` → `ModalSystem` (ブロック・モーダル形) → `discretize(T)` → `DiscreteModal`。
+  - 一括: `compile_modal(compile_circuit(ckt), T)`。
+- 名前は大文字小文字を区別しない (内部は小文字)。素子名は SPICE の頭文字を含めずに書いてよい (`R("1", ...)` → `r1`)。
+- 独立電源 (V / I) はすべて回路の入力。入力の順番は素子を追加した順。
+- 離散時間の約束 (ZOH):
+  - u[:, k] は区間 [kT, (k+1)T) の値。y[:, k] は時刻 kT の値で、D 項には u(kT) を使う。
+  - 区間の途中のエッジは `tau[j, k]` (0 < τ < 1) で指定する。区間の最初の τT は前の値 u[:, k−1]。
+  - `simulate` の初期状態の既定は、`u_prev` (既定は電源の DC 値) での定常状態。
+- 配列の形: NumPy 参照実装は (入力数, サンプル数)、PyTorch バックエンドは (サンプル数, 入力数)。
+- 新しい線形ブロックを足したら、`library.py` の `LINEAR_BLOCKS` に登録する。テスト (MNA・離散化・チャンク並列・ngspice 比較) が自動で全ブロックに広がる。
+
 ## 最優先の制約
 
 - **CPU 負荷を最小にする**: CPU はゲーム側のエミュレーションに回したい。毎サンプルの重い処理は GPU で並列に行い、本質的に逐次的な処理 (受像機の PLL、AC 結合などの遅い状態) はライン単位 (262 ステップ/フィールド程度) の軽い計算に落とす。
@@ -53,7 +72,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 4. **非線形部**: DK 法で非線形ポートに縮約し、実行時は表や静的非線形 + 線形で表す。
 5. **発振器**: 周期定常解 (PSS) + 位相マクロモデル (PPV)。
 6. **実行時の三段構成**: 生成パス (GPU 並列) → 遅い状態パス (線レート逐次) → 受像パス (GPU 並列)。
-   - ライン / セグメント単位の並列化は、ウォームアップを重ねて計算することで成り立たせる。
+   - 線形部は、チャンク化スキャン (`backend/chunked.py`) で厳密にセグメント並列にできる (近似なし)。
+   - 非線形部のライン / セグメント単位の並列化は、ウォームアップを重ねて計算することで成り立たせる。
    - 書くコードは、シェーダへ移植しやすいように、ライン独立・固定長ループ・表引き中心の形を保つ。
 7. **正しさの階層**:
    - 最上位の正解は ngspice。
@@ -72,7 +92,9 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 - JAX は Windows ネイティブで GPU が使えないため、GPU 処理は PyTorch で行う。
 - ngspice 47 は `%LOCALAPPDATA%\Programs\ngspice\Spice64\bin\ngspice_con.exe` にあり、ユーザー PATH に追加済み。
   - バッチ実行: `ngspice_con -b file.cir`
-  - 新しいシェルでは PATH が反映されている。
+  - 新しいシェルでは PATH が反映されている。PATH が古いシェルでも、`circuit/spice.py` の `find_ngspice()` が上の場所を探す。
+  - 過渡解析の比較では reltol を 1e-7 までにする。1e-8 にすると LC フィルタで "timestep too small" で止まる。
+  - 段差の入力は区分線形 (エッジ幅 0.1 ns) で渡し、モデル側も同じ区分線形入力の厳密解 (`ModalSystem.eval_pwl`) で比べる。
 
 ## 間違えやすい規格・回路定数
 

@@ -1,4 +1,4 @@
-"""コマンドライン: python -m compositesim roundtrip ..."""
+"""コマンドライン: python -m compositesim {roundtrip | golden | bench} ..."""
 
 from __future__ import annotations
 
@@ -78,6 +78,55 @@ def cmd_roundtrip(args: argparse.Namespace) -> None:
     print(f"出力: {outdir.resolve()}")
 
 
+def cmd_golden(args: argparse.Namespace) -> None:
+    from .circuit import golden
+    from .circuit.library import LINEAR_BLOCKS
+    from .circuit.mna import compile_circuit
+    from .circuit.discretize import ModalSystem
+    from .circuit.spice import DEFAULT_TRAN_OPTIONS, find_ngspice
+
+    if find_ngspice() is None:
+        raise SystemExit("ngspice が見つかりません")
+    timing = TIMINGS[args.timing](samples_per_cycle=args.n)
+    T = 1.0 / timing.fs
+    names = list(LINEAR_BLOCKS) if args.circuit == "all" else args.circuit.split(",")
+    outdir = Path(args.out)
+    outdir.mkdir(parents=True, exist_ok=True)
+    print(f"T = {T * 1e9:.3f} ns (fs = {timing.fs / 1e6:.4f} MHz)、過渡: {args.samples} サンプル、ngspice の最大刻み T/{args.div}")
+    print(f"{'circuit':14s} {'states':>6s} {'AC max':>9s} {'TRAN max':>9s} {'TRAN rms':>9s} {'ngspice':>8s}")
+    for name in names:
+        ckt = LINEAR_BLOCKS[name]()
+        model = ModalSystem.from_state_space(compile_circuit(ckt))
+        ac = golden.compare_ac(ckt, model=model)
+        tb = np.arange(args.samples) * T
+        vals = golden.random_levels(len(ckt.input_names), args.samples, seed=args.seed)
+        t0 = time.perf_counter()
+        tr = golden.compare_transient(ckt, tb, vals, args.samples * T, T / args.div, options=DEFAULT_TRAN_OPTIONS, model=model)
+        dt = time.perf_counter() - t0
+        print(f"{name:14s} {model.n_real_states:6d} {ac.max_rel_error:9.1e} {tr.max_rel_error:9.1e} {tr.rms_rel_error:9.1e} {dt:7.2f}s")
+        golden.plot_ac(ac, outdir / f"{name}_ac.png", f"{name}: AC (ngspice vs model)")
+        golden.plot_transient(tr, outdir / f"{name}_tran.png", f"{name}: transient, ngspice tmax = T/{args.div}")
+    print(f"誤差は出力の最大振幅で正規化。図: {outdir.resolve()}")
+
+
+def cmd_bench(args: argparse.Namespace) -> None:
+    import torch
+
+    from .backend.bench import run
+
+    timing = TIMINGS[args.timing](samples_per_cycle=args.n)
+    n = timing.samples_per_frame
+    dev = torch.cuda.get_device_name() if torch.cuda.is_available() else "GPU なし"
+    print(f"{timing.name}: {n} サンプル/フィールド (fs = {timing.fs / 1e6:.4f} MHz)、チャンク長 {args.chunk}、{dev}")
+    results, total = run(n, args.chunk, 1.0 / timing.fs)
+    print(f"{'block':13s} {'in':>2s} {'out':>3s} {'states':>6s} {'flop/smp':>8s} {'ref f64':>9s} {'CPU 1thr':>9s} {'GPU':>8s} {'GPU graph':>9s} {'GPU err':>8s}")
+    for r in results:
+        print(f"{r.name:13s} {r.n_inputs:2d} {r.n_outputs:3d} {r.n_states:6d} {r.flops_per_sample:8.0f} {r.ref_ms:7.1f}ms {r.cpu1_ms:7.2f}ms "
+              f"{r.gpu_ms:6.3f}ms {r.graph_ms:7.3f}ms {r.max_rel_error:8.1e}")
+    print(f"luma_chain 以外の全ブロックを 1 つの CUDA Graph にまとめた場合: {total:.3f} ms/フィールド")
+    print("ref f64 = float64 逐次 (SciPy)、CPU 1thr = float32 チャンク並列 (PyTorch 1 スレッド)、時間はすべて 1 フィールドあたり")
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(prog="compositesim")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -92,6 +141,22 @@ def main() -> None:
     rt.add_argument("--scale", type=int, default=2, help="PNG 保存時の拡大率")
     rt.add_argument("--out", default="out/roundtrip")
     rt.set_defaults(func=cmd_roundtrip)
+
+    gd = sub.add_parser("golden", help="線形ブロックを ngspice と突き合わせる (AC と過渡)")
+    gd.add_argument("--circuit", default="all", help="all またはライブラリの回路名 (カンマ区切り)")
+    gd.add_argument("--timing", default="240p", choices=sorted(TIMINGS))
+    gd.add_argument("--n", type=int, default=8, help="fs = n × fsc")
+    gd.add_argument("--samples", type=int, default=400, help="過渡解析のサンプル数")
+    gd.add_argument("--div", type=int, default=64, help="ngspice の最大刻み = T / div")
+    gd.add_argument("--seed", type=int, default=1)
+    gd.add_argument("--out", default="out/golden")
+    gd.set_defaults(func=cmd_golden)
+
+    bn = sub.add_parser("bench", help="線形ブロックの 1 フィールドあたりの実行時間を計測する")
+    bn.add_argument("--timing", default="240p", choices=sorted(TIMINGS))
+    bn.add_argument("--n", type=int, default=8, help="fs = n × fsc")
+    bn.add_argument("--chunk", type=int, default=70, help="チャンク長 (1 フィールドのサンプル数を割り切る値)")
+    bn.set_defaults(func=cmd_bench)
     args = ap.parse_args()
     if not sys.stdout.isatty():  # パイプ / リダイレクト時は UTF-8 で出す
         sys.stdout.reconfigure(encoding="utf-8")
