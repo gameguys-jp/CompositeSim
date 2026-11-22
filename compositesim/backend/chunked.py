@@ -21,10 +21,10 @@ from ..circuit.discretize import DiscreteModal
 
 
 class ChunkedLinear:
-    def __init__(self, dm: DiscreteModal, n_samples: int, chunk: int = 70, device: str | torch.device = "cuda", dtype: torch.dtype = torch.float32):
+    def __init__(self, dm: DiscreteModal | None, n_samples: int, chunk: int = 70, device: str | torch.device = "cuda", dtype: torch.dtype = torch.float32, matrices=None):
         if n_samples % chunk:
             raise ValueError(f"サンプル数 {n_samples} がチャンク長 {chunk} で割り切れません")
-        A, B, C, D = dm.to_real()
+        A, B, C, D = dm.to_real() if matrices is None else (np.asarray(m, dtype=float) for m in matrices)
         self.dm = dm
         self.n, self.L = n_samples, chunk
         self.S = n_samples // chunk
@@ -64,6 +64,11 @@ class ChunkedLinear:
         self.P = to(P)
         self.Fpow = [to(f) for f in Fpow]
         self.flops_per_sample = 2 * (L * m * p + d * m + d * p) + 2 * d * d * n_levels * (self.S + 1) / n_samples
+
+    @classmethod
+    def from_matrices(cls, A, B, C, D, n_samples: int, chunk: int = 70, device="cuda", dtype=torch.float32) -> ChunkedLinear:
+        """実数の状態空間 x_{k+1} = A x_k + B u_k、y_k = C x_k + D u_k から作る。"""
+        return cls(None, n_samples, chunk, device, dtype, matrices=(A, B, C, D))
 
     def initial_state(self, u_dc: np.ndarray | None = None) -> torch.Tensor:
         z = self.dm.initial_state(u_dc)
@@ -108,3 +113,37 @@ class GraphRunner:
         self.x0.copy_(x0)
         self.graph.replay()
         return self.y, self.x_end
+
+
+class SegmentScan:
+    """x_{k+1} = A x_k + g_k の、各区間 (長さ seg) の先頭の状態 x_{s·seg} (s = 0..S) を並列に求める。
+
+    区間内の寄与は A の累乗との積和 (1 回の行列積)、区間をまたぐ部分は Kogge–Stone の並列プレフィックス
+    (F = A^seg)。係数 (A の累乗) は作るときに float64 で計算しておく。遅いモード (結合容量など) の軌跡を求めるのに使う。
+    """
+
+    def __init__(self, A: np.ndarray, seg: int, n_seg: int, device="cuda", dtype=torch.float32):
+        A = np.atleast_2d(np.asarray(A, dtype=float))
+        d = A.shape[0]
+        self.d, self.seg, self.S = d, seg, n_seg
+        P = [np.eye(d)]
+        for _ in range(seg):
+            P.append(A @ P[-1])
+        # W[(i, j), e] = (A^{seg−1−i})[e, j] なので E_s = g_s (seg·d) @ W
+        W = np.concatenate([P[seg - 1 - i].T for i in range(seg)], axis=0)
+        self.W = torch.as_tensor(W, dtype=dtype, device=device)
+        Fs, F, off = [], P[seg], 1
+        while off < n_seg + 1:
+            Fs.append(torch.as_tensor(F.T.copy(), dtype=dtype, device=device))
+            F, off = F @ F, off * 2
+        self.Fs = Fs
+
+    def __call__(self, g: torch.Tensor, x0: torch.Tensor) -> torch.Tensor:
+        """g: (N, d)、x0: (d,)。返り値 (S + 1, d)。"""
+        E = g[: self.S * self.seg].reshape(self.S, self.seg * self.d) @ self.W
+        w = torch.cat([x0[None, :], E], dim=0)
+        off = 1
+        for Fp in self.Fs:
+            w = torch.cat([w[:off], w[off:] + w[:-off] @ Fp], dim=0)
+            off *= 2
+        return w

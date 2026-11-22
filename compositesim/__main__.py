@@ -1,4 +1,4 @@
-"""コマンドライン: python -m compositesim {roundtrip | golden | bench} ..."""
+"""コマンドライン: python -m compositesim {roundtrip | golden | bench | dgdp} ..."""
 
 from __future__ import annotations
 
@@ -118,6 +118,9 @@ def cmd_bench(args: argparse.Namespace) -> None:
     n = timing.samples_per_frame
     dev = torch.cuda.get_device_name() if torch.cuda.is_available() else "GPU なし"
     print(f"{timing.name}: {n} サンプル/フィールド (fs = {timing.fs / 1e6:.4f} MHz)、チャンク長 {args.chunk}、{dev}")
+    if args.nonlinear:
+        _bench_nonlinear(args, timing, n)
+        return
     results, total = run(n, args.chunk, 1.0 / timing.fs)
     print(f"{'block':13s} {'in':>2s} {'out':>3s} {'states':>6s} {'flop/smp':>8s} {'ref f64':>9s} {'CPU 1thr':>9s} {'GPU':>8s} {'GPU graph':>9s} {'GPU err':>8s}")
     for r in results:
@@ -125,6 +128,65 @@ def cmd_bench(args: argparse.Namespace) -> None:
               f"{r.gpu_ms:6.3f}ms {r.graph_ms:7.3f}ms {r.max_rel_error:8.1e}")
     print(f"luma_chain 以外の全ブロックを 1 つの CUDA Graph にまとめた場合: {total:.3f} ms/フィールド")
     print("ref f64 = float64 逐次 (SciPy)、CPU 1thr = float32 チャンク並列 (PyTorch 1 スレッド)、時間はすべて 1 フィールドあたり")
+
+
+def _bench_nonlinear(args: argparse.Namespace, timing, n: int) -> None:
+    from .backend.bench import run_nonlinear
+
+    results, line_s, dgdp = run_nonlinear(n, 1.0 / timing.fs, timing.fsc, seg=args.chunk, table_oversample=args.m)
+    lines = n / timing.samples_per_line
+    print(f"DK 参照 (Newton 法、float64、CPU 1 スレッド): {line_s:.2f} s/ライン → 1 フィールド ≈ {line_s * lines:.0f} s")
+    print(f"{'block':18s} {'実行時表現':38s} {'表':>14s} {'GPU':>8s} {'GPU graph':>9s} {'誤差':>8s}  比較相手")
+    for r in results:
+        print(f"{r.name:18s} {r.form:38s} {r.table:>14s} {r.gpu_ms:6.3f}ms {r.graph_ms:7.3f}ms {r.max_rel_error:8.1e}  {r.reference}")
+    print("エミッタフォロワの DG / DP (変調階段波 1 ライン):")
+    for name, d in dgdp.items():
+        print(f"  {name:22s} DG {d.dg_pp:.4f} %p-p   DP {d.dp_pp:.4f}°p-p")
+    print("時間はすべて 1 フィールドあたり。誤差は出力の振れ幅で正規化")
+
+
+def cmd_dgdp(args: argparse.Namespace) -> None:
+    """出力段 (エミッタフォロワ) の DG / DP を、ngspice と各表現で測る。"""
+    from .circuit.dk_table import build_table, probe_ports, simulate_table
+    from .circuit.golden import compare_transient_sampled
+    from .circuit.library import emitter_follower
+    from .circuit.nonlinear import NonlinearCircuit
+    from .circuit.spice import find_ngspice
+    from .measure import measure_dgdp, modulated_staircase
+    from .timing import VOLTS_PER_IRE
+
+    timing = TIMINGS["240p"](samples_per_cycle=args.n)
+    T = 1.0 / timing.fs
+    line = modulated_staircase(timing.fsc, spc=args.n)
+    vin = args.bias + line.ire * 2 * VOLTS_PER_IRE / 0.95  # 出力段の利得 (約 0.95) と 75 Ω の分圧 (1/2) を見込む
+    u = np.vstack([vin, np.full(len(vin), 5.0)])
+    ckt = emitter_follower(v_bias=args.bias)
+    dk = NonlinearCircuit(ckt).linearize()
+    rows = {}
+    if find_ngspice() is not None:
+        r = compare_transient_sampled(ckt, u, T, {"vin": "foh"}, 1, tmax=T / 64, model=dk.discretize(T, {"vin": "foh"}, 1))
+        rows["ngspice (T/64)"] = measure_dgdp(r.y_spice[0], line)
+    for M in (1, 4):
+        dd = dk.discretize(T, {"vin": "foh"}, M)
+        y, _ = dd.simulate(u, u_prev=u[:, 0])
+        rows[f"DK M={M}"] = measure_dgdp(y[0], line)
+    dd = dk.discretize(T, {"vin": "foh"}, 1)
+    tab = build_table(dd, probe_ports(dd, u, u_prev=u[:, 0]))
+    y, oor = simulate_table(dd, tab, u, u_prev=u[:, 0])
+    rows[f"R3 表 {tab.shape[0]}×{tab.shape[1]}"] = measure_dgdp(y[0], line)
+    try:
+        from .backend.dk_runtime import R2Model
+
+        r2 = R2Model.build(dd, "vin", vin.min() - 0.2, vin.max() + 0.2)
+        rows["R2 (静特性 + 線形)"] = measure_dgdp(r2.simulate(u)[0], line)
+    except ImportError:  # PyTorch / Triton がない
+        pass
+    levels = " ".join(f"{lv:7.0f}" for lv in line.levels)
+    print(f"変調階段波 (輝度 {levels} IRE、副搬送波 40 IRE p-p)、ベース電位 {args.bias} V")
+    print(f"{'':22s} {'DG p-p':>8s} {'DP p-p':>8s}   DP [deg] (段ごと)")
+    for name, d in rows.items():
+        steps = " ".join(f"{v:+7.4f}" for v in d.dp_deg)
+        print(f"{name:22s} {d.dg_pp:7.4f}% {d.dp_pp:7.4f}°   {steps}")
 
 
 def main() -> None:
@@ -156,7 +218,14 @@ def main() -> None:
     bn.add_argument("--timing", default="240p", choices=sorted(TIMINGS))
     bn.add_argument("--n", type=int, default=8, help="fs = n × fsc")
     bn.add_argument("--chunk", type=int, default=70, help="チャンク長 (1 フィールドのサンプル数を割り切る値)")
+    bn.add_argument("--nonlinear", action="store_true", help="非線形ブロック (出力段、平衡変調器) の実行時表現を計測する")
+    bn.add_argument("--m", type=int, default=4, help="平衡変調器の表を作る DK 参照のオーバーサンプリング")
     bn.set_defaults(func=cmd_bench)
+
+    dg = sub.add_parser("dgdp", help="出力段 (エミッタフォロワ) の DG / DP を ngspice と各表現で測る")
+    dg.add_argument("--n", type=int, default=8, help="fs = n × fsc")
+    dg.add_argument("--bias", type=float, default=2.0, help="ブランキング時のベース電位 [V]")
+    dg.set_defaults(func=cmd_dgdp)
     args = ap.parse_args()
     if not sys.stdout.isatty():  # パイプ / リダイレクト時は UTF-8 で出す
         sys.stdout.reconfigure(encoding="utf-8")

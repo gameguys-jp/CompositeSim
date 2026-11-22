@@ -1,6 +1,8 @@
-"""Ref-1 の線形ブロック (教科書的な定数)。
+"""Ref-1 のブロック (教科書的な定数)。
 
-どれも入力 = 独立電圧源 (理想的な前段出力)、出力 = ノード電圧。
+どれも入力 = 独立電圧源 (理想的な前段出力や電源)、出力 = ノード電圧。
+- `LINEAR_BLOCKS`: 線形ブロック (Phase 2)
+- `NONLINEAR_BLOCKS`: 非線形デバイスを含むブロック (Phase 3)。トランジスタは 2N3904 (公開の SPICE モデル)。
 """
 
 from __future__ import annotations
@@ -100,4 +102,98 @@ LINEAR_BLOCKS = {
     "y_delay_line": y_delay_line,
     "rgb_matrix": rgb_matrix,
     "output_stage": output_stage,
+}
+
+
+# ---- 非線形ブロック (Phase 3) --------------------------------------------------------------------------------
+
+# 2N3904 (Fairchild の公開モデル)。温度係数 (XTI、EG、XTB) は TNOM で使わないので省く。
+Q2N3904 = dict(
+    IS=6.734e-15, BF=416.4, BR=0.7371, VAF=74.03, IKF=66.78e-3, ISE=6.734e-15, NE=1.259, ISC=0.0, NC=2.0,
+    RB=10.0, RC=1.0, CJE=4.493e-12, VJE=0.75, MJE=0.2593, CJC=3.638e-12, VJC=0.75, MJC=0.3085, FC=0.5,
+    TF=301.2e-12, XTF=2.0, VTF=4.0, ITF=0.4, TR=239.5e-9,
+)  # fmt: skip
+# 1N4148 (降伏 BV は使わない)
+D1N4148 = dict(IS=4.352e-9, N=1.906, RS=0.6458, CJO=0.7048e-12, VJ=0.869, M=0.03, FC=0.5, TT=3.48e-9)
+
+
+def diode_clipper(r=1e3, c_load=10e-12) -> Circuit:
+    """逆並列ダイオードの振幅制限 (ダイオードの式と電荷の確認用)。"""
+    ckt = Circuit("diode_clipper")
+    ckt.model("d1n4148", "d", **D1N4148)
+    ckt.V("in", "in", "0").R("1", "in", "a", r)
+    ckt.D("1", "a", "0", "d1n4148").D("2", "0", "a", "d1n4148").C("l", "a", "0", c_load)
+    ckt.output("out", "a")
+    return ckt
+
+
+def emitter_follower(
+    v_bias: float = 2.0,
+    r_src: float = 470.0,
+    r_e: float = 100.0,
+    vcc: float = 5.0,
+    r_s: float = 75.0,
+    c_couple: float = 220e-6,
+    r_load: float = 75.0,
+    c_load: float = 20e-12,
+) -> Circuit:
+    """出力段: エミッタフォロワ + 75 Ω の送り端抵抗 + 結合コンデンサ + 75 Ω 終端 (受像機の入力容量つき)。
+
+    入力 `vin` はベースを駆動する前段 (加算回路) の出力 (内部抵抗 `r_src`)。`vcc` は電源 (入力として扱う)。
+    DG/DP の主な原因: エミッタ電流で変わる re と、拡散容量・接合容量。
+    """
+    ckt = Circuit("emitter_follower")
+    ckt.model("q2n3904", "npn", **Q2N3904)
+    ckt.V("in", "in", "0", v_bias).V("cc", "vcc", "0", vcc)
+    ckt.R("src", "in", "b", r_src)
+    ckt.Q("1", "vcc", "b", "e", "q2n3904")
+    ckt.R("e", "e", "0", r_e)
+    ckt.R("s", "e", "a", r_s).C("c", "a", "out", c_couple)
+    ckt.R("load", "out", "0", r_load).C("load", "out", "0", c_load)
+    ckt.output("out", "out")
+    return ckt
+
+
+def gilbert_modulator(
+    v_sig_bias: float = 1.6,
+    v_car_bias: float = 3.2,
+    vcc: float = 5.0,
+    r_e: float = 470.0,
+    r_tail: float = 680.0,
+    r_load: float = 1e3,
+    c_load: float = 5e-12,
+    r_car: float = 15e3,
+    r_bias: float = 470.0,
+) -> Circuit:
+    """BJT ギルバートセルの平衡変調器 (二重平衡)。
+
+    - 下段 (Q1, Q2): 信号 (色差) の差動対。エミッタ抵抗 `r_e` で直線性を上げ、`r_tail` で電流を決める。
+      `vsig` は Q1 のベース電圧 (Q2 は `v_sig_bias` に固定)。
+    - 上段 (Q3〜Q6): キャリアで切り替える。`vcarp` / `vcarn` は相補のロジック出力 (0 / 5 V) で、
+      `r_car` と `r_bias` の分圧で ±0.15 V 程度にして上段のベースに入れる (ベース容量でエッジが丸まる)。
+    - 出力 `out` = コレクタ負荷の差動電圧 (op − on)。
+    """
+    ckt = Circuit("gilbert_modulator")
+    ckt.model("q2n3904", "npn", **Q2N3904)
+    ckt.V("sig", "sig", "0", v_sig_bias).V("carp", "carp", "0", 0.0).V("carn", "carn", "0", vcc)
+    ckt.V("cc", "vcc", "0", vcc).V("sb", "sb", "0", v_sig_bias).V("cb", "cb", "0", v_car_bias)
+    # 上段のベース: 分圧 (ロジック出力 → r_car → ベース ← r_bias ← バイアス)
+    ckt.R("cp1", "carp", "up", r_car).R("cp2", "up", "cb", r_bias)
+    ckt.R("cn1", "carn", "un", r_car).R("cn2", "un", "cb", r_bias)
+    # 下段の差動対
+    ckt.Q("1", "x1", "sig", "e1", "q2n3904").Q("2", "x2", "sb", "e2", "q2n3904")
+    ckt.R("e1", "e1", "t", r_e).R("e2", "e2", "t", r_e).R("t", "t", "0", r_tail)
+    # 上段 (二重平衡): x1 → (Q3: op, Q4: on)、x2 → (Q5: on, Q6: op)
+    ckt.Q("3", "op", "up", "x1", "q2n3904").Q("4", "on", "un", "x1", "q2n3904")
+    ckt.Q("5", "on", "up", "x2", "q2n3904").Q("6", "op", "un", "x2", "q2n3904")
+    ckt.R("lp", "vcc", "op", r_load).C("lp", "op", "0", c_load)
+    ckt.R("ln", "vcc", "on", r_load).C("ln", "on", "0", c_load)
+    ckt.output("out", "op", "on")
+    return ckt
+
+
+NONLINEAR_BLOCKS = {
+    "diode_clipper": diode_clipper,
+    "emitter_follower": emitter_follower,
+    "gilbert_modulator": gilbert_modulator,
 }

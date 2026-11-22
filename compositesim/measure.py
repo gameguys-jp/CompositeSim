@@ -168,3 +168,97 @@ def plot_vectorscope(
     Path(path).parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(path)
     plt.close(fig)
+
+
+# ---- DG / DP (微分利得・微分位相) -------------------------------------------------------------------------------
+
+
+@dataclass
+class StaircaseLine:
+    """変調階段波 (DG / DP の試験信号) の 1 ライン。"""
+
+    ire: np.ndarray  # (サンプル数,) 先頭に `lead` サンプルのブランキングを付けた波形 [IRE]
+    windows: list[tuple[int, int]]  # 各段の計測区間 [k0, k1) (8 サンプルの整数倍、副搬送波の位相は 2πk/spc)
+    levels: np.ndarray  # 各段の輝度 [IRE]
+    spc: int
+
+
+def modulated_staircase(
+    fsc: float,
+    spc: int = 8,
+    levels: tuple[float, ...] = (0.0, 20.0, 40.0, 60.0, 80.0, 100.0),
+    chroma_ire_pp: float = 40.0,
+    lead: int = 64,
+    chroma_phase_deg: float = 0.0,
+) -> StaircaseLine:
+    """変調階段波: 同期・バーストのあとに、輝度の階段と一定振幅の副搬送波を重ねる (1 ライン = 227.5 周期)。
+
+    輝度の段のエッジは 250 ns、副搬送波の包絡線は 300 ns のレイズドコサイン。
+    """
+    from .dsp import soft_window
+
+    fs = spc * fsc
+    n_line = int(round(spc * 227.5))
+    n = lead + n_line
+    k = np.arange(n)
+    t = (k - lead) / fs  # ライン先頭 (同期前縁) からの時間
+    x = np.zeros(n)
+    x += -40.0 * soft_window(t, 0.0, 4.7e-6, 140e-9)
+    theta = 2 * np.pi * k / spc
+    b0 = 19 / fsc
+    x += 20.0 * soft_window(t, b0, b0 + 9 / fsc, 300e-9) * np.sin(theta + np.pi)  # バースト (180°)
+    t_act0, t_act1 = 10.9e-6, 61.4e-6
+    w = (t_act1 - t_act0) / len(levels)
+    windows = []
+    for i, lv in enumerate(levels):
+        s0, s1 = t_act0 + i * w, t_act0 + (i + 1) * w
+        if lv:
+            x += lv * soft_window(t, s0, s1 if i < len(levels) - 1 else t_act1, 250e-9)
+        c0, c1 = s0 + 0.2 * w, s1 - 0.2 * w
+        k0 = lead + int(np.ceil(c0 * fs / spc)) * spc
+        k1 = lead + int(np.floor(c1 * fs / spc)) * spc
+        windows.append((k0, k1))
+    x += chroma_ire_pp / 2 * soft_window(t, t_act0 + 0.3e-6, t_act1 - 0.3e-6, 300e-9) * np.sin(theta + np.deg2rad(chroma_phase_deg))
+    return StaircaseLine(x, windows, np.array(levels, dtype=float), spc)
+
+
+@dataclass
+class DgDp:
+    amplitude: np.ndarray  # 各段の副搬送波の振幅 (信号の単位)
+    phase_deg: np.ndarray  # 各段の副搬送波の位相 [°]
+    levels: np.ndarray
+
+    @property
+    def dg_percent(self) -> np.ndarray:
+        """最初の段 (ブランキング) に対する振幅の変化 [%]。"""
+        return (self.amplitude / self.amplitude[0] - 1.0) * 100.0
+
+    @property
+    def dp_deg(self) -> np.ndarray:
+        """最初の段に対する位相の変化 [°]。"""
+        d = self.phase_deg - self.phase_deg[0]
+        return (d + 180.0) % 360.0 - 180.0
+
+    @property
+    def dg_pp(self) -> float:
+        """DG (p-p) [%]: 振幅の最大と最小の差を最大で割ったもの。"""
+        return float((self.amplitude.max() - self.amplitude.min()) / self.amplitude.max() * 100.0)
+
+    @property
+    def dp_pp(self) -> float:
+        return float(self.dp_deg.max() - self.dp_deg.min())
+
+
+def measure_dgdp(y: np.ndarray, line: StaircaseLine) -> DgDp:
+    """各段の計測区間で副搬送波を同期検波し、振幅と位相を求める (位相の基準は θ = 2πk/spc)。"""
+    y = np.asarray(y, dtype=float)
+    amp, ph = [], []
+    for k0, k1 in line.windows:
+        k = np.arange(k0, k1)
+        seg = y[k0:k1] - y[k0:k1].mean()
+        th = 2 * np.pi * k / line.spc
+        s = 2 * np.mean(seg * np.sin(th))
+        c = 2 * np.mean(seg * np.cos(th))
+        amp.append(np.hypot(s, c))
+        ph.append(np.degrees(np.arctan2(c, s)))
+    return DgDp(np.array(amp), np.array(ph), line.levels)

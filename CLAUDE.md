@@ -10,14 +10,14 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 コンポジットビデオ信号 (NTSC-J) を生成するゲーム機風の映像回路をシミュレーションする。色副搬送波の発振、タイミング生成、色差変調、Y/C/Sync の合成、出力段まで、すべてを **回路として定義** する。最終用途はエミュレータに組み込む実時間処理で、アナログビデオのグリッチ表現まで再現するのが理想。
 
-- 現状 (2026-11-21): Phase 2 (ネットリスト DSL、MNA、線形厳密離散化、ngspice 比較基盤、GPU のコスト計測) まで完了。次は Phase 3 (非線形デバイスと DK 法)。
+- 現状 (2026-11-22): Phase 3 (非線形デバイス、DK 法、R2 / R3 の実行時表現と GPU のコスト計測) まで完了。次は Phase 4 (発振器、デジタル部、Ref-1 生成側の完成)。
 - 決定事項、根拠、ロードマップ、進捗は `docs/PLAN.md` にある。設計判断を変えたときは `docs/PLAN.md` も更新する。
 
 ## コマンド
 
 リポジトリ直下で、システムの Python 3.14 をそのまま使う (インストール不要。pytest の `pythonpath = ["."]` で import できる)。
 
-- テスト全体: `python -m pytest -q` (ngspice との比較を含めて 15 秒ほど)
+- テスト全体: `python -m pytest -q` (ngspice との比較を含めて 80 秒ほど。非線形の参照シミュレーションが重い)
   - ngspice との比較を除く: `python -m pytest -q -m "not ngspice"` (ngspice が見つからなければ自動でスキップ)
   - GPU のテストは CUDA がなければスキップ
 - 1 件だけ: `python -m pytest -q "tests/test_roundtrip.py::test_bar_vectors"`
@@ -30,6 +30,9 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   - `compositesim/circuit/library.py` の線形ブロックを AC と過渡で比べ、誤差の表と図 (`out/golden/*_ac.png`、`*_tran.png`) を出す。
 - コスト計測: `python -m compositesim bench [--chunk 70]`
   - 線形ブロックの 1 フィールドあたりの時間 (GPU 通常 / CUDA Graph、CPU 1 スレッド、float64 逐次) を出す。
+  - `--nonlinear`: 出力段 (R3 / R2) と変調器 (位相別の表) の時間と誤差、DG / DP。表の作成を含めて 1 分ほど。
+- DG / DP: `python -m compositesim dgdp`
+  - 出力段に変調階段波を通し、ngspice・DK 参照 (M = 1, 4)・R3 の表・R2 の DG / DP を段ごとに出す。
 
 ## コードの規約 (全モジュール共通)
 
@@ -57,6 +60,23 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   - `simulate` の初期状態の既定は、`u_prev` (既定は電源の DC 値) での定常状態。
 - 配列の形: NumPy 参照実装は (入力数, サンプル数)、PyTorch バックエンドは (サンプル数, 入力数)。
 - 新しい線形ブロックを足したら、`library.py` の `LINEAR_BLOCKS` に登録する。テスト (MNA・離散化・チャンク並列・ngspice 比較) が自動で全ブロックに広がる。
+
+## 非線形回路の規約 (`circuit/devices.py`、`nonlinear.py`、`dk_table.py`、`phase_table.py`)
+
+- 流れ: `NonlinearCircuit(ckt)` → `.dc()` (動作点) → `.linearize()` (`DKModel`) → `.discretize(T, hold, oversample=M)` (`DiscreteDK`) → `.simulate(u, u_prev=…)`。
+  - D / Q 素子を含む回路を `compile_circuit` に渡すとエラーになる。
+  - `hold` は入力名 → "zoh" / "foh"。既定は ZOH。なめらかな信号 (映像) は "foh" (サンプル間を直線) にする。入力名は電源の素子名 (`V("in", …)` なら "vin")。
+  - `simulate` の y は絶対値。初期状態の既定は u_prev の一定入力での直流の動作点 (キャリアなどは定常になっていない)。
+  - DK の参照は毎サンプル Newton 法で、1 ラインに数秒かかる (オフラインと検証専用)。
+- デバイスの式は ngspice と同じにする。式を変えたら `test_golden_nonlinear.py` のデバイス単体の比較 (reltol=1e-10 の DC スイープ) で確かめる。
+  - 寄生抵抗 (RB / RC / RE / RS) は内部節点 `"{素子名}#b"` などに展開される。
+- 実行時の表現 (Newton 法を使わない) は 3 種類:
+  - R3 (ポートが 2 次元まで): `build_table(dk, probe_ports(dk, 代表入力))` → `simulate_table` (float64 参照) / `R3Gpu` (M = 1 のみ)。
+  - R2 (ハマースタイン形): `R2Model.build` → `R2Gpu`。DP は出ない。
+  - 位相別の表 (格子に同期したキャリアで切り替わる回路): `build_phase_table(dk, drive, s_lo, s_hi)` → `PhaseTable` / `PhaseTableGpu`。
+    `drive(s, k)` が信号とサンプル番号から全入力を作る。表の位相は k mod 8。
+- 変調器 (ギルバートセル) はスイッチングで硬く、DK 参照に M = 16 以上が要る。信号が約 1.1 V を下回ると遮断して周期定常にならない。
+- 過渡の比較は `golden.compare_transient_sampled` (格子点で比べる)。出力段の ngspice の誤差の床は 1.3e-5 程度。
 
 ## 最優先の制約
 

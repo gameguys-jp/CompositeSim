@@ -40,10 +40,16 @@ def default_systems() -> dict[str, StateSpace]:
     return out
 
 
-def _cuda_time(fn, reps: int) -> float:
+def _cuda_time(fn, reps: int, warm_s: float = 0.1) -> float:
+    """fn 1 回あたりの GPU 時間 [ms]。GPU が省電力のクロックから上がるまで、先に warm_s 秒ほど回しておく。"""
     start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
-    fn()
-    torch.cuda.synchronize()
+    t0 = time.perf_counter()
+    while True:
+        for _ in range(3):
+            fn()
+        torch.cuda.synchronize()
+        if time.perf_counter() - t0 > warm_s:
+            break
     start.record()
     for _ in range(reps):
         fn()
@@ -119,3 +125,117 @@ def run(n: int, chunk: int, T: float) -> tuple[list[BenchResult], float]:
         blocks = {k: v for k, v in dms.items() if k != "luma_chain"}  # まとめた例は二重に数えない
         total = bench_all_in_one_graph(blocks, n, chunk)
     return results, total
+
+
+# ---- 非線形ブロック (Phase 3) ----------------------------------------------------------------------------------
+
+
+@dataclass
+class NonlinearBenchResult:
+    name: str
+    form: str  # 実行時表現
+    table: str  # 表の大きさ
+    gpu_ms: float  # 1 フィールドあたり (GPU、通常の起動)
+    graph_ms: float  # 同 (CUDA Graph)
+    max_rel_error: float  # 参照 (float64) との差 (出力の振れ幅で正規化)
+    reference: str  # 何と比べたか
+
+
+def capture_graph(fn, warmup: int = 3) -> torch.cuda.CUDAGraph:
+    """引数なしの fn を CUDA Graph にまとめる (入出力のテンソルは fn が閉じ込めている前提)。"""
+    s = torch.cuda.Stream()
+    s.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(s):
+        for _ in range(warmup):
+            fn()
+    torch.cuda.current_stream().wait_stream(s)
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        fn()
+    return g
+
+
+def gilbert_drive(s: np.ndarray, k: np.ndarray) -> np.ndarray:
+    """`gilbert_modulator` の入力: 信号 s と、格子に同期した方形波キャリア (周期 8 サンプル、相補の 0 / 5 V)。"""
+    car = np.where((k % 8) < 4, 5.0, 0.0)
+    u = np.empty((s.shape[0], 6, s.shape[1]))
+    u[:, 0], u[:, 1], u[:, 2], u[:, 3], u[:, 4], u[:, 5] = s, car, 5.0 - car, 5.0, 1.6, 3.2
+    return u
+
+
+def run_nonlinear(n: int, T: float, fsc: float, seg: int = 70, table_oversample: int = 4, reps: int = 30, log=print):
+    """出力段 (エミッタフォロワ) と平衡変調器 (ギルバートセル) の実行時表現のコストと誤差。
+
+    返り値: (結果のリスト, DK 参照 (Newton 法、float64) の 1 ラインあたりの時間 [s], 測った DG / DP の辞書)。
+    """
+    from ..circuit.dk_table import build_table, probe_ports, simulate_table
+    from ..circuit.library import emitter_follower, gilbert_modulator
+    from ..circuit.nonlinear import NonlinearCircuit
+    from ..circuit.phase_table import build_phase_table, validate_phase_table
+    from ..measure import measure_dgdp, modulated_staircase
+    from ..timing import VOLTS_PER_IRE
+    from .dk_runtime import PhaseTableGpu, R2Gpu, R2Model, R3Gpu
+
+    results = []
+    dev = "cuda"
+    f32 = lambda a: torch.as_tensor(np.ascontiguousarray(a), dtype=torch.float32, device=dev)  # noqa: E731
+
+    # ---- エミッタフォロワ: 1 フィールド = 変調階段波のラインの繰り返し ----
+    line = modulated_staircase(fsc, lead=0)
+    vin_line = 2.0 + line.ire * 2 * VOLTS_PER_IRE / 0.95
+    u_line = np.vstack([vin_line, np.full(len(vin_line), 5.0)])
+    u = np.vstack([np.resize(vin_line, n), np.full(n, 5.0)])
+    dd = NonlinearCircuit(emitter_follower()).linearize().discretize(T, {"vin": "foh"}, 1)
+    # どの表現も、ブランキング (= 動作点) の一定入力での定常状態から始める (結合容量の初期値をそろえる)
+    u0 = dd.model.op.u
+    log("エミッタフォロワ: DK 参照 (Newton 法) で 1 ライン …")
+    t0 = time.perf_counter()
+    y_newton, _ = dd.simulate(u_line, u_prev=u0)
+    line_s = time.perf_counter() - t0
+    tab = build_table(dd, probe_ports(dd, u_line, u_prev=u0))
+    y_tab, _ = simulate_table(dd, tab, u_line, u_prev=u0)
+    sc = np.abs(y_newton - y_newton.mean()).max()
+    dgdp = {"DK (Newton, float64)": measure_dgdp(y_newton[0], line), "R3 表 (float64)": measure_dgdp(y_tab[0], line)}
+    ut = f32(u.T)
+    nl = len(vin_line)
+
+    r3 = R3Gpu(dd, tab, n, seg=seg, warm=8)
+    st = r3.initial_state(u0)
+    y3, _ = r3(ut, st)
+    y3_line = y3[:nl].cpu().numpy().T
+    dgdp["R3 GPU (float32)"] = measure_dgdp(y3_line[0], line)
+    g = capture_graph(lambda: r3(ut, st))
+    results.append(NonlinearBenchResult(
+        "emitter_follower", f"R3 (DK + 表、区間 {seg} + ウォームアップ 8、2 回)", f"{tab.shape[0]}×{tab.shape[1]}×{tab.coef.shape[-1]}",
+        _cuda_time(lambda: r3(ut, st), reps), _cuda_time(g.replay, reps * 4),
+        float(np.abs(y3_line - y_newton).max() / sc), "DK (Newton)",
+    ))  # fmt: skip
+
+    r2 = R2Model.build(dd, "vin", vin_line.min() - 0.2, vin_line.max() + 0.2)
+    g2 = R2Gpu(r2, n, chunk=seg)
+    y2, _ = g2(ut)
+    y2_line = y2[:nl].cpu().numpy().T
+    dgdp["R2 GPU (float32)"] = measure_dgdp(y2_line[0], line)
+    gg2 = capture_graph(lambda: g2(ut))
+    results.append(NonlinearBenchResult(
+        "emitter_follower", "R2 (静特性の表 + 線形)", f"{len(r2.coef)}",
+        _cuda_time(lambda: g2(ut), reps), _cuda_time(gg2.replay, reps * 4),
+        float(np.abs(y2_line - y_newton).max() / sc), "DK (Newton)",
+    ))  # fmt: skip
+
+    # ---- 平衡変調器: 画素のような段差の信号 ----
+    log(f"平衡変調器: 位相別の表を作成 (DK、M = {table_oversample}) …")
+    dg = NonlinearCircuit(gilbert_modulator()).linearize().discretize(T, {"vsig": "foh"}, table_oversample)
+    pt = build_phase_table(dg, gilbert_drive, 1.3, 1.9, memory=3, n_s=33)
+    rng = np.random.default_rng(1)
+    s_test = np.repeat(1.6 + 0.25 * (2 * rng.random(97) - 1), 5)[:480]
+    err, _, _ = validate_phase_table(pt, dg, gilbert_drive, s_test, 0)
+    s_field = f32(np.resize(s_test, n))
+    pg = PhaseTableGpu(pt)
+    gp = capture_graph(lambda: pg(s_field, 0, 1.6))
+    results.append(NonlinearBenchResult(
+        "gilbert_modulator", "R2 (位相別の表、2 次元 + 記憶 3)", f"8×{pt.memory}×{pt.n_s}×{pt.n_s}",
+        _cuda_time(lambda: pg(s_field, 0, 1.6), reps), _cuda_time(gp.replay, reps * 4),
+        float(err), f"DK (Newton, M = {table_oversample})",
+    ))  # fmt: skip
+    return results, line_s, dgdp

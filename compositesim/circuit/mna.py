@@ -193,6 +193,10 @@ def build_mna(circuit: Circuit) -> Descriptor:
                 G[nd[2], j] += 1.0  # 出力電流 (自由変数) が出力ノードから流れ出る
                 add(G, j, nd[0], 1.0)  # v(+) - v(-) = 0
                 add(G, j, nd[1], -1.0)
+            case "d" | "q":
+                raise CircuitError(f"{el.name}: 非線形デバイスを含む回路は nonlinear.compile_nonlinear でコンパイルしてください")
+            case _:
+                raise CircuitError(f"{el.name}: 未対応の素子です")
 
     Cy = np.zeros((len(circuit.outputs), n))
     for r, o in enumerate(circuit.outputs):

@@ -10,6 +10,7 @@
 - ノード名・素子名は大文字小文字を区別しない (SPICE と同じ。内部では小文字にする)。
 - 素子名は SPICE の頭文字を含めずに書いてもよい ("1" → R なら "r1")。
 - 独立電源 (V / I) はすべて回路の入力になる。`dc` はシミュレーション時に入力を与えないときの既定値。
+- 非線形デバイス (ダイオード D、BJT Q) は `model()` で定義したモデル名を参照する。
 """
 
 from __future__ import annotations
@@ -17,6 +18,8 @@ from __future__ import annotations
 import math
 import re
 from dataclasses import dataclass, field
+
+from .devices import DeviceModel, make_model, model_to_spice
 
 GROUND_NAMES = frozenset({"0", "gnd"})
 
@@ -62,11 +65,11 @@ def _norm(name: str) -> str:
 
 @dataclass(frozen=True)
 class Element:
-    kind: str  # SPICE の頭文字 (r c l v i e g f h k) または "opamp"
+    kind: str  # SPICE の頭文字 (r c l v i e g f h k d q) または "opamp"
     name: str  # 頭文字を含む完全な名前 (小文字)
     nodes: tuple[str, ...]
     value: float = 0.0
-    ref: tuple[str, ...] = ()  # F/H の制御電源、K の結合インダクタ
+    ref: tuple[str, ...] = ()  # F/H の制御電源、K の結合インダクタ、D/Q のモデル名
 
 
 @dataclass(frozen=True)
@@ -81,6 +84,7 @@ class Circuit:
     title: str = "circuit"
     elements: list[Element] = field(default_factory=list)
     outputs: list[Output] = field(default_factory=list)
+    models: dict[str, DeviceModel] = field(default_factory=dict)
     _names: dict[str, Element] = field(default_factory=dict, repr=False)
 
     # ---- 素子 ------------------------------------------------------------
@@ -146,6 +150,37 @@ class Circuit:
         """理想オペアンプ (ナレータ・ノレータ対)。v(inp) = v(inn)、入力電流 0、出力電流は任意。"""
         return self._add("opamp", name, (inp, inn, out))
 
+    # ---- 非線形デバイス ----------------------------------------------------
+    def model(self, name: str, kind: str, **params) -> Circuit:
+        """デバイスモデルを定義する。kind は "d" / "npn" / "pnp"。パラメータは SPICE の名前 (IS=…, BF=… など)。"""
+        n = _norm(name)
+        m = make_model(kind, **params)
+        if n in self.models and self.models[n] != m:
+            raise ValueError(f"モデル名が重複しています: {n}")
+        self.models[n] = m
+        return self
+
+    def _device(self, kind, name, nodes, model):
+        mn = _norm(model)
+        if mn not in self.models:
+            raise ValueError(f"{kind}{name}: モデル {mn} が定義されていません (Circuit.model で定義してください)")
+        want = "d" if kind == "d" else "q"
+        if self.models[mn].kind != want:
+            raise ValueError(f"{kind}{name}: モデル {mn} の種類が合いません")
+        return self._add(kind, name, nodes, 1.0, ref=(mn,))
+
+    def D(self, name: str, a: str, k: str, model: str) -> Circuit:
+        """ダイオード (アノード a、カソード k)。"""
+        return self._device("d", name, (a, k), model)
+
+    def Q(self, name: str, c: str, b: str, e: str, model: str) -> Circuit:
+        """バイポーラトランジスタ (コレクタ c、ベース b、エミッタ e)。"""
+        return self._device("q", name, (c, b, e), model)
+
+    @property
+    def devices(self) -> list[Element]:
+        return [el for el in self.elements if el.kind in ("d", "q")]
+
     # ---- 出力 ------------------------------------------------------------
     def output(self, name: str, p: str, n: str = "0") -> Circuit:
         """ノード間電圧 v(p) − v(n) を出力にする。"""
@@ -175,10 +210,15 @@ class Circuit:
         def ename(el_name):
             return f"{el_name[0]}{p}_{el_name[1:]}"  # 頭文字 (素子の種類) は残す
 
+        for name, m in sub.models.items():
+            if name in self.models and self.models[name] != m:
+                raise ValueError(f"モデル名が重複しています: {name}")
+            self.models[name] = m
         for el in sub.elements:
             if el.kind in ("v", "i") and not keep_inputs:
                 continue
-            new = Element(el.kind, ename(el.name), tuple(node(x) for x in el.nodes), el.value, tuple(ename(r) for r in el.ref))
+            ref = el.ref if el.kind in ("d", "q") else tuple(ename(r) for r in el.ref)  # モデル名は共通
+            new = Element(el.kind, ename(el.name), tuple(node(x) for x in el.nodes), el.value, ref)
             if new.name in self._names:
                 raise ValueError(f"素子名が重複しています: {new.name}")
             self.elements.append(new)
@@ -236,6 +276,10 @@ class Circuit:
                     lines.append(f"{el.name} {el.ref[0]} {el.ref[1]} {format_value(el.value)}")
                 case "opamp":
                     lines.append(f"e{el.name} {n[2]} 0 {n[0]} {n[1]} {format_value(opamp_gain)}")
+                case "d" | "q":
+                    lines.append(f"{el.name} {' '.join(n)} {el.ref[0]}")
+        for name in sorted({el.ref[0] for el in self.devices}):
+            lines.append(model_to_spice(name, self.models[name]))
         if options:
             lines.append(options)
         if analysis:
@@ -245,9 +289,9 @@ class Circuit:
 
     @classmethod
     def from_spice(cls, text: str, title: str | None = None) -> Circuit:
-        """SPICE サブセットを読む (R C L V I E G F H K の 1 行素子、継続行 "+"、コメント "*" / ";")。
+        """SPICE サブセットを読む (R C L V I E G F H K D Q の 1 行素子、.model、継続行 "+"、コメント "*" / ";")。
 
-        電源は DC 値だけを読む (過渡・AC の指定は無視する)。サブ回路とモデルは未対応。
+        電源は DC 値だけを読む (過渡・AC の指定は無視する)。サブ回路は未対応。
         """
         raw = text.splitlines()
         first_title = raw[0].strip() if raw else "circuit"
@@ -261,6 +305,10 @@ class Circuit:
             else:
                 logical.append(s.strip())
         c = cls(title or first_title.lstrip("* ").strip() or "circuit")
+        for s in logical:  # モデルを先に読む (素子より後に書かれていてもよい)
+            if s.lower().startswith(".model"):
+                name, kind, params = _parse_model(s)
+                c.model(name, kind, **params)
         for s in logical:
             if s.startswith("."):
                 if s.lower().startswith(".end"):
@@ -279,9 +327,29 @@ class Circuit:
                     c._add(kind, name, (tok[1], tok[2]), parse_value(tok[4]), ref=(tok[3],))
                 case "k":
                     c.K(name, tok[1], tok[2], tok[3])
+                case "d":
+                    c.D(name, tok[1], tok[2], tok[3])
+                case "q":
+                    c.Q(name, tok[1], tok[2], tok[3], tok[4])
                 case _:
                     raise ValueError(f"未対応の素子です: {s}")
         return c
+
+
+def _parse_model(line: str) -> tuple[str, str, dict[str, float]]:
+    """.model NAME KIND(P1=V1 P2=V2 ...) を読む (括弧は省略可)。"""
+    body = line.split(None, 1)[1].replace("(", " ").replace(")", " ").replace("=", " = ")
+    tok = body.split()
+    name, kind = tok[0], tok[1]
+    params: dict[str, float] = {}
+    i = 2
+    while i < len(tok):
+        if i + 2 < len(tok) and tok[i + 1] == "=":
+            params[tok[i]] = parse_value(tok[i + 2])
+            i += 3
+        else:
+            raise ValueError(f".model を解釈できません: {line}")
+    return name, kind, params
 
 
 def _dc_of(tok: list[str]) -> float:
