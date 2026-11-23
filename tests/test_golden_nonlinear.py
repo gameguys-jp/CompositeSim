@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 
 from compositesim.circuit import spice
-from compositesim.circuit.devices import BJTModel, DiodeModel, ParamArrays, bjt_eval, diode_eval, model_to_spice
+from compositesim.circuit.devices import BJTModel, DiodeModel, MOSModel, ParamArrays, bjt_eval, diode_eval, model_to_spice, mos_eval
 from compositesim.circuit.golden import compare_transient_sampled
 from compositesim.circuit.library import D1N4148, NONLINEAR_BLOCKS, Q2N3904, diode_clipper, emitter_follower, gilbert_modulator
 from compositesim.circuit.nonlinear import NonlinearCircuit
@@ -37,6 +37,29 @@ def test_bjt_dc_matches_ngspice(vc):
     ic, ib, _, _ = bjt_eval(vb[:, None], (vb - vc)[:, None], ParamArrays.of([m]))
     for a, b in ((ic[:, 0], -vec["i(vc)"].real), (ib[:, 0], -vec["i(vb)"].real)):
         assert np.all(np.abs(a - b) <= 1e-6 * np.abs(b) + 1e-16)
+
+
+@pytest.mark.parametrize(
+    "pol,vto,gamma,vb",
+    [("nmos", 0.8, 0.0, 0.0), ("nmos", 0.8, 0.5, -1.0), ("nmos", 0.8, 0.5, 0.3), ("pmos", -0.9, 0.4, 0.5)],
+)
+@pytest.mark.parametrize("vds", [2.0, 0.3, -0.4])
+def test_mos_dc_matches_ngspice(pol, vto, gamma, vb, vds):
+    """MOSFET (level 1) のドレイン電流と基板電流: 遮断・線形・飽和、基板効果、接合の順方向、ソースとドレインの入れ替え。"""
+    m = MOSModel(polarity=pol, VTO=vto, KP=50e-6, GAMMA=gamma, PHI=0.65, LAMBDA=0.02, LD=0.05e-6)
+    sg = m.sign
+    deck = (
+        f"* mos\nvg g 0 DC 0\nvd d 0 DC {sg * vds}\nvb b 0 DC {sg * vb}\nm1 d g 0 b mm W=20e-6 L=1e-6\n"
+        f"{model_to_spice('mm', m)}\n{TIGHT}\n.dc vg {-sg} {4 * sg} {0.01 * sg}\n.end\n"
+    )
+    vec = spice.run_deck(deck)[-1].vectors
+    vgs = sg * vec["v(g)"].real[:, None]
+    P = ParamArrays.of([m])
+    P.beta = np.array([m.beta(20e-6, 1e-6)])
+    ids, ibd, ibs = mos_eval(vgs, np.full_like(vgs, vds), np.full_like(vgs, vb), P)
+    i_d, i_b = sg * (ids - ibd)[:, 0], sg * (ibd + ibs)[:, 0]
+    for a, b in ((i_d, -vec["i(vd)"].real), (i_b, -vec["i(vb)"].real)):
+        assert np.all(np.abs(a - b) <= 1e-8 * np.abs(b).max() + 1e-15)
 
 
 @pytest.mark.parametrize("name", list(NONLINEAR_BLOCKS))

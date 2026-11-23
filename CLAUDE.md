@@ -10,14 +10,15 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 コンポジットビデオ信号 (NTSC-J) を生成するゲーム機風の映像回路をシミュレーションする。色副搬送波の発振、タイミング生成、色差変調、Y/C/Sync の合成、出力段まで、すべてを **回路として定義** する。最終用途はエミュレータに組み込む実時間処理で、アナログビデオのグリッチ表現まで再現するのが理想。
 
-- 現状 (2026-11-22): Phase 3 (非線形デバイス、DK 法、R2 / R3 の実行時表現と GPU のコスト計測) まで完了。次は Phase 4 (発振器、デジタル部、Ref-1 生成側の完成)。
+- 現状 (2026-11-23): Phase 4 (発振器の PSS / PPV、デジタル部、Ref-1 生成側の完成と ngspice との一致) まで完了。次は Phase 5 (受像機と伝送路)。
 - 決定事項、根拠、ロードマップ、進捗は `docs/PLAN.md` にある。設計判断を変えたときは `docs/PLAN.md` も更新する。
 
 ## コマンド
 
 リポジトリ直下で、システムの Python 3.14 をそのまま使う (インストール不要。pytest の `pythonpath = ["."]` で import できる)。
 
-- テスト全体: `python -m pytest -q` (ngspice との比較を含めて 80 秒ほど。非線形の参照シミュレーションが重い)
+- テスト全体: `python -m pytest -q` (ngspice との比較を含めて 3 分ほど。非線形の参照シミュレーションが重い)
+  - Ref-1 のテスト (`test_ref1.py`) は変調器の表を `out/cache` に保存して使い回す。表がなければ作成に 5 分ほどかかる。
   - ngspice との比較を除く: `python -m pytest -q -m "not ngspice"` (ngspice が見つからなければ自動でスキップ)
   - GPU のテストは CUDA がなければスキップ
 - 1 件だけ: `python -m pytest -q "tests/test_roundtrip.py::test_bar_vectors"`
@@ -33,6 +34,11 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   - `--nonlinear`: 出力段 (R3 / R2) と変調器 (位相別の表) の時間と誤差、DG / DP。表の作成を含めて 1 分ほど。
 - DG / DP: `python -m compositesim dgdp`
   - 出力段に変調階段波を通し、ngspice・DK 参照 (M = 1, 4)・R3 の表・R2 の DG / DP を段ごとに出す。
+- 主発振器: `python -m compositesim osc [--m 128]` (水晶のピアス発振の PSS、Floquet 乗数、電源の周波数感度)
+- Ref-1: `python -m compositesim ref1 [--pattern bars75] [--grid osc|nominal]`
+  - 1 フレームを生成し、同じ理想受像機 (直流再生 + AGC) で L0 と比べる (バー、バースト、遅延、PSNR)。画像と波形を `--out` (既定 `out/ref1`) に出す。
+  - `--spice LINE`: ライン LINE の近くの短区間を回路全体の ngspice (最大刻み T/64) と比べる (1 ラインで 1.5 分ほど)。
+  - `--calibrate`: 加算器の利得の調整値 (trim) を求める。
 
 ## コードの規約 (全モジュール共通)
 
@@ -77,6 +83,21 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
     `drive(s, k)` が信号とサンプル番号から全入力を作る。表の位相は k mod 8。
 - 変調器 (ギルバートセル) はスイッチングで硬く、DK 参照に M = 16 以上が要る。信号が約 1.1 V を下回ると遮断して周期定常にならない。
 - 過渡の比較は `golden.compare_transient_sampled` (格子点で比べる)。出力段の ngspice の誤差の床は 1.3e-5 程度。
+- 区間内のエッジ (`tau`) を持つ入力で DK を途中から走らせるときは、`u_prev` に前のサンプルの入力を渡す (今のサンプルの値を渡すとエッジが消える)。
+- ブロックの結合: 非線形ブロックの出力が区間内で滑らかでないとき (スイッチング) は、格子点の値ではなく、
+  下流の状態への区間の駆動 Δ_k と格子点の値 e_k で渡す (`DiscreteDK.fine_drive_weights` → `FineDrive` → `ExtDrive`)。
+
+## 発振器・デジタル部・Ref-1 の規約 (`oscillator.py`、`digital.py`、`ref1.py`、`ref1_sim.py`)
+
+- PSS は `find_pss(circuit, M, initial=…)`。PPV は縁取り系の随伴 (モノドロミー行列の左固有ベクトルは使わない)。
+- デジタル部: 主クロック (4fsc) の立ち上がりを偶数番のサンプル (n = 2c) に置く。出力は t_pd 遅れ、区間内の位置 τ のエッジになる。
+  L0 と比べるときの `VideoTiming` はカウンタから作る (`TimingGenerator.video_timing()`)。
+- Ref-1 は理想オペアンプ・理想バッファの出力で L1 (線形)・MOD (変調器、位相別の表)・OUT (出力段まで、R3 または DK 参照) に分ける。
+  - MOD の表の出力は区間内の 16 点の値 (下流の回路によらない)。U と V は同じ表で、V の位相を 2 サンプル進める。
+  - 変調器の信号は格子点の間を直線とみなすので、`simulate(vs_prefilter=True)` (既定) で s − Δ²s/12 の補正をかける。
+  - 表のキャッシュ (`out/cache`) のキーには、回路・格子・キャリア・表を作るコードの中身を含める。
+- 回路全体と ngspice を比べるときは、最大刻み T/64 にする (T/16 では ngspice の誤差が 3.5e-4 出る)。
+  オペアンプを含む回路では ngspice 自身に 1e-4 V 程度の誤差がある (線形部は `eval_pwl` の厳密解で確かめる)。
 
 ## 最優先の制約
 

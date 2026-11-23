@@ -13,7 +13,16 @@ import numpy as np
 from .color import yuv_to_rgb
 from .dsp import bandpass, gaussian_lowpass, zero_phase
 from .encoder_ideal import picture_window
-from .timing import VOLTS_PER_IRE, VideoTiming
+from .timing import SYNC_IRE, VOLTS_PER_IRE, VideoTiming
+
+
+def _ceil(x: float) -> int:
+    """秒 × fs のサンプル数の切り上げ。整数になるはずの値 (151.9999999 など) の丸め誤差で 1 サンプルずれないようにする。"""
+    return int(np.ceil(x - 1e-6))
+
+
+def _floor(x: float) -> int:
+    return int(np.floor(x + 1e-6))
 
 
 @dataclass(frozen=True)
@@ -25,6 +34,8 @@ class DecoderConfig:
     setup_ire: float = 0.0
     picture_start: float | None = None
     picture_width: float | None = None
+    clamp: bool = False  # 直流再生: ラインごとにバックポーチ (バーストの後) の電圧をブランキング (0 IRE) にする
+    agc: bool = False  # 同期の深さ (ブランキング − 同期先端) が 40 IRE になるように利得をそろえる (フレームの平均)
 
 
 @dataclass
@@ -59,8 +70,8 @@ class IdealDecoder:
         )
         # バースト測定窓: 包絡線の立ち上がり・立ち下がりを避け、副搬送波の整数周期分をとる
         n = timing.samples_per_cycle
-        k0 = int(np.ceil((timing.burst_start + 1.5 / timing.fsc) * fs))
-        cycles = int(np.floor((timing.burst_end - timing.burst_start) * timing.fsc - 3.0))
+        k0 = _ceil((timing.burst_start + 1.5 / timing.fsc) * fs)
+        cycles = _floor((timing.burst_end - timing.burst_start) * timing.fsc - 3.0)
         self._burst_window = slice(k0, k0 + cycles * n)
 
     def _theta(self, frame_index: int) -> np.ndarray:
@@ -81,11 +92,34 @@ class IdealDecoder:
         bv[no_burst] = np.nan
         return bu, bv
 
+    def restore_levels(self, x_ire: np.ndarray) -> np.ndarray:
+        """直流再生 (clamp) と AGC。AC 結合を通った信号 (平均の映像レベルで直流がずれる) を、規格のレベルに戻す。"""
+        tm = self.timing
+        cfg = self.config
+        if not (cfg.clamp or cfg.agc):
+            return x_ire
+        fs = tm.fs
+        x2 = x_ire.reshape(tm.lines_per_frame, tm.samples_per_line)
+        bp = slice(_ceil((tm.burst_end + tm.burst_rise + 0.1e-6) * fs), _floor((tm.active_start - 0.1e-6) * fs))
+        if bp.stop <= bp.start:
+            raise ValueError("バックポーチの測定窓がありません")
+        blank = x2[:, bp].mean(axis=1)
+        if cfg.clamp:
+            x2 = x2 - blank[:, None]
+            blank = np.zeros_like(blank)
+        if cfg.agc:
+            lines = tm.burst_lines()  # 通常の水平同期のライン
+            tip = x2[lines, int(1.0e-6 * fs) : int((tm.hsync_width - 1.0e-6) * fs)].mean(axis=1)
+            depth = float(np.mean(blank[lines] - tip))
+            x2 = x2 * (-SYNC_IRE / depth)
+        return x2.reshape(-1)
+
     def demodulate(self, signal_volts: np.ndarray, frame_index: int = 0) -> Demodulated:
         tm = self.timing
         x = np.asarray(signal_volts, dtype=np.float64) / VOLTS_PER_IRE
         if x.shape != (tm.samples_per_frame,):
             raise ValueError(f"信号長が 1 フレーム ({tm.samples_per_frame}) と一致しない: {x.shape}")
+        x = self.restore_levels(x)
         theta = self._theta(frame_index)
         bu, bv = self.measure_bursts(x, theta)
         ok = ~np.isnan(bu)

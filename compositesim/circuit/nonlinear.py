@@ -24,10 +24,12 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-from .devices import GMIN, VT, BJTModel, DiodeModel, ParamArrays, bjt_eval, diode_eval, pn_vcrit, pnjlim
+from .devices import GMIN, VT, BJTModel, DiodeModel, MOSModel, ParamArrays, bjt_eval, diode_eval, mos_eval, pn_vcrit, pnjlim
 from .discretize import DiscreteModal, ModalSystem, _flow_lin
 from .mna import CircuitError, Descriptor, StateSpace, build_mna, to_state_space
-from .netlist import Circuit, Element
+from .netlist import DEVICE_KINDS, Circuit, Element
+
+FET_STEP_LIMIT = 1.0  # Newton 法で MOSFET の端子電圧を 1 回に動かす上限 [V] (ngspice の fetlim の簡略版)
 
 
 # ---- デバイスの切り出し ---------------------------------------------------------------------------------------
@@ -36,7 +38,7 @@ from .netlist import Circuit, Element
 @dataclass(frozen=True)
 class Port:
     device: str
-    name: str  # "vd" / "vbe" / "vbc"
+    name: str  # "vd" / "vbe" / "vbc" / "vgs" / "vds" / "vbs"
     p: str
     n: str
     sign: float
@@ -45,7 +47,7 @@ class Port:
 @dataclass(frozen=True)
 class Branch:
     device: str
-    name: str  # 電流 "id" / "ic" / "ib"、電荷 "qd" / "qbe" / "qbc"
+    name: str  # 電流 "id" / "ic" / "ib" / "ids" / "ibd" / "ibs"、電荷 "qd" / "qbe" / "qbc"
     frm: str  # この向き (frm → 素子 → to) に流れる
     to: str
     sign: float
@@ -69,8 +71,8 @@ def expand_devices(circuit: Circuit) -> tuple[Circuit, list[Element], list[Port]
     """
     skel = Circuit(circuit.title + "_skeleton")
     for el in circuit.elements:
-        if el.kind not in ("d", "q"):
-            skel._add(el.kind, el.name, el.nodes, el.value, el.ref)
+        if el.kind not in DEVICE_KINDS:
+            skel._add(el.kind, el.name, el.nodes, el.value, el.ref, el.params)
     for o in circuit.outputs:
         skel.outputs.append(o)
     ports: list[Port] = []
@@ -88,7 +90,12 @@ def expand_devices(circuit: Circuit) -> tuple[Circuit, list[Element], list[Port]
             skel.R(f"{nm}#r{term}", node, ni, r)
             return ni
 
-        if isinstance(m, DiodeModel):
+        if isinstance(m, MOSModel):
+            s = m.sign
+            d, g, so, b = el.nodes
+            ports += [Port(nm, "vgs", g, so, s), Port(nm, "vds", d, so, s), Port(nm, "vbs", b, so, s)]
+            curs += [Branch(nm, "ids", d, so, s), Branch(nm, "ibd", b, d, s), Branch(nm, "ibs", b, so, s)]
+        elif isinstance(m, DiodeModel):
             a = internal(el.nodes[0], "a", m.RS)
             k = el.nodes[1]
             ports.append(Port(nm, "vd", a, k, 1.0))
@@ -136,6 +143,14 @@ class ConvergenceError(RuntimeError):
 
 
 class NonlinearCircuit:
+    def limit(self, vnew: np.ndarray, vold: np.ndarray) -> np.ndarray:
+        """Newton 法の端子電圧の制限。接合は pnjlim、MOSFET は 1 回の変化を FET_STEP_LIMIT までにする。"""
+        out = pnjlim(vnew, vold, self.port_vtn, self.port_vcrit)
+        if self.port_fet.any():
+            step = np.clip(vnew - vold, -FET_STEP_LIMIT, FET_STEP_LIMIT)
+            out = np.where(self.port_fet, vold + step, out)
+        return out
+
     def __init__(self, circuit: Circuit, gmin: float = GMIN):
         if not circuit.outputs:
             raise CircuitError("出力がありません (Circuit.output で指定してください)")
@@ -167,31 +182,39 @@ class NonlinearCircuit:
         cidx = {(b.device, b.name): k for k, b in enumerate(self.currents)}
         qidx = {(b.device, b.name): k for k, b in enumerate(self.charges)}
         self.groups: list[_Group] = []
-        vtn = np.zeros(self.n_v)
+        vtn = np.ones(self.n_v)
         isat = np.zeros(self.n_v)
+        fet = np.zeros(self.n_v, dtype=bool)
         for kind, cls, pn, cn, qn in (
             ("d", DiodeModel, ["vd"], ["id"], ["qd"]),
             ("q", BJTModel, ["vbe", "vbc"], ["ic", "ib"], ["qbe", "qbc"]),
+            ("m", MOSModel, ["vgs", "vds", "vbs"], ["ids", "ibd", "ibs"], []),
         ):
             devs = [el for el in self.devices if isinstance(self.circuit.models[el.ref[0]], cls)]
             if not devs:
                 continue
             models = [self.circuit.models[el.ref[0]] for el in devs]
             P = ParamArrays.of(models)
+            if kind == "m":
+                P.beta = np.array([md.beta(el.param("w"), el.param("l")) for el, md in zip(devs, models)])
             ports = np.array([[pidx[(el.name, n)] for el in devs] for n in pn])
             curs = np.array([[cidx[(el.name, n)] for el in devs] for n in cn])
-            chgs = np.array([[qidx.get((el.name, n), -1) for el in devs] for n in qn])
+            chgs = np.array([[qidx.get((el.name, n), -1) for el in devs] for n in qn], dtype=int).reshape(len(qn), len(devs))
             self.groups.append(_Group(kind, P, ports, curs, chgs))
             for el, md in zip(devs, models):
                 if kind == "d":
                     k = pidx[(el.name, "vd")]
                     vtn[k], isat[k] = md.N * VT, md.IS
+                elif kind == "m":
+                    for n in pn:
+                        fet[pidx[(el.name, n)]] = True
                 else:
                     for n, ncoef in (("vbe", md.NF), ("vbc", md.NR)):
                         k = pidx[(el.name, n)]
                         vtn[k], isat[k] = ncoef * VT, md.IS
         self.port_vtn = vtn
-        self.port_vcrit = pn_vcrit(isat, vtn)
+        self.port_vcrit = np.where(fet, np.inf, pn_vcrit(isat, vtn))
+        self.port_fet = fet
         self.n_slots = max((g.ports.shape[0] for g in self.groups), default=0)
 
     def eval(self, v: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -204,6 +227,11 @@ class NonlinearCircuit:
                 outs_i = diode_eval(v[..., g.ports[0]], g.P, self.gmin)
                 i[..., g.curs[0]] = outs_i[0]
                 outs_q = (outs_i[1],)
+            elif g.kind == "m":
+                outs = mos_eval(v[..., g.ports[0]], v[..., g.ports[1]], v[..., g.ports[2]], g.P, self.gmin)
+                for slot, val in enumerate(outs):
+                    i[..., g.curs[slot]] = val
+                outs_q = ()
             else:
                 ic, ib, qbe, qbc = bjt_eval(v[..., g.ports[0]], v[..., g.ports[1]], g.P, self.gmin)
                 i[..., g.curs[0]] = ic
@@ -289,7 +317,7 @@ class NonlinearCircuit:
             if not np.all(np.isfinite(dx)):
                 raise ConvergenceError("発散")
             vnew = v + self.Nv @ dx
-            vlim = pnjlim(vnew, v, self.port_vtn, self.port_vcrit)
+            vlim = self.limit(vnew, v)
             alpha = 1.0
             moved = np.abs(vnew - v) > 0
             lim = moved & (vlim != vnew)
@@ -378,6 +406,72 @@ class DKModel:
 
     def discretize(self, T: float, hold: dict[str, str] | None = None, oversample: int = 1) -> DiscreteDK:
         return DiscreteDK.build(self, T, hold or {}, oversample)
+
+
+@dataclass
+class ExtDrive:
+    """外から与える駆動。いずれも形 (B, ·, Nf) または (·, Nf) (Nf は内部の刻みの数)。
+
+    - w: 状態への駆動 (区間 [t_k, t_{k+1}) の分、x_{k+1} に足す)
+    - pu: 端子電圧への直達 (t_{k+1} の値)
+    - yu: 出力への直達 (t_k の値)
+    """
+
+    w: np.ndarray
+    pu: np.ndarray
+    yu: np.ndarray
+
+    def part(self, name: str, Nf: int, B: int) -> np.ndarray:
+        a = np.asarray(getattr(self, name), dtype=float)
+        if a.ndim == 2:
+            a = a[None]
+        if a.shape[-1] != Nf:
+            raise ValueError(f"ExtDrive.{name} の長さ {a.shape[-1]} が内部の刻みの数 {Nf} と違います")
+        return np.broadcast_to(a.transpose(2, 0, 1), (Nf, B, a.shape[1]))
+
+    def __add__(self, other: ExtDrive) -> ExtDrive:
+        return ExtDrive(self.w + other.w, self.pu + other.pu, self.yu + other.yu)
+
+
+@dataclass
+class FineDrive:
+    """入力 1 つを細かい点で与えるときの駆動の重み (`DiscreteDK.fine_drive_weights`)。
+
+    区間 [t_{k−1}, t_k] の駆動 Δ_k (区間の終わりの番号で呼ぶ) と、格子点の値 e_k (偏差) の 2 つで、
+    その入力が DK の漸化式に与える影響がすべて決まる。非線形ブロックの表は、この 2 つを出力として持つ。
+    """
+
+    W: np.ndarray  # (M+1, d) 区間内の点 i の値 (偏差) → 状態への駆動
+    dv: np.ndarray  # (n_v,) 端子電圧への直達
+    dy: np.ndarray  # (p,) 出力への直達
+    u_op: float  # 動作点での入力の値 (偏差の基準)
+
+    @property
+    def M(self) -> int:
+        return self.W.shape[0] - 1
+
+    def intervals(self, uf: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """細かい点の値 uf (…, L·M) (絶対値、点 i の時刻は i·T/M) → (Δ (…, d, L), e (…, L))。
+
+        Δ_k は区間 [t_{k−1}, t_k] の駆動 (Δ_0 は 0)。e_k は t_k の値の偏差。
+        """
+        uf = np.asarray(uf, dtype=float) - self.u_op
+        M = self.M
+        L = uf.shape[-1] // M
+        if uf.shape[-1] != L * M:
+            raise ValueError("uf の長さは L·M")
+        idx = (np.arange(L - 1)[:, None] * M + np.arange(M + 1)[None, :]) if L > 1 else np.zeros((0, M + 1), int)
+        D = np.einsum("...ni,id->...dn", uf[..., idx], self.W)
+        D = np.concatenate([np.zeros(D.shape[:-1] + (1,)), D], axis=-1)
+        return D, uf[..., ::M]
+
+    def ext(self, delta: np.ndarray, e: np.ndarray) -> ExtDrive:
+        """(Δ (…, d, N+1), e (…, N+1)) → N サンプル分の `ExtDrive` (ステップ k は区間 [t_k, t_{k+1}])。"""
+        delta, e = np.asarray(delta, dtype=float), np.asarray(e, dtype=float)
+        w = delta[..., 1:]
+        pu = self.dv[:, None] * e[..., None, 1:]
+        yu = self.dy[:, None] * e[..., None, :-1]
+        return ExtDrive(w, pu, yu)
 
 
 @dataclass
@@ -560,6 +654,31 @@ class DiscreteDK:
         yu = np.einsum("pm,bmk->kbp", self.Dyu, at)
         return w, pu, yu
 
+    def fine_drive_weights(self, j: int, M: int) -> FineDrive:
+        """入力 j を、内部の刻みの区間ごとに M 等分した点の値 (その間は直線) で与えるときの、駆動の重み。
+
+        別のブロック (非線形の変調器など) の出力が入力 j につながるとき、その波形を区間内の細かい点で渡すと、
+        状態への駆動 w を (細かい点の間の直線近似を除いて) 厳密に計算できる。`FineDrive.ext` で `ExtDrive` にする。
+        """
+        cont = self._dm.cont
+        h = self.T / self.M / M
+        W = np.zeros((M + 1, cont.n_modes), complex)
+        for s, k in cont.blocks:
+            P, g1, g2 = _flow_lin(cont.Am[s : s + k, s : s + k], cont.b[s : s + k, j : j + 1], np.array([h]))
+            P, F0, F1 = P[0], (g1[0] - g2[0] / h)[:, 0], (g2[0] / h)[:, 0]
+            Pk = [np.eye(k)]
+            for _ in range(M):
+                Pk.append(P @ Pk[-1])
+            for i in range(M + 1):
+                acc = np.zeros(k, complex)
+                if i < M:
+                    acc += Pk[M - 1 - i] @ F0
+                if i > 0:
+                    acc += Pk[M - i] @ F1
+                W[i, s : s + k] = acc
+        Wr = np.array([self._dm.state_to_real(W[i]) for i in range(M + 1)])
+        return FineDrive(Wr, self.Dvu[:, j].copy(), self.Dyu[:, j].copy(), float(self.model.op.u[j]))
+
     # ---- 毎サンプルの非線形方程式 ----
     def solve_ports(self, p: np.ndarray, v0: np.ndarray, tol: float = 1e-9, max_iter: int = 100, K: np.ndarray | None = None) -> tuple[np.ndarray, np.ndarray]:
         """v = p + K N(v) を Newton 法で解く (バッチ)。p, v0: (B, n_v)。電圧は SPICE と同じく接合ごとに制限する。
@@ -578,7 +697,7 @@ class DiscreteDK:
             J = eye[None] - K[None] @ dN
             dv = -np.linalg.solve(J, F[..., None])[..., 0]
             va = op.v + v
-            vn = pnjlim(va + dv, va, nlc.port_vtn, nlc.port_vcrit)
+            vn = nlc.limit(va + dv, va)
             dv = vn - va
             v = v + dv
             if np.abs(dv).max() <= tol * (1.0 + np.abs(v).max()):
@@ -593,11 +712,15 @@ class DiscreteDK:
         u_prev: np.ndarray | None = None,
         state: DKState | None = None,
         return_ports: bool = False,
+        fine: bool = False,
+        ext: ExtDrive | None = None,
     ):
         """逐次の参照シミュレーション (float64、毎サンプル Newton 法)。
 
         u: (m, N) または (B, m, N) の入力の絶対値。返り値は (y (p, N) または (B, p, N)、終端の状態)。
         `return_ports=True` なら、各サンプルの端子電圧の偏差 v と予測値 p も返す (表の範囲を決めるのに使う)。
+        `fine=True` なら、y を内部の刻み (T/M) ごとに返す (形 (…, p, N·M))。
+        `ext`: 外から与える駆動 (`ExtDrive`)。内部の刻みごとの値を、入力から計算した駆動に足す。
         """
         u = np.asarray(u, dtype=float)
         single = u.ndim == 2
@@ -613,15 +736,18 @@ class DiscreteDK:
         ut, tf, upt = self._fine_inputs(u, tau, up)
         w, pu, yu = self._drives(ut, tf, upt)
         Nf = ut.shape[2]
+        if ext is not None:
+            w, pu, yu = w + ext.part("w", Nf, B), pu + ext.part("pu", Nf, B), yu + ext.part("yu", Nf, B)
         x, Nk, v = state.x.copy(), state.N.copy(), state.v.copy()
         Nprev = Nk.copy()
         v_old = v.copy()
-        y = np.empty((Nf // self.M, B, self.nlc.p))
+        every = 1 if fine else self.M
+        y = np.empty((Nf // every, B, self.nlc.p))
         vs = np.empty((Nf, B, self.nlc.n_v)) if return_ports else None
         ps = np.empty((Nf, B, self.nlc.n_v)) if return_ports else None
         for k in range(Nf):
-            if k % self.M == 0:
-                y[k // self.M] = x @ self.Cy.T + yu[k] + Nk @ self.DyN1.T + Nprev @ self.DyN0.T
+            if k % every == 0:
+                y[k // every] = x @ self.Cy.T + yu[k] + Nk @ self.DyN1.T + Nprev @ self.DyN0.T
             xt = x @ self.Ad.T + w[k] + Nk @ self.BN0.T
             p = xt @ self.Cv.T + pu[k] + Nk @ self.DvN0.T
             v_new, Nn = self.solve_ports(p, 2.0 * v - v_old)  # 初期値は直線外挿

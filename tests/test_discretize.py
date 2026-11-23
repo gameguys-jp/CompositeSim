@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 import scipy.linalg
 
-from compositesim.circuit import ModalSystem, compile_circuit, simulate_dense
+from compositesim.circuit import Circuit, ModalSystem, compile_circuit, simulate_dense
 from compositesim.circuit.discretize import expm_batch, pwc_to_pwl
 from compositesim.circuit.library import LINEAR_BLOCKS, rc_lowpass
 from compositesim.timing import FSC_NTSC
@@ -107,6 +107,23 @@ def test_repeated_poles_become_one_real_block():
     assert ms.blocks == [(0, 6)]
     Ad, _, _, _ = ms.discretize(T).to_real()
     assert Ad.shape == (6, 6)
+
+
+def test_many_identical_sections_are_separated():
+    """同じ RC が多数並ぶ回路 (重複度 13 の固有値) と、それに近い速さの別のモード。Schur の並べ替えで分ける。"""
+    c = Circuit("many_rc")
+    for k in range(13):
+        c.V(f"i{k}", f"i{k}", "0").R(f"s{k}", f"i{k}", f"r{k}", 100.0).C(f"s{k}", f"r{k}", "0", 20e-12)
+        c.R(f"o{k}", f"r{k}", "sum", 1e3 * (k + 1))
+    c.R("l", "sum", "0", 500.0).C("l", "sum", "0", 4.1e-12)
+    c.output("sum", "sum")
+    ss = compile_circuit(c)
+    ms = ModalSystem.from_state_space(ss)
+    dm = ms.discretize(T)
+    u = _inputs(13, 120, seed=3)
+    y, _ = dm.simulate(u)
+    y_ref = simulate_dense(ss, T, u)
+    assert _rel(y, y_ref) < 1e-9
 
 
 def test_to_real_matches_complex(block):

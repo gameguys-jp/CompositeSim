@@ -49,8 +49,8 @@ def measure_bars(demod: Demodulated, decoder: IdealDecoder, n_bars: int = len(BA
     out = []
     for i in range(n_bars):
         c = ps + (i + 0.5) * bw
-        k0 = int(np.ceil((c - 0.5 * fraction * bw) * fs))
-        k1 = int(np.floor((c + 0.5 * fraction * bw) * fs))
+        k0 = int(np.ceil((c - 0.5 * fraction * bw) * fs - 1e-6))  # 丸め誤差で 1 サンプルずれないように
+        k1 = int(np.floor((c + 0.5 * fraction * bw) * fs + 1e-6))
         sl = (rows[:, None], np.arange(k0, k1)[None, :])
         name = BARS[i][0] if n_bars == len(BARS) else f"bar{i}"
         out.append(BarVector(name, float(demod.y[sl].mean()), float(demod.u[sl].mean()), float(demod.v[sl].mean())))

@@ -39,8 +39,11 @@ import scipy.ndimage
 from .dk_table import bspline_weights
 from .nonlinear import DiscreteDK, DKState
 
-# drive(s (B, L), k (L,)) → u (B, m, L): 信号のサンプル列とサンプル番号 (キャリアの位相) から、回路の全入力を作る
-Drive = Callable[[np.ndarray, np.ndarray], np.ndarray]
+# drive(s (B, L), k (L,)) → u (B, m, L) または (u, tau): 信号のサンプル列とサンプル番号 (キャリアの位相) から、
+# 回路の全入力 (と区間内のエッジの位置 tau (B, m, L)) を作る
+Drive = Callable[[np.ndarray, np.ndarray], "np.ndarray | tuple[np.ndarray, np.ndarray]"]
+# observe(dk, u, tau, u_prev, state) → (観測 (B, C, L), 終端の状態)
+Observe = Callable[..., tuple[np.ndarray, DKState]]
 
 
 @dataclass
@@ -142,6 +145,31 @@ def _repeat_state(st: DKState, r: int) -> DKState:
     return DKState(np.repeat(st.x, r, 0), np.repeat(st.N, r, 0), np.repeat(st.v, r, 0))
 
 
+def _split_drive(out) -> tuple[np.ndarray, np.ndarray | None]:
+    """drive の返り値 (u か (u, tau)) を分ける。"""
+    if isinstance(out, tuple):
+        return out[0], out[1]
+    return out, None
+
+
+def _cat(parts):
+    us, ts = zip(*parts)
+    u = np.concatenate(us, axis=0)
+    if all(t is None for t in ts):
+        return u, None
+    return u, np.concatenate([np.zeros_like(a) if t is None else t for a, t in zip(us, ts)], axis=0)
+
+
+def grid_output(output: int = 0) -> Observe:
+    """格子点の出力 `output` を観測する (既定の観測)。"""
+
+    def observe(dk, u, tau, u_prev, state):
+        y, st = dk.simulate(u, tau=tau, u_prev=u_prev, state=state)
+        return y[:, output : output + 1, :], st
+
+    return observe
+
+
 def build_phase_table(
     dk: DiscreteDK,
     drive: Drive,
@@ -155,17 +183,48 @@ def build_phase_table(
     output: int = 0,
     two_d: bool = True,
 ) -> PhaseTable:
+    """位相別の表を作る (出力 1 つ)。引数は `build_phase_tables` と同じ。"""
+    tab = build_phase_tables(dk, drive, s_lo, s_hi, grid_output(output), period, memory, n_s, warm, delta, two_d)[0]
+    tab.output = output
+    return tab
+
+
+def build_phase_tables(
+    dk: DiscreteDK,
+    drive: Drive,
+    s_lo: float,
+    s_hi: float,
+    observe: Observe | None = None,
+    period: int = 8,
+    memory: int = 4,
+    n_s: int = 33,
+    warm: int = 32,
+    delta: float = 1e-4,
+    two_d: bool = True,
+) -> list[PhaseTable]:
     """位相別の表を作る。dk は表を作るための参照 (細かい刻み M のもの)。s の範囲は [s_lo, s_hi] に余白を足す。
 
-    表の位相 φ は drive に渡すサンプル番号 k の剰余 (k mod P) で、キャリアの位相に対応する。
+    - 表の位相 φ は drive に渡すサンプル番号 k の剰余 (k mod P) で、キャリアの位相に対応する。
+    - drive は入力 u か (u, tau) を返す。tau は区間内のエッジの位置 (ロジック出力の伝搬遅延など)。
+    - observe は観測する量 (既定は格子点の出力 0)。複数のチャンネルを返すと、チャンネルごとの表を返す。
+      観測は、走らせた各サンプル k について、その時点までの波形だけで決まる量にすること (区間 [k−1, k] の駆動など)。
     """
     if warm % period or warm < 2 * period:
         raise ValueError("warm は周期の倍数 (2 周期以上) にしてください")
+    observe = grid_output(0) if observe is None else observe
     # B スプラインが正しく効く内側 (端から 1 目盛り) に [s_lo, s_hi] が余裕をもって入るように 2 目盛り足す。
     # 足しすぎると、トランジスタの遮断 (周期定常に落ち着かない領域) に入ることがある
     pad = 2 * (s_hi - s_lo) / (n_s - 5)
     lo, hi = s_lo - pad, s_hi + pad
     grid = np.linspace(lo, hi, n_s)
+
+    def run(parts, state=None, u_prev=None):
+        u, tau = _cat(parts)
+        return observe(dk, u, tau, u[:, :, 0] if u_prev is None else u_prev, state)
+
+    def input_at(s_col: np.ndarray, t: int) -> np.ndarray:
+        """サンプル t の入力 (B, m)。途中から走らせるときの u_prev (区間内のエッジは前の値から変わる)。"""
+        return _split_drive(drive(s_col[:, None], np.array([t])))[0][:, :, 0]
 
     # ---- Y と G_j: 一括 [基準 (s 一定)] + [k0 = warm + ψ の s を ±δ] (ψ = 0..P−1) ----
     L = warm + period + memory + 1
@@ -175,45 +234,48 @@ def build_phase_table(
             sv = np.repeat(grid[:, None], L, axis=1)
             sv[:, warm + psi] += sgn * delta
             runs.append(sv)
-    u = drive(np.concatenate(runs, axis=0), np.arange(L))
-    y, _ = dk.simulate(u, u_prev=u[0, :, 0])
-    y = y[:, output, :].reshape(1 + 2 * period, n_s, L)
-    base = y[0]
-    settle = np.abs(base[:, warm - period : warm] - base[:, warm : warm + period]).max()
-    Y = np.empty((period, n_s))
+    y, _ = run([_split_drive(drive(np.concatenate(runs, axis=0), np.arange(L)))])
+    C = y.shape[1]
+    y = y.reshape(1 + 2 * period, n_s, C, L).transpose(2, 0, 1, 3)  # [c, run, s, k]
+    base = y[:, 0]
+    settle = np.abs(base[:, :, warm - period : warm] - base[:, :, warm : warm + period]).max(axis=(1, 2))
+    Y = np.empty((C, period, n_s))
     for p in range(period):
-        Y[(warm + p) % period] = base[:, warm + p]
-    if settle > 1e-6 * np.abs(Y).max():
-        raise ValueError(f"warm = {warm} サンプルでは周期定常に落ち着きません (1 周期の差 {settle:.2e})")
-    G = np.zeros((period, memory + 1, n_s))
+        Y[:, (warm + p) % period] = base[:, :, warm + p]
+    scale = np.abs(Y).max(axis=(1, 2))
+    if np.any(settle > 1e-6 * np.maximum(scale, 1e-300)):
+        raise ValueError(f"warm = {warm} サンプルでは周期定常に落ち着きません (1 周期の差 {settle.max():.2e})")
+    G = np.zeros((C, period, memory + 1, n_s))
     for psi in range(period):
-        dy = (y[1 + 2 * psi] - y[2 + 2 * psi]) / (2 * delta)
+        dy = (y[:, 1 + 2 * psi] - y[:, 2 + 2 * psi]) / (2 * delta)
         for j in range(1, memory + 1):
             kk = warm + psi + j
-            G[kk % period, j] = dy[:, kk]
-    G[:, 0] = Y
-    decay = float(np.abs(G[:, memory]).max() / max(np.abs(G[:, 1]).max(), 1e-300))
-    tab = PhaseTable(period, lo, (hi - lo) / (n_s - 1), _fit(G), output=output, decay=decay)
+            G[:, kk % period, j] = dy[:, :, kk]
+    G[:, :, 0] = Y
+    tabs = []
+    for c in range(C):
+        decay = float(np.abs(G[c, :, memory]).max() / max(np.abs(G[c, :, 1]).max(), 1e-300))
+        tabs.append(PhaseTable(period, lo, (hi - lo) / (n_s - 1), _fit(G[c]), output=c, decay=decay))
     if not two_d:
-        return tab
+        return tabs
 
     # ---- F と H_j: s = b で一定の状態から分岐 ----
     # 出力のサンプル番号を k = warm + φ' + 1 (φ' = 0..P−1)、分岐の始点を k − j − 1 とする (j = 1 が F)。
     # s[k − j] を動かすと、その前後の 2 区間 (FOH) が変わるので、始点は k − j − 1。
     # 始点の状態 (時刻 warm − J .. warm + P − 1) は、s = b の 1 本の走行を 1 サンプルずつ進めて集める。
     t_first = warm - memory
-    uw = drive(np.repeat(grid[:, None], t_first, axis=1), np.arange(t_first))
-    _, st = dk.simulate(uw, u_prev=uw[0, :, 0])
+    uw, tw = _split_drive(drive(np.repeat(grid[:, None], t_first, axis=1), np.arange(t_first)))
+    _, st = dk.simulate(uw, tau=tw, u_prev=uw[:, :, 0])
     states = {t_first: st}
     for t in range(t_first, warm + period - 1):
-        u1 = drive(grid[:, None], np.array([t]))
-        _, st = dk.simulate(u1, u_prev=u1[:, :, 0], state=st)
+        u1, t1 = _split_drive(drive(grid[:, None], np.array([t])))
+        _, st = dk.simulate(u1, tau=t1, u_prev=input_at(grid, t - 1), state=st)
         states[t + 1] = st
     a_ = np.tile(grid, n_s)  # 並び: b ごとに a を n_s 個
     b_ = np.repeat(grid, n_s)
-    FH = np.empty((period, memory, n_s, n_s))  # [φ, ch, a, b]
+    FH = np.empty((C, period, memory, n_s, n_s))  # [c, φ, ch, a, b]
     for j in range(1, memory + 1):
-        sts, svs, ks = [], [], []
+        sts, parts, prevs = [], [], []
         for ph0 in range(period):
             k = warm + ph0 + 1
             t0 = k - j - 1  # 始点。サンプル t0 .. k (j + 2 個) を走らせる
@@ -228,21 +290,21 @@ def build_phase_table(
                 variants = [vp, vm]
             for v in variants:
                 sts.append(_repeat_state(states[t0], n_s))
-                svs.append(v)
-                ks.append(np.arange(t0, k + 1))
+                parts.append(_split_drive(drive(v, np.arange(t0, k + 1))))
+                prevs.append(input_at(b_, t0 - 1))
         # 始点の時刻は ph0 ごとに違うが、キャリアの値は drive に渡す k で決まるので、まとめて 1 回で走らせる
-        U = np.concatenate([drive(sv, kk) for sv, kk in zip(svs, ks)], axis=0)
         ST = DKState(*(np.concatenate([getattr(x, f) for x in sts], axis=0) for f in ("x", "N", "v")))
-        yb, _ = dk.simulate(U, u_prev=U[:, :, 0], state=ST)
-        yk = yb[:, output, -1]
+        yb, _ = run(parts, ST, np.concatenate(prevs, axis=0))
+        yk = yb[:, :, -1]  # (B, C)
         nv = 1 if j == 1 else 2
-        yk = yk.reshape(period, nv, n_s * n_s)
+        yk = yk.reshape(period, nv, n_s * n_s, C)
         for ph0 in range(period):
             phi = (warm + ph0 + 1) % period
-            val = yk[ph0, 0] if j == 1 else (yk[ph0, 0] - yk[ph0, 1]) / (2 * delta)
-            FH[phi, j - 1] = val.reshape(n_s, n_s).T  # [a, b]
-    tab.coef_f = _fit(FH, axes=2)
-    return tab
+            val = yk[ph0, 0] if j == 1 else (yk[ph0, 0] - yk[ph0, 1]) / (2 * delta)  # (n_s², C)
+            FH[:, phi, j - 1] = val.T.reshape(C, n_s, n_s).transpose(0, 2, 1)  # [c, a, b]
+    for c in range(C):
+        tabs[c].coef_f = _fit(FH[c], axes=2)
+    return tabs
 
 
 def validate_phase_table(tab: PhaseTable, dk: DiscreteDK, drive: Drive, s: np.ndarray, phase0: int = 0) -> tuple[float, np.ndarray, np.ndarray]:
@@ -252,8 +314,8 @@ def validate_phase_table(tab: PhaseTable, dk: DiscreteDK, drive: Drive, s: np.nd
     最初の 2 周期は比べない。
     """
     s = np.asarray(s, dtype=float)
-    u = drive(s[None, :], np.arange(len(s)) + phase0)[0]
-    y_ref, _ = dk.simulate(u, u_prev=u[:, 0])
+    u, tau = _split_drive(drive(s[None, :], np.arange(len(s)) + phase0))
+    y_ref, _ = dk.simulate(u[0], tau=None if tau is None else tau[0], u_prev=u[0, :, 0])
     y_ref = y_ref[tab.output]
     y_tab = tab(s, phase0)
     skip = 2 * tab.period

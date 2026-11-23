@@ -103,3 +103,29 @@ def test_solution_table_matches_newton(follower):
     y_tab, oor = simulate_table(dd, tab, u, u_prev=u[:, 0])
     assert oor == 0
     assert np.abs(y_tab - y_ref).max() / np.abs(y_ref - y_ref.mean()).max() < 1e-6
+
+
+@pytest.mark.parametrize("M", [1, 2])
+def test_external_fine_drive_matches_direct_input(follower, M):
+    """入力を細かい点で与えた駆動 (FineDrive → ExtDrive) が、その入力を直接与えた計算と一致する。
+
+    入力が FOH (格子点の間を直線) なら、細かい点の直線も同じ波形なので、丸め誤差まで一致する。
+    """
+    dd = follower.discretize(T, {"vin": "foh"}, M)
+    u = follower_input(160)
+    n = u.shape[1]
+    y_ref, _ = dd.simulate(u, u_prev=u[:, 0])
+    sub = 4
+    fd = dd.fine_drive_weights(0, sub)
+    steps = n * M  # 内部の刻みの数
+    tf = np.arange((steps + 1) * sub) / (sub * M)  # 格子の単位の時刻
+    uf = np.interp(tf, np.arange(n + 1), np.concatenate([u[0], u[0, -1:]]))
+    delta, e = fd.intervals(uf)
+    um = u.copy()
+    um[0] = follower.op.u[0]
+    y_ext, _ = dd.simulate(um, u_prev=um[:, 0], state=dd.initial_state(u[:, 0]), ext=fd.ext(delta, e))
+    assert np.abs(y_ext - y_ref).max() < 1e-12
+    # 細かい刻みの出力
+    yf, _ = dd.simulate(u, u_prev=u[:, 0], fine=True)
+    assert yf.shape[1] == n * M
+    np.testing.assert_array_equal(yf[:, ::M], y_ref)

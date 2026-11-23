@@ -13,6 +13,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+import math
+
 import numpy as np
 import scipy.ndimage
 
@@ -57,6 +59,24 @@ class PortTable:
         u = (p - self.lo) / self.step
         n = np.array(self.shape)
         return ((u < 1) | (u > n - 2)).sum(axis=0)
+
+    def point(self, p: np.ndarray) -> np.ndarray:
+        """1 点 p (n_v,) → N (n_N,)。逐次の参照実装用 (`__call__` より 1 桁速い)。"""
+        n = self.coef.shape
+        ws, sl = [], []
+        for a in range(self.n_v):
+            u = (float(p[a]) - float(self.lo[a])) / float(self.step[a])
+            i = min(max(math.floor(u), 1), n[a] - 3)
+            t = min(max(u - i, 0.0), 1.0)
+            t2, t3 = t * t, t * t * t
+            ws.append(np.array([(1 - t) ** 3 / 6, (3 * t3 - 6 * t2 + 4) / 6, (-3 * t3 + 3 * t2 + 3 * t + 1) / 6, t3 / 6]))
+            sl.append(slice(i - 1, i + 3))
+        blk = self.coef[tuple(sl)]
+        if self.n_v == 1:
+            return ws[0] @ blk
+        if self.n_v == 2:
+            return ws[0] @ np.tensordot(ws[1], blk, axes=(0, 1))
+        raise NotImplementedError("表は 1〜2 次元まで")
 
     def __call__(self, p: np.ndarray) -> np.ndarray:
         """p (…, n_v) → N (…, n_N)。"""
@@ -161,19 +181,25 @@ def _solve_points(dk: DiscreteDK, p: np.ndarray) -> np.ndarray:
     return v
 
 
-def simulate_table(dk: DiscreteDK, tab: PortTable, u: np.ndarray, u_prev: np.ndarray | None = None, state=None):
+def simulate_table(dk: DiscreteDK, tab: PortTable, u: np.ndarray, u_prev: np.ndarray | None = None, state=None,
+                   tau: np.ndarray | None = None, ext=None):  # fmt: skip
     """R3 の参照実装 (float64、逐次): `DiscreteDK.simulate` の Newton 法を表引きに置き換えたもの。
 
     GPU 実装の検算と、表の誤差だけを切り分けるのに使う。返り値は (y (p, N), 範囲外の点の数)。
+    `tau`、`ext` は `DiscreteDK.simulate` と同じ (区間内のエッジ、外から与える駆動)。
     """
     if dk.M != 1:
         raise ValueError("表引きの実行時表現はオーバーサンプリングなし (M = 1) で作ってください")
     u = np.atleast_2d(np.asarray(u, dtype=float))[None]
+    tau = None if tau is None else np.atleast_2d(np.asarray(tau, dtype=float))[None]
     up = dk.nlc.u_dc if u_prev is None else np.asarray(u_prev, dtype=float)
     up = up[None, :]
     st = state or dk.initial_state(up[0])
-    ut, _, upt = dk._fine_inputs(u, None, up)
-    w, pu, yu = dk._drives(ut, None, upt)
+    ut, tf, upt = dk._fine_inputs(u, tau, up)
+    w, pu, yu = dk._drives(ut, tf, upt)
+    if ext is not None:
+        Nf = ut.shape[2]
+        w, pu, yu = w + ext.part("w", Nf, 1), pu + ext.part("pu", Nf, 1), yu + ext.part("yu", Nf, 1)
     x, Nk = st.x.copy(), st.N.copy()
     Nprev = Nk.copy()
     n = ut.shape[2]
@@ -184,7 +210,7 @@ def simulate_table(dk: DiscreteDK, tab: PortTable, u: np.ndarray, u_prev: np.nda
         xt = x @ dk.Ad.T + w[k] + Nk @ dk.BN0.T
         p = xt @ dk.Cv.T + pu[k] + Nk @ dk.DvN0.T
         ps[k] = p[0]
-        Nn = tab(p)
+        Nn = tab.point(p[0])[None, :]
         x = xt + Nn @ dk.BN1.T
         Nprev, Nk = Nk, Nn
     return y.T + dk.model.op.y[:, None], int(tab.out_of_range(ps).sum())

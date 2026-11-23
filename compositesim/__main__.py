@@ -189,6 +189,110 @@ def cmd_dgdp(args: argparse.Namespace) -> None:
         print(f"{name:22s} {d.dg_pp:7.4f}% {d.dp_pp:7.4f}°   {steps}")
 
 
+def cmd_osc(args: argparse.Namespace) -> None:
+    """主発振器 (水晶のピアス発振) の周期定常解と位相感度。"""
+    from .circuit.library import Crystal, pierce_oscillator
+    from .circuit.oscillator import find_pss
+
+    xt = Crystal()
+    print(f"水晶: 負荷時 {xt.f_load / 1e6:.6f} MHz (CL = {xt.c_load * 1e12:.0f} pF)、直列共振 {xt.f_series / 1e6:.6f} MHz、Q = {xt.q:.0f}")
+    t0 = time.perf_counter()
+    pss = find_pss(pierce_oscillator(), M=args.m, initial={"#il:lx1": 8e-3}, log=print)
+    dt = time.perf_counter() - t0
+    print(f"周期定常解 (M = {args.m}、{dt:.1f} s): f = {pss.frequency / 1e6:.6f} MHz ({(pss.frequency / xt.f_load - 1) * 1e6:+.2f} ppm)")
+    print(f"  Floquet 乗数: {', '.join(f'{abs(z):.6f}' for z in pss.floquet[:4])}")
+    lx = pss.output("#il:lx1")
+    print(f"  水晶の電流 {np.abs(lx).max() * 1e3:.2f} mA (片振幅)、x1 {np.ptp(pss.output('x1')):.2f} Vp-p、x2 {np.ptp(pss.output('x2')):.2f} Vp-p")
+    print(f"  クロックの立ち上がり (2.5 V): 周期の {pss.crossing('clk', 2.5) / pss.period:.4f}")
+    push = pss.pushing("vdd")
+    print(f"  電源電圧に対する周波数の感度 (PPV): {-push / pss.period * 1e6:+.3f} ppm/V")
+    ppv = pss.input_ppv("vdd")
+    print(f"  電源の位相感度 (1 周期内): {ppv.min():.3e} 〜 {ppv.max():.3e} 1/V")
+
+
+def cmd_ref1(args: argparse.Namespace) -> None:
+    """Ref-1 (ゲーム機風の生成回路) をブロック分割のモデルで計算し、ngspice または L0 と比べる。"""
+    from .circuit.ref1_sim import Ref1Model, evaluate_frame, oscillator_grid, plot_spice_compare
+    from .timing import FSC_NTSC
+
+    timing = TIMINGS[args.timing]()
+    if args.grid == "osc":
+        T, _ = oscillator_grid(log=print)
+        fsc = 1 / (8 * T)
+        print(f"格子: 主発振器の周期定常解から T = {T * 1e9:.6f} ns (fsc = {fsc / 1e6:.6f} MHz、{(fsc / FSC_NTSC - 1) * 1e6:+.2f} ppm)")
+    else:
+        T = 1.0 / timing.fs
+        print(f"格子: 規格の値 T = {T * 1e9:.6f} ns")
+    if args.calibrate:
+        from .circuit.ref1_sim import calibrate
+
+        print("出力のレベルの調整 (白 714 mV、同期 −286 mV、バースト 286 mV p-p):")
+        p, _ = calibrate(timing, T, log=print)
+        print(f"trim_y = {p.trim_y:.5f}、trim_sync = {p.trim_sync:.5f}、trim_c = {p.trim_c:.5f}")
+        return
+    t0 = time.perf_counter()
+    model = Ref1Model(timing, T, log=print)
+    print(f"モデルの準備 {time.perf_counter() - t0:.1f} s (OUT: {model.out_dk.d} 状態、変調器の表: 区間内 {model.mod.M} 点)")
+    outdir = Path(args.out)
+    outdir.mkdir(parents=True, exist_ok=True)
+    img = _make_input(args, timing.height, model.gen.picture_window()[1])
+    codes = model.gen.quantize(img)
+
+    if args.spice is not None:
+        n0 = args.spice * timing.samples_per_line - args.pre
+        n = args.samples
+        t1 = time.perf_counter()
+        r = model.simulate(n0, n, codes)
+        t2 = time.perf_counter()
+        sp = model.run_spice(n0, n, codes, tmax=T / args.div)
+        t3 = time.perf_counter()
+        sk = args.skip
+        print(f"ライン {args.spice} の前 {args.pre} サンプルから {n} サンプル (最初の {sk} サンプルは比べない)。"
+              f"モデル {t2 - t1:.1f} s、ngspice (最大刻み T/{args.div}) {t3 - t2:.1f} s")
+        rows = [("out", r.y, sp["out"]), ("vsu", r.vs[0], sp["vsu"]), ("vsv", r.vs[1], sp["vsv"]),
+                ("cu", r.extra["cu"], sp["cu"]), ("cv", r.extra["cv"], sp["cv"])]  # fmt: skip
+        print(f"{'信号':6s} {'p-p [V]':>8s} {'最大誤差':>10s} {'(p-p 比)':>9s} {'RMS (p-p 比)':>12s}")
+        for name, a, b in rows:
+            e = a[sk:] - b[sk:]
+            pp = float(np.ptp(b[sk:]))
+            print(f"{name:6s} {pp:8.4f} {np.abs(e).max() * 1e3:8.3f}mV {np.abs(e).max() / pp:9.2e} {np.sqrt(np.mean(e**2)) / pp:12.2e}")
+        tk = np.arange(n) * T
+        plot_spice_compare(tk[sk:], r.y[sk:], sp["out"][sk:], outdir / "spice_compare.png", f"Ref-1 composite, line {args.spice}")
+        np.savez(outdir / "spice_compare.npz", t=tk, model=r.y, spice=sp["out"])
+        print(f"出力: {outdir.resolve()}")
+        return
+
+    t1 = time.perf_counter()
+    ev = evaluate_frame(model, img, args.frame, yc=args.yc, log=print)
+    print(f"1 フレームの計算と復調 {time.perf_counter() - t1:.1f} s。回路の遅延 {ev.delay:.2f} サンプル ({ev.delay * T * 1e9:.1f} ns)")
+    for name, dm in (("Ref-1", ev.demod_ref1), ("L0", ev.demod_l0)):
+        amp = dm.burst_amplitude_pp
+        ok = ~np.isnan(amp)
+        print(f"  {name:5s} バースト {np.mean(amp[ok]):.2f} IRE p-p (ばらつき {np.std(amp[ok]):.3f})、位相の補正 {dm.phase_error_deg:+.2f}°")
+    if not args.image and args.pattern in ("bars75", "bars100"):
+        print(f"{'bar':8s} {'Y':>7s} {'amp':>7s} {'angle':>8s}   (L0: Y / amp / angle)")
+        for a, b in zip(measure_bars(ev.demod_ref1, ev.decoder), measure_bars(ev.demod_l0, ev.decoder)):
+            ang = f"{a.angle_deg:8.2f}" if b.amplitude > 0.5 else "       -"
+            angb = f"{b.angle_deg:7.2f}" if b.amplitude > 0.5 else "      -"
+            print(f"{a.name:8s} {a.y:7.2f} {a.amplitude:7.2f} {ang}   ({b.y:6.2f} / {b.amplitude:6.2f} / {angb})")
+    print(f"同期を基準にした遅延 (回路の群遅延): 輝度 {ev.luma_delay * T * 1e9:.0f} ns、色 {ev.chroma_delay * T * 1e9:.0f} ns、"
+          f"Y/C の差 {(ev.chroma_delay - ev.luma_delay) * T * 1e9:+.1f} ns")
+    print(f"L0 との差 (復調画像の PSNR): 同期でそろえて {ev.psnr:.1f} dB、輝度の遅延を戻して {ev.psnr_aligned:.1f} dB")
+    save_image(model.gen.code_image(codes), outdir / "input.png", scale=args.scale)
+    save_image(ev.image_ref1, outdir / "decoded_ref1.png", scale=args.scale)
+    save_image(ev.image_l0, outdir / "decoded_l0.png", scale=args.scale)
+    vt = ev.decoder.timing
+    mid = vt.active_lines[vt.height // 2]
+    from .timing import VOLTS_PER_IRE
+
+    # 出力は AC 結合なので、映像の平均レベルで直流が動く。波形モニタには直流再生 (クランプ) した波形を出す
+    clamped = IdealDecoder(vt, DecoderConfig(clamp=True)).restore_levels(ev.composite / VOLTS_PER_IRE) * VOLTS_PER_IRE
+    plot_waveform(clamped, vt, outdir / "waveform.png", highlight_line=mid)
+    plot_vectorscope(ev.demod_ref1, vt, outdir / "vectorscope.png")
+    np.save(outdir / "composite.npy", ev.composite.astype(np.float32))
+    print(f"出力: {outdir.resolve()}")
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(prog="compositesim")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -226,6 +330,28 @@ def main() -> None:
     dg.add_argument("--n", type=int, default=8, help="fs = n × fsc")
     dg.add_argument("--bias", type=float, default=2.0, help="ブランキング時のベース電位 [V]")
     dg.set_defaults(func=cmd_dgdp)
+
+    osc = sub.add_parser("osc", help="主発振器 (水晶のピアス発振) の周期定常解と位相感度")
+    osc.add_argument("--m", type=int, default=128, help="1 周期のステップ数")
+    osc.set_defaults(func=cmd_osc)
+
+    r1 = sub.add_parser("ref1", help="Ref-1 (ゲーム機風の生成回路) を計算し、L0 (1 フレーム) または ngspice (短区間) と比べる")
+    r1.add_argument("--pattern", default="bars75", help="bars75 | bars100 | ramp | multiburst | smooth")
+    r1.add_argument("--image", help="入力画像のパス")
+    r1.add_argument("--timing", default="240p", choices=sorted(TIMINGS))
+    r1.add_argument("--width", type=int, default=256, help="画像の横画素数 (Ref-1 は 256 画素)")
+    r1.add_argument("--grid", default="osc", choices=["osc", "nominal"], help="格子の間隔: 主発振器の周期定常解 / 規格の値")
+    r1.add_argument("--yc", default="comb", choices=["notch", "comb"])
+    r1.add_argument("--frame", type=int, default=0)
+    r1.add_argument("--spice", type=int, metavar="LINE", help="ライン LINE の近くの短区間を ngspice (回路全体) と比べる")
+    r1.add_argument("--samples", type=int, default=1900, help="ngspice と比べるサンプル数")
+    r1.add_argument("--pre", type=int, default=40, help="ラインの先頭より前から始めるサンプル数")
+    r1.add_argument("--skip", type=int, default=40, help="最初に比べないサンプル数 (変調器の立ち上がり)")
+    r1.add_argument("--div", type=int, default=64, help="ngspice の最大刻み = T / div")
+    r1.add_argument("--calibrate", action="store_true", help="加算器の利得の調整値 (trim) を求めて表示する")
+    r1.add_argument("--scale", type=int, default=2)
+    r1.add_argument("--out", default="out/ref1")
+    r1.set_defaults(func=cmd_ref1)
     args = ap.parse_args()
     if not sys.stdout.isatty():  # パイプ / リダイレクト時は UTF-8 で出す
         sys.stdout.reconfigure(encoding="utf-8")

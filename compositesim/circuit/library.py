@@ -3,11 +3,13 @@
 どれも入力 = 独立電圧源 (理想的な前段出力や電源)、出力 = ノード電圧。
 - `LINEAR_BLOCKS`: 線形ブロック (Phase 2)
 - `NONLINEAR_BLOCKS`: 非線形デバイスを含むブロック (Phase 3)。トランジスタは 2N3904 (公開の SPICE モデル)。
+- 発振器 (Phase 4): 水晶 (BVD 等価回路) + CMOS インバータのピアス発振回路 (`pierce_oscillator`)。
 """
 
 from __future__ import annotations
 
 import math
+from dataclasses import dataclass
 
 from ..timing import FSC_NTSC
 from .netlist import Circuit
@@ -197,3 +199,73 @@ NONLINEAR_BLOCKS = {
     "emitter_follower": emitter_follower,
     "gilbert_modulator": gilbert_modulator,
 }
+
+
+# ---- 発振器 (Phase 4) -------------------------------------------------------------------------------------------
+
+# CMOS インバータ (74HCU04 程度の駆動力: 5 V で VOL 0.4 V のとき約 6 mA)。容量は回路側に線形の C で置く。
+NMOS_HC = dict(VTO=0.75, KP=100e-6, LAMBDA=0.05)
+PMOS_HC = dict(VTO=-0.75, KP=40e-6, LAMBDA=0.05)
+W_N, W_P, L_CH = 37e-6, 92.5e-6, 1e-6
+
+
+@dataclass(frozen=True)
+class Crystal:
+    """水晶振動子の BVD 等価回路 (直列 R1-L1-C1 に並列 C0)。`f_load` は負荷容量 `c_load` での発振周波数 (仕様値)。"""
+
+    f_load: float = 4 * FSC_NTSC
+    c_load: float = 20e-12
+    r1: float = 25.0
+    c1: float = 18e-15
+    c0: float = 5e-12
+
+    @property
+    def f_series(self) -> float:
+        return self.f_load / math.sqrt(1.0 + self.c1 / (self.c0 + self.c_load))
+
+    @property
+    def l1(self) -> float:
+        return 1.0 / ((2 * math.pi * self.f_series) ** 2 * self.c1)
+
+    @property
+    def q(self) -> float:
+        return 2 * math.pi * self.f_series * self.l1 / self.r1
+
+
+def cmos_inverter(ckt: Circuit, name: str, inp: str, out: str, vdd: str = "vdd", c_in: float = 5e-12, c_miller: float = 1e-12) -> Circuit:
+    """CMOS インバータ 1 段 (PMOS + NMOS、基板はソースに接続)。入力容量と入出力間の容量を線形の C で置く。"""
+    ckt.M(f"{name}p", out, inp, vdd, vdd, "pch", W=W_P, L=L_CH)
+    ckt.M(f"{name}n", out, inp, "0", "0", "nch", W=W_N, L=L_CH)
+    ckt.C(f"{name}i", inp, "0", c_in).C(f"{name}m", inp, out, c_miller)
+    return ckt
+
+
+def pierce_oscillator(
+    xtal: Crystal = Crystal(),
+    vdd: float = 5.0,
+    c_a: float = 33e-12,
+    c_b: float = 33e-12,
+    r_f: float = 1e6,
+    r_d: float = 220.0,
+    c_out: float = 3e-12,
+    c_clk: float = 15e-12,
+) -> Circuit:
+    """主発振器: 水晶 + CMOS インバータのピアス発振回路 (4fsc = 14.31818 MHz) と、クロックのバッファ。
+
+    - U1 (x1 → x2): 発振用のインバータ。`r_f` で中点にバイアスする。
+    - 水晶は x1 と x3 の間。x2 → `r_d` → x3。`c_a` (x1)、`c_b` (x3) が負荷容量。
+    - U2 (x2 → clk): クロックのバッファ。clk にはカウンタの入力容量 `c_clk` がつく。
+    - 出力: x1、x2、clk、水晶の電流 (lx、動作の確認と位相の基準に使う)。入力は vdd だけ。
+    """
+    ckt = Circuit("pierce_oscillator")
+    ckt.model("nch", "nmos", **NMOS_HC).model("pch", "pmos", **PMOS_HC)
+    ckt.V("dd", "vdd", "0", vdd)
+    cmos_inverter(ckt, "u1", "x1", "x2")
+    ckt.R("f", "x2", "x1", r_f).R("d", "x2", "x3", r_d)
+    ckt.C("a", "x1", "0", c_a).C("b", "x3", "0", c_b).C("o", "x2", "0", c_out)
+    # 水晶 (BVD): x1 − R1 − L1 − C1 − x3、並列に C0
+    ckt.R("x1", "x1", "xm1", xtal.r1).L("x1", "xm1", "xm2", xtal.l1).C("x1", "xm2", "x3", xtal.c1).C("x0", "x1", "x3", xtal.c0)
+    cmos_inverter(ckt, "u2", "x2", "clk")
+    ckt.C("clk", "clk", "0", c_clk)
+    ckt.output("x1", "x1").output("x2", "x2").output("clk", "clk").output_current("lx", "lx1")
+    return ckt

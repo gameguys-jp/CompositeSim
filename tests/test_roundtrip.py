@@ -73,3 +73,17 @@ def test_decoder_tracks_burst_phase():
     for m, t in zip(measure_bars(d, dec), bar_targets(0.75)):
         if t.name in STANDARD_ANGLES:
             assert abs(m.angle_deg - t.angle_deg) < 0.05
+
+
+def test_clamp_and_agc_restore_levels():
+    """AC 結合のような直流のずれ (ゆっくり動く) と利得の違いを、直流再生と AGC で元に戻せる。"""
+    tm = ntsc_240p()
+    img = smooth_test_image(320, tm.height)
+    sig = IdealEncoder(tm).encode(img)
+    ref = IdealDecoder(tm).decode(sig, width=320)
+    n = np.arange(len(sig))
+    distorted = 0.83 * sig + 0.12 + 0.05 * np.sin(2 * np.pi * n / len(sig))  # ゆっくり動く直流 + 利得
+    out = IdealDecoder(tm, DecoderConfig(clamp=True, agc=True)).decode(distorted, width=320)
+    assert _psnr(ref, out) > 40.0
+    bad = IdealDecoder(tm).decode(distorted, width=320)
+    assert _psnr(ref, bad) < 25.0

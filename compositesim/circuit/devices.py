@@ -1,9 +1,11 @@
-"""非線形デバイス (ダイオード、BJT) のモデル。ngspice (dioload.c / bjtload.c) と同じ式を使う。
+"""非線形デバイス (ダイオード、BJT、MOSFET) のモデル。ngspice (dioload.c / bjtload.c / mos1load.c) と同じ式を使う。
 
 - 温度は TNOM = 27 °C のまま (温度係数は扱わない)。
 - 直流電流: ngspice と同じ。深い逆バイアスの 3 次近似、接合ごとと C–E 間の gmin (既定 1e-12 S) も含める。
 - 電荷: 空乏容量 (FC による線形化を含む) と拡散電荷 (BJT は TF・XTF・VTF・ITF・TR、ダイオードは TT)。
 - 寄生抵抗 (RS / RB / RC / RE) は一定値として、内部ノードと線形抵抗に展開する (`nonlinear.expand_devices`)。
+- MOSFET は level 1 (Shichman–Hodges) の直流部分だけ: VTO KP GAMMA PHI LAMBDA LD と、基板接合の IS (+ gmin)。
+  ゲート容量 (TOX・CGSO など) と接合容量は扱わない (必要な容量は回路側に線形の C で置く)。W・L は素子ごとの値。
 - 未対応: ダイオードの降伏 (BV)、BJT の XCJC < 1・基板容量・超過位相・電流依存のベース抵抗 (IRB)。
 
 関数は complex-step 微分に対応させてある (分岐の判定は実部で行い、解析的な演算だけを使う)。
@@ -107,34 +109,78 @@ class BJTModel:
         return {f.name: getattr(self, f.name) for f in fields(self) if f.name != "polarity"}
 
 
-DeviceModel = DiodeModel | BJTModel
+@dataclass(frozen=True)
+class MOSModel:
+    """MOSFET level 1 (ngspice mos1)。PMOS の VTO は負の値で書く (SPICE と同じ)。"""
+
+    polarity: str = "nmos"  # "nmos" / "pmos"
+    VTO: float = 0.0
+    KP: float = 2e-5
+    GAMMA: float = 0.0
+    PHI: float = 0.6
+    LAMBDA: float = 0.0
+    IS: float = 1e-14
+    LD: float = 0.0
+
+    kind = "m"
+
+    def __post_init__(self):
+        if self.polarity not in ("nmos", "pmos"):
+            raise ValueError(f"polarity は nmos / pmos: {self.polarity!r}")
+        if self.PHI <= 0.0:
+            raise ValueError("PHI は正の値")
+
+    @property
+    def sign(self) -> float:
+        return 1.0 if self.polarity == "nmos" else -1.0
+
+    def spice_params(self) -> dict[str, float]:
+        return {f.name: getattr(self, f.name) for f in fields(self) if f.name != "polarity"}
+
+    def beta(self, w: float, l: float) -> float:
+        """KP W / (L − 2 LD)。"""
+        leff = l - 2.0 * self.LD
+        if leff <= 0.0:
+            raise ValueError("実効チャネル長 L − 2 LD が正でない")
+        return self.KP * w / leff
+
+
+DeviceModel = DiodeModel | BJTModel | MOSModel
 
 # SPICE のパラメータ名の別名
 _ALIASES = {"va": "VAF", "vb": "VAR", "ik": "IKF", "c2": "ISE", "c4": "ISC", "cjs": "CJS", "cj0": "CJO", "pb": "VJ"}
+_KINDS = {"d": DiodeModel, "npn": BJTModel, "pnp": BJTModel, "nmos": MOSModel, "pmos": MOSModel}
 
 
 def make_model(kind: str, **params) -> DeviceModel:
-    """kind: "d" / "npn" / "pnp"。パラメータ名は大文字小文字を区別しない。未知の名前はエラー。"""
+    """kind: "d" / "npn" / "pnp" / "nmos" / "pmos"。パラメータ名は大文字小文字を区別しない。未知の名前はエラー。
+
+    MOSFET の LEVEL は 1 だけを受け付ける。
+    """
     k = kind.lower()
-    cls = DiodeModel if k == "d" else BJTModel
+    if k not in _KINDS:
+        raise ValueError(f"未対応のモデルの種類: {kind!r}")
+    cls = _KINDS[k]
     names = {f.name.upper(): f.name for f in fields(cls)}
     kw = {}
     for key, val in params.items():
+        if cls is MOSModel and key.lower() == "level":
+            if float(val) != 1.0:
+                raise ValueError("MOSFET は LEVEL=1 だけに対応しています")
+            continue
         up = _ALIASES.get(key.lower(), key).upper()
-        if up not in names:
+        if up not in names or up == "POLARITY":
             raise ValueError(f"{kind} モデルの未対応のパラメータ: {key}")
         kw[names[up]] = float(val)
-    if cls is BJTModel:
-        if k not in ("npn", "pnp"):
-            raise ValueError(f"BJT の種類は npn / pnp: {kind!r}")
+    if cls is not DiodeModel:
         kw["polarity"] = k
     return cls(**kw)
 
 
 def model_to_spice(name: str, model: DeviceModel) -> str:
     """ngspice の .model 行 (無限大・既定値の項目は省く)。"""
-    default = type(model)() if isinstance(model, DiodeModel) else BJTModel(polarity=model.polarity)
-    items = []
+    default = type(model)() if isinstance(model, DiodeModel) else type(model)(polarity=model.polarity)
+    items = ["LEVEL=1"] if isinstance(model, MOSModel) else []
     for key, val in model.spice_params().items():
         if val == getattr(default, key) or not math.isfinite(val):
             continue
@@ -210,6 +256,10 @@ class ParamArrays:
         if kind == "d":
             self.vte = self.N * VT
             self.depl = _Depl.of(self.CJO, self.VJ, self.M, self.FC)
+        elif kind == "m":
+            self.sqphi = np.sqrt(self.PHI)
+            self.vto_n = self.SIGN * self.VTO  # NMOS 換算のしきい値 (PMOS の VTO < 0 → 正)
+            self.beta = np.ones_like(self.KP)  # 素子ごとの W / L で上書きする (`NonlinearCircuit`)
         else:
             self.vtf, self.vtr = self.NF * VT, self.NR * VT
             self.vte, self.vtc = self.NE * VT, self.NC * VT
@@ -225,7 +275,10 @@ class ParamArrays:
     @classmethod
     def of(cls, models: list[DeviceModel]) -> ParamArrays:
         keys = [f.name for f in fields(models[0]) if f.name != "polarity"]
-        return cls({k: np.array([getattr(m, k) for m in models], dtype=float) for k in keys}, models[0].kind)
+        p = {k: np.array([getattr(m, k) for m in models], dtype=float) for k in keys}
+        if models[0].kind == "m":
+            p["SIGN"] = np.array([m.sign for m in models])
+        return cls(p, models[0].kind)
 
 
 def diode_eval(vd, P: ParamArrays, gmin: float = GMIN):
@@ -256,6 +309,44 @@ def bjt_eval(vbe, vbc, P: ParamArrays, gmin: float = GMIN):
     qbe = P.TF * cbe_q + P.depl_be(vbe)
     qbc = P.TR * cbc + P.depl_bc(vbc)
     return ic, ib, qbe, qbc
+
+
+def _mos_junction(v, isat, gmin):
+    """mos1load の基板接合: v ≤ −3 Vt では gmin v − Is、それ以外は Is (e^{v/Vt} − 1) + gmin v。"""
+    fwd = v.real > -3.0 * VT
+    a = np.where(fwd, v, 0.0) / VT
+    ex = np.exp(np.where(a.real > 709.0, 709.0, a))  # MAX_EXP_ARG
+    return np.where(fwd, isat * (ex - 1.0), -isat) + gmin * v
+
+
+def mos_eval(vgs, vds, vbs, P: ParamArrays, gmin: float = GMIN):
+    """NMOS 換算の端子電圧 (vgs, vds, vbs) → (ids, ibd, ibs)。
+
+    ids はチャネル電流 (d → s)、ibd・ibs は基板接合の電流 (b → d、b → s)。ドレイン端子の電流は ids − ibd。
+    vds < 0 ではドレインとソースを入れ替える (mos1load の mode = −1)。遮断領域 (vgst ≤ 0) の電流は 0。
+    """
+    vbd = vbs - vds
+    ibs = _mos_junction(vbs, P.IS, gmin)
+    ibd = _mos_junction(vbd, P.IS, gmin)
+    fwd = vds.real >= 0.0
+    vdsm = np.where(fwd, vds, -vds)
+    vgsm = np.where(fwd, vgs, vgs - vds)
+    vbsm = np.where(fwd, vbs, vbd)
+    neg = vbsm.real <= 0.0
+    s_neg = np.sqrt(P.PHI - np.where(neg, vbsm, 0.0))
+    s_pos = P.sqphi - np.where(neg, 0.0, vbsm) / (2.0 * P.sqphi)
+    s_pos = np.where(s_pos.real > 0.0, s_pos, 0.0)
+    sarg = np.where(neg, s_neg, s_pos)
+    von = P.vto_n - P.GAMMA * P.sqphi + P.GAMMA * sarg
+    vgst = vgsm - von
+    on = vgst.real > 0.0
+    vg = np.where(on, vgst, 0.0)
+    betap = P.beta * (1.0 + P.LAMBDA * vdsm)
+    sat = vg.real <= vdsm.real
+    cd = np.where(sat, 0.5 * betap * vg * vg, betap * vdsm * (vg - 0.5 * vdsm))
+    cd = np.where(on, cd, 0.0)
+    ids = np.where(fwd, cd, -cd)
+    return ids, ibd, ibs
 
 
 def pn_vcrit(isat: np.ndarray, vtn: np.ndarray) -> np.ndarray:

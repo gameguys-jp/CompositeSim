@@ -183,13 +183,20 @@ class ModalSystem:
                 if is_real:
                     W, Ab = W.real.astype(complex), Ab.real.astype(complex)
             else:
-                P = np.eye(n, dtype=complex)
-                for i in g:
-                    P = P @ ((A - lam[i] * np.eye(n)) / nrm)
+                # 不変部分空間: クラスタの固有値を左上に並べ替えた Schur 分解の先頭の列 (正規直交)。
+                # 同じ部品が並んだ回路 (同じ RC のロジック出力が多数など) では、重複度が大きくなる
+                center = lam[g].mean()
+                rad = np.abs(lam[g] - center).max()
+                others = np.delete(lam, g)
+                gap = np.abs(others - center).min() if len(others) else np.inf
+                r = rad + 0.5 * (gap - rad) if np.isfinite(gap) else 2 * rad + nrm
                 if is_real:
-                    P = P.real
-                _, _, Vh = np.linalg.svd(P)
-                W = Vh[-len(g) :].conj().T
+                    _, Zs, sdim = scipy.linalg.schur(A, output="real", sort=lambda x, y: abs(complex(x, y) - center) <= r)
+                else:
+                    _, Zs, sdim = scipy.linalg.schur(A.astype(complex), output="complex", sort=lambda z: abs(z - center) <= r)
+                if sdim != len(g):
+                    raise np.linalg.LinAlgError("重なった固有値の不変部分空間を求められません (Schur の並べ替え)")
+                W = Zs[:, :sdim]
                 Ab0 = W.conj().T @ A @ W
                 if np.linalg.norm(A @ W - W @ Ab0) > 1e-7 * nrm:
                     raise np.linalg.LinAlgError("重なった固有値の不変部分空間を求められません")

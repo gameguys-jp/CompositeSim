@@ -1,17 +1,20 @@
-"""非線形デバイス (ダイオード、BJT) のモデル式と、ネットリストでの扱い。ngspice との比較は test_golden_nonlinear.py。"""
+"""非線形デバイス (ダイオード、BJT、MOSFET) のモデル式と、ネットリストでの扱い。ngspice との比較は test_golden_nonlinear.py。"""
 
 import numpy as np
 import pytest
 
-from compositesim.circuit.devices import VT, BJTModel, DiodeModel, ParamArrays, bjt_eval, diode_eval, make_model, model_to_spice
-from compositesim.circuit.library import D1N4148, NONLINEAR_BLOCKS, Q2N3904, emitter_follower
+from compositesim.circuit.devices import VT, BJTModel, DiodeModel, MOSModel, ParamArrays, bjt_eval, diode_eval, make_model, model_to_spice, mos_eval
+from compositesim.circuit.library import D1N4148, NONLINEAR_BLOCKS, NMOS_HC, PMOS_HC, Q2N3904, emitter_follower, pierce_oscillator
 from compositesim.circuit.netlist import Circuit
 from compositesim.circuit.nonlinear import NonlinearCircuit
 
 
-@pytest.mark.parametrize("name", list(NONLINEAR_BLOCKS))
+JAC_BLOCKS = {**NONLINEAR_BLOCKS, "pierce_oscillator": pierce_oscillator}
+
+
+@pytest.mark.parametrize("name", list(JAC_BLOCKS))
 def test_complex_step_jacobian_matches_finite_difference(name):
-    nlc = NonlinearCircuit(NONLINEAR_BLOCKS[name]())
+    nlc = NonlinearCircuit(JAC_BLOCKS[name]())
     op = nlc.dc()
     rng = np.random.default_rng(0)
     v = op.v + 0.02 * rng.standard_normal((3, nlc.n_v))
@@ -78,3 +81,52 @@ def test_pnp_mirrors_npn():
     vn, vp = n.dc().node_voltages(n), p.dc().node_voltages(p)
     for node in ("b", "e"):
         assert vp[node] == pytest.approx(-vn[node], abs=1e-12)
+
+
+def test_mos_regions():
+    """遮断・線形・飽和の各領域の式 (level 1) と、ドレインとソースの入れ替え (vds < 0)。"""
+    m = MOSModel(polarity="nmos", VTO=0.8, KP=50e-6, LAMBDA=0.02)
+    P = ParamArrays.of([m])
+    P.beta = np.array([m.beta(10e-6, 1e-6)])
+    b = P.beta[0]
+    vgs = np.array([[0.5], [2.0], [2.0], [2.0]])
+    vds = np.array([[1.0], [0.3], [3.0], [-0.3]])
+    ids, _, _ = mos_eval(vgs, vds, np.zeros_like(vgs), P)
+    assert abs(ids[0, 0]) < 1e-12  # 遮断 (接合の漏れ電流だけ)
+    assert ids[1, 0] == pytest.approx(b * 0.3 * (1.2 - 0.15) * (1 + 0.02 * 0.3), rel=1e-9)
+    assert ids[2, 0] == pytest.approx(b / 2 * 1.2**2 * (1 + 0.02 * 3.0), rel=1e-9)
+    # vds < 0: ソースとドレインが入れ替わり、vgd = 2.3 がゲート電圧になる
+    assert ids[3, 0] == pytest.approx(-b * 0.3 * (1.5 - 0.15) * (1 + 0.02 * 0.3), rel=1e-9)
+
+
+def test_mos_spice_round_trip():
+    ckt = pierce_oscillator()
+    text = ckt.to_spice()
+    assert "level=1" in text.lower()
+    back = Circuit.from_spice(text)
+    assert back.models == ckt.models
+    for a, b in zip(back.devices, ckt.devices):
+        assert a.name == b.name and a.nodes == b.nodes and a.params == b.params
+
+
+def test_cmos_inverter_transfer():
+    """CMOS インバータの直流の伝達特性: 両端で電源レールに張りつき、しきい値 (中点) は β 比で決まる。"""
+    vdd = 5.0
+    kn, kp = NMOS_HC["KP"], PMOS_HC["KP"]
+    vt = NMOS_HC["VTO"]
+    # 飽和どうしの釣り合い (λ を無視): kn (v − vt)² = kp (vdd − v − vt)²、W は library の比 (2.5) を使う
+    r = np.sqrt(kp * 2.5 / kn)
+    v_mid = (vt + r * (vdd - vt)) / (1 + r)
+
+    def out(vin):
+        c = Circuit()
+        c.model("nch", "nmos", **NMOS_HC).model("pch", "pmos", **PMOS_HC)
+        c.V("dd", "vdd", "0", vdd).V("in", "in", "0", vin)
+        c.M("p", "o", "in", "vdd", "vdd", "pch", W=92.5e-6, L=1e-6).M("n", "o", "in", "0", "0", "nch", W=37e-6, L=1e-6)
+        c.output("o", "o")
+        nlc = NonlinearCircuit(c)
+        return float(nlc.dc().y[0])
+
+    assert out(0.0) == pytest.approx(vdd, abs=1e-3)
+    assert out(vdd) == pytest.approx(0.0, abs=1e-3)
+    assert out(v_mid - 0.1) > 3.5 and out(v_mid + 0.1) < 1.5

@@ -10,7 +10,8 @@
 - ノード名・素子名は大文字小文字を区別しない (SPICE と同じ。内部では小文字にする)。
 - 素子名は SPICE の頭文字を含めずに書いてもよい ("1" → R なら "r1")。
 - 独立電源 (V / I) はすべて回路の入力になる。`dc` はシミュレーション時に入力を与えないときの既定値。
-- 非線形デバイス (ダイオード D、BJT Q) は `model()` で定義したモデル名を参照する。
+- 非線形デバイス (ダイオード D、BJT Q、MOSFET M) は `model()` で定義したモデル名を参照する。
+  MOSFET の W・L は素子ごとの値 (`Element.params`)。
 """
 
 from __future__ import annotations
@@ -22,6 +23,7 @@ from dataclasses import dataclass, field
 from .devices import DeviceModel, make_model, model_to_spice
 
 GROUND_NAMES = frozenset({"0", "gnd"})
+DEVICE_KINDS = ("d", "q", "m")
 
 _SUFFIX = {
     "f": 1e-15,
@@ -65,11 +67,20 @@ def _norm(name: str) -> str:
 
 @dataclass(frozen=True)
 class Element:
-    kind: str  # SPICE の頭文字 (r c l v i e g f h k d q) または "opamp"
+    kind: str  # SPICE の頭文字 (r c l v i e g f h k d q m) または "opamp"
     name: str  # 頭文字を含む完全な名前 (小文字)
     nodes: tuple[str, ...]
     value: float = 0.0
-    ref: tuple[str, ...] = ()  # F/H の制御電源、K の結合インダクタ、D/Q のモデル名
+    ref: tuple[str, ...] = ()  # F/H の制御電源、K の結合インダクタ、D/Q/M のモデル名
+    params: tuple[tuple[str, float], ...] = ()  # 素子ごとのパラメータ (MOSFET の W・L)
+
+    def param(self, key: str, default: float | None = None) -> float:
+        for k, v in self.params:
+            if k == key:
+                return v
+        if default is None:
+            raise KeyError(f"{self.name}: パラメータ {key} がない")
+        return default
 
 
 @dataclass(frozen=True)
@@ -88,14 +99,14 @@ class Circuit:
     _names: dict[str, Element] = field(default_factory=dict, repr=False)
 
     # ---- 素子 ------------------------------------------------------------
-    def _add(self, kind: str, name: str, nodes, value=0.0, ref=()) -> Circuit:
+    def _add(self, kind: str, name: str, nodes, value=0.0, ref=(), params=()) -> Circuit:
         letter = "x" if kind == "opamp" else kind
         n = _norm(name)
         if not n.startswith(letter):
             n = letter + n
         if n in self._names:
             raise ValueError(f"素子名が重複しています: {n}")
-        el = Element(kind, n, tuple(_norm(x) for x in nodes), float(value), tuple(_norm(r) for r in ref))
+        el = Element(kind, n, tuple(_norm(x) for x in nodes), float(value), tuple(_norm(r) for r in ref), tuple(params))
         self.elements.append(el)
         self._names[n] = el
         return self
@@ -152,7 +163,7 @@ class Circuit:
 
     # ---- 非線形デバイス ----------------------------------------------------
     def model(self, name: str, kind: str, **params) -> Circuit:
-        """デバイスモデルを定義する。kind は "d" / "npn" / "pnp"。パラメータは SPICE の名前 (IS=…, BF=… など)。"""
+        """デバイスモデルを定義する。kind は "d" / "npn" / "pnp" / "nmos" / "pmos"。パラメータは SPICE の名前 (IS=…, BF=… など)。"""
         n = _norm(name)
         m = make_model(kind, **params)
         if n in self.models and self.models[n] != m:
@@ -160,14 +171,13 @@ class Circuit:
         self.models[n] = m
         return self
 
-    def _device(self, kind, name, nodes, model):
+    def _device(self, kind, name, nodes, model, params=()):
         mn = _norm(model)
         if mn not in self.models:
             raise ValueError(f"{kind}{name}: モデル {mn} が定義されていません (Circuit.model で定義してください)")
-        want = "d" if kind == "d" else "q"
-        if self.models[mn].kind != want:
+        if self.models[mn].kind != kind:
             raise ValueError(f"{kind}{name}: モデル {mn} の種類が合いません")
-        return self._add(kind, name, nodes, 1.0, ref=(mn,))
+        return self._add(kind, name, nodes, 1.0, ref=(mn,), params=params)
 
     def D(self, name: str, a: str, k: str, model: str) -> Circuit:
         """ダイオード (アノード a、カソード k)。"""
@@ -177,9 +187,16 @@ class Circuit:
         """バイポーラトランジスタ (コレクタ c、ベース b、エミッタ e)。"""
         return self._device("q", name, (c, b, e), model)
 
+    def M(self, name: str, d: str, g: str, s: str, b: str, model: str, W=1e-4, L=1e-4) -> Circuit:
+        """MOSFET (ドレイン d、ゲート g、ソース s、基板 b)。W・L の既定は ngspice と同じ 100 µm。"""
+        w, l = parse_value(W), parse_value(L)
+        if not (w > 0 and l > 0):
+            raise ValueError(f"m{name}: W・L は正の値")
+        return self._device("m", name, (d, g, s, b), model, params=(("w", w), ("l", l)))
+
     @property
     def devices(self) -> list[Element]:
-        return [el for el in self.elements if el.kind in ("d", "q")]
+        return [el for el in self.elements if el.kind in DEVICE_KINDS]
 
     # ---- 出力 ------------------------------------------------------------
     def output(self, name: str, p: str, n: str = "0") -> Circuit:
@@ -217,8 +234,8 @@ class Circuit:
         for el in sub.elements:
             if el.kind in ("v", "i") and not keep_inputs:
                 continue
-            ref = el.ref if el.kind in ("d", "q") else tuple(ename(r) for r in el.ref)  # モデル名は共通
-            new = Element(el.kind, ename(el.name), tuple(node(x) for x in el.nodes), el.value, ref)
+            ref = el.ref if el.kind in DEVICE_KINDS else tuple(ename(r) for r in el.ref)  # モデル名は共通
+            new = Element(el.kind, ename(el.name), tuple(node(x) for x in el.nodes), el.value, ref, el.params)
             if new.name in self._names:
                 raise ValueError(f"素子名が重複しています: {new.name}")
             self.elements.append(new)
@@ -278,6 +295,9 @@ class Circuit:
                     lines.append(f"e{el.name} {n[2]} 0 {n[0]} {n[1]} {format_value(opamp_gain)}")
                 case "d" | "q":
                     lines.append(f"{el.name} {' '.join(n)} {el.ref[0]}")
+                case "m":
+                    extra = " ".join(f"{k.upper()}={format_value(v)}" for k, v in el.params)
+                    lines.append(f"{el.name} {' '.join(n)} {el.ref[0]} {extra}")
         for name in sorted({el.ref[0] for el in self.devices}):
             lines.append(model_to_spice(name, self.models[name]))
         if options:
@@ -289,7 +309,7 @@ class Circuit:
 
     @classmethod
     def from_spice(cls, text: str, title: str | None = None) -> Circuit:
-        """SPICE サブセットを読む (R C L V I E G F H K D Q の 1 行素子、.model、継続行 "+"、コメント "*" / ";")。
+        """SPICE サブセットを読む (R C L V I E G F H K D Q M の 1 行素子、.model、継続行 "+"、コメント "*" / ";")。
 
         電源は DC 値だけを読む (過渡・AC の指定は無視する)。サブ回路は未対応。
         """
@@ -331,6 +351,14 @@ class Circuit:
                     c.D(name, tok[1], tok[2], tok[3])
                 case "q":
                     c.Q(name, tok[1], tok[2], tok[3], tok[4])
+                case "m":
+                    kw = {}
+                    for t in tok[6:]:
+                        k, _, v = t.partition("=")
+                        if k.lower() not in ("w", "l") or not v:
+                            raise ValueError(f"MOSFET の未対応のパラメータ: {t}")
+                        kw[k.upper()] = v
+                    c.M(name, tok[1], tok[2], tok[3], tok[4], tok[5], **kw)
                 case _:
                     raise ValueError(f"未対応の素子です: {s}")
         return c
