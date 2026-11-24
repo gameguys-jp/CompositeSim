@@ -448,6 +448,15 @@ def cmd_runtime(args: argparse.Namespace) -> None:
     print(f"出力: {outdir.resolve()}")
 
 
+def _anim_box(codes: np.ndarray, i: int, top: int) -> np.ndarray:
+    """画素のコードの上を横に動く白い四角 (フレーム i、1 フレーム 3 画素)。"""
+    c = codes.copy()
+    h, w = c.shape[:2]
+    x = (3 * i) % (w - 32)
+    c[h // 2 - 16 : h // 2 + 16, x : x + 32] = top
+    return c
+
+
 def _runtime_native(args, source, fs: float, n: int, channel, cfg, interlaced: bool, t0: float) -> None:
     """本番のランタイム (Rust + wgpu、`native/runtime`) で鎖を回す。source は `Ref1Gpu` (device="cpu") か L0 のフレーム (frames, n)。"""
     from .runtime import native_rt
@@ -468,26 +477,47 @@ def _runtime_native(args, source, fs: float, n: int, channel, cfg, interlaced: b
     w = dict(zip(info["wall_labels"], info["wall_us"]))
     print(f"同期 (step) の 1 フレーム: 計 {w['total'] / 1e3:.2f} ms (CPU: 記録 {(w['encode1'] + w['encode2']) / 1e3:.2f} ms、"
           f"遅いパス {w['slowpath'] / 1e3:.2f} ms、表 {w['tables'] / 1e3:.2f} ms)")  # fmt: skip
-    # パイプライン (submit): エミュレータの 1 フレームの間に GPU が進む。CPU が止まる時間を測る
+    # パイプライン (エミュレータの使い方): [エミュレータの 1 フレーム] → 画素を渡す → submit → 表示を読む。CPU が止まる時間を測る
     nc = native_rt.NativeChain(bundle, backend=args.backend)
-    block, parts = [], []
+    rows = (0, 1) if interlaced else (0, 2)  # 240p はフィールドの行だけ読む
+    pix = None
+    if not host:
+        bits = nc.pixel_size()[2]
+        codes0 = source.digital.codes.cpu().numpy()
+        frames = [_anim_box(codes0, i, (1 << bits) - 1) if args.anim else codes0 for i in range(args.frames)]
+        pix = [(c[..., 0] | (c[..., 1] << bits) | (c[..., 2] << 2 * bits)).astype(np.uint16) for c in frames]
+    tm, parts, gif = [], [], []
     keys = ("wait1_us", "slow_us", "tables_us", "encode1_us", "total_us")
     for i in range(args.frames):
         time.sleep(args.emu_ms / 1e3)
-        tc = time.perf_counter()
+        ta = time.perf_counter()
+        if pix is not None:
+            nc.set_pixels(pix[i])
+        tb = time.perf_counter()
         nc.submit(source[i] if host else None)
-        block.append(time.perf_counter() - tc)
+        tc = time.perf_counter()
+        img = nc.rgba(*rows)
+        td = time.perf_counter()
+        tm.append([tb - ta, tc - tb, td - tc, td - ta])
         inf = nc.info()
         parts.append([inf[k] for k in keys])
+        if args.anim:
+            gif.append(img[..., :3].copy())
     nc.flush()
     inf = nc.info()
-    med = float(np.median(block[2:] or block)) * 1e3
+    t = np.median(tm[2:] or tm, axis=0) * 1e3
     pm = np.median(parts[2:] or parts, axis=0) / 1e3
-    print(f"パイプライン (submit、エミュレータの時間 {args.emu_ms:.0f} ms) の 1 フレームで CPU が止まる時間: {med:.2f} ms (中央値)")
-    print(f"  内訳: 読み戻しの待ち {pm[0]:.2f} ms、遅いパス {pm[1]:.2f} ms、表 {pm[2]:.2f} ms、記録 + 送信 {pm[3]:.2f} ms (Rust の内側の計 {pm[4]:.2f} ms)")
+    print(f"パイプライン (エミュレータの時間 {args.emu_ms:.0f} ms をはさむ) の 1 フレームで CPU が止まる時間: {t[3]:.2f} ms (中央値)")
+    print(f"  画素を渡す {t[0]:.2f} ms、submit {t[1]:.2f} ms、表示の読み出し {t[2]:.2f} ms (表示は 1 フレーム前のもの)")
+    print(f"  submit の内訳: 読み戻しの待ち {pm[0]:.2f} ms、遅いパス {pm[1]:.2f} ms、表 {pm[2]:.2f} ms、記録 + 送信 {pm[3]:.2f} ms")
     if inf["late"]:
         print(f"  注意: 段 2 が遅いパスより先を読んだブロックが {inf['late']} 回 (lag を増やす)")
     outdir.mkdir(parents=True, exist_ok=True)
+    if gif:
+        from PIL import Image
+
+        ims = [Image.fromarray(g) for g in gif[1:]]
+        ims[0].save(outdir / "anim.gif", save_all=True, append_images=ims[1:], duration=1000 / 60, loop=0)
     rgb = nc.rgba()[..., :3].astype(np.float64) / 255.0
     nc.close()
     save_image(rgb[0::2], outdir / "display_even.png", scale=args.scale)
@@ -595,6 +625,7 @@ def main() -> None:
     ru.add_argument("--native", action="store_true", help="本番のランタイム (Rust + wgpu、native/runtime) で回す")
     ru.add_argument("--backend", default="", help="--native の GPU の API (vulkan | dx12 | 空なら既定)")
     ru.add_argument("--emu-ms", type=float, default=8.0, help="--native のパイプラインの計測で、エミュレータが 1 フレームに使う時間 (ms)")
+    ru.add_argument("--anim", action="store_true", help="--native の Ref-1 で、動く四角の画素を毎フレーム渡す (anim.gif を出す)")
     ru.add_argument("--scale", type=int, default=1)
     ru.add_argument("--out", default="out/runtime")
     ru.set_defaults(func=cmd_runtime)

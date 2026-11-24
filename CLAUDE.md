@@ -12,6 +12,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 - 現状 (2026-11-24): Phase 6 (実時間ランタイム、PyTorch / Triton のプロトタイプ) の後、本番のランタイム (Rust + wgpu、`native/runtime`) で
   鎖全体を動かした。GPU は Ref-1 込みで 1.5 ms / フィールド、パイプライン化した C ABI で CPU が止まるのは 0.8 ms (`docs/PLAN.md` §4.2・§4.3・§9)。
+  エミュレータ組み込み API (毎フレームの画素の入力、表示の読み出し、C ヘッダ `native/runtime/include/compositesim_rt.h`) もある。
   次は Phase 7 の残り (エミュレータ側の組み込み、Ref-2 / Ref-3 など)。
 - 決定事項、根拠、ロードマップ、進捗は `docs/PLAN.md` にある。設計判断を変えたときは `docs/PLAN.md` も更新する。
 
@@ -58,7 +59,10 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   - Rust の遅いパス (`native/slowpath`) は、初回 (またはソースが新しいとき) に cargo で自動ビルドされる。
   - `--native`: 本番のランタイム (Rust + wgpu) で回す。バンドルを `--out`/bundle に書き、GPU の時間 (G1 / G2)、同期の 1 フレーム、
     パイプライン (`--emu-ms`、既定 8 ms のエミュレータの時間をはさむ) で CPU が止まる時間を表示する。`--backend vulkan|dx12`。
+  - `--anim`: Ref-1 の鎖で、動く四角の画素を毎フレーム渡し (`set_pixels`)、表示を読み (`read_rgba`)、`anim.gif` を出す。
   - `native/runtime` も初回 (またはソースが新しいとき) に cargo で自動ビルドされる。動いている Python が DLL を読み込んでいるとビルドに失敗する。
+- C の組み込み例 (`native/runtime` で): `gcc -O2 -std=c11 -Iinclude examples/emu_demo.c target/release/compositesim_rt.dll -o emu_demo.exe`、
+  実行は `emu_demo BUNDLE FRAMES OUT.ppm` (DLL を PATH に置く)。BUNDLE は Ref-1 の鎖 (`runtime --native` の `--out`/bundle でよい)。
 
 ## コードの規約 (全モジュール共通)
 
@@ -177,9 +181,14 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 - 起動の数を増やさない: CPU の記録は 1 起動 4〜5 µs、送信は 1 回 40〜50 µs。新しい処理は前後のカーネルに融合する。
 - 雑音は WGSL の Philox4x32-10 で、Triton の `tl.randn` と同じ列 (CUDA 版と一致する。シードは [0, 2^31))。
 - エミュレータ向けは `csrt_chain_*` の C ABI。`submit` (パイプライン、表示は 1 フレーム遅れる) の後で `step` を使うときは `flush` する。
+  - C ABI を変えたら、`include/compositesim_rt.h`、`native_rt.py` の argtypes、`examples/emu_demo.c` をそろえる
+    (`test_c_header_demo` が gcc でビルドして ctypes と突き合わせる)。
+  - 画素は `set_pixels` (RGBA8 / DAC のコード u16 / パレット番号 u8)。GPU の `ref1.bits` が DAC のコード → 論理出力のビットにする
+    (画素のビットは論理信号の並びで連続 (`ref1.pix_shift` から r0..rB−1, g…, b…) を前提とし、`export_ref1` が確かめる)。
+  - 表示は G2 の最後で読み戻し用のバッファに写す。`read_rgba` は最後の G2 の送信 (`g2_sub`) だけを待つ。G2 と G1 は別の送信にする。
 - 検証: `tests/test_native_rt.py` で NumPy 版 (受像機・伝送路) と CUDA 版 (雑音、Ref-1 の鎖) と描いた行で比べる。
   許容は Y 1e-3 IRE、U / V 2e-4 IRE (伝送路は、横の傾きに比例する分を足す)。
-- DX12 は FXC では行列積のシェーダのコンパイルに 14 分以上かかる。既定は Vulkan。DX12 で使うなら DXC (`dxcompiler.dll`) にする (未検証)。
+- DX12 は FXC では行列積のシェーダのコンパイルに 14 分以上かかる。既定 (backend "") は Vulkan を先に探す。DX12 で使うなら DXC (`dxcompiler.dll`) にする (未検証)。
 
 ## 最優先の制約
 

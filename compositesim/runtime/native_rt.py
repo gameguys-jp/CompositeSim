@@ -87,7 +87,14 @@ def load() -> ctypes.CDLL:
     lib.csrt_chain_submit.restype = c_int
     lib.csrt_chain_flush.argtypes = [ctypes.c_void_p, ctypes.c_char_p, c_size]
     lib.csrt_chain_flush.restype = c_int
-    lib.csrt_chain_read_rgba.argtypes = [ctypes.c_void_p, ctypes.c_void_p, c_size, ctypes.c_char_p, c_size]
+    lib.csrt_chain_read_rgba.argtypes = [ctypes.c_void_p, ctypes.c_void_p, c_size, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_char_p, c_size]
+    lib.csrt_chain_pixel_size.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    lib.csrt_chain_pixel_size.restype = c_int
+    lib.csrt_chain_set_pixels.argtypes = [ctypes.c_void_p, ctypes.c_void_p, c_size, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, c_size,
+                                          ctypes.c_char_p, c_size]  # fmt: skip
+    lib.csrt_chain_set_pixels.restype = c_int
+    lib.csrt_chain_set_palette.argtypes = [ctypes.c_void_p, ctypes.c_void_p, c_size, ctypes.c_char_p, c_size]
+    lib.csrt_chain_set_palette.restype = c_int
     lib.csrt_chain_read_rgba.restype = c_int
     lib.csrt_chain_read_yuv.argtypes = [ctypes.c_void_p, ctypes.c_void_p, c_size, ctypes.c_char_p, c_size]
     lib.csrt_chain_read_yuv.restype = c_int
@@ -212,13 +219,53 @@ class NativeChain:
         if self.lib.csrt_chain_flush(self.h, err, ERR_LEN):
             raise RuntimeError(err.value.decode("utf-8", errors="replace"))
 
-    def rgba(self) -> np.ndarray:
-        """表示 (2H, W, 4) の uint8。"""
-        out = np.zeros(self.H2 * self.W, dtype=np.uint32)
-        err = self._err
-        if self.lib.csrt_chain_read_rgba(self.h, out.ctypes.data, out.size, err, ERR_LEN):
-            raise RuntimeError(err.value.decode("utf-8", errors="replace"))
-        return out.view(np.uint8).reshape(self.H2, self.W, 4)
+    def _check(self, rc: int) -> None:
+        if rc:
+            raise RuntimeError(self._err.value.decode("utf-8", errors="replace"))
+
+    def rgba(self, row0: int = 0, row_step: int = 1) -> np.ndarray:
+        """最後の G2 の後の表示 (行 row0 から row_step おき、W, 4) の uint8。"""
+        rows = -(-(self.H2 - row0) // row_step)
+        out = np.zeros(rows * self.W, dtype=np.uint32)
+        self._check(self.lib.csrt_chain_read_rgba(self.h, out.ctypes.data, out.size, row0, row_step, self._err, ERR_LEN))
+        return out.view(np.uint8).reshape(rows, self.W, 4)
+
+    PIX_RGBA8, PIX_CODE16, PIX_INDEX8 = 0, 1, 2
+
+    def pixel_size(self) -> tuple[int, int, int] | None:
+        """映像チップの出力 (横の画素数、行数、DAC のビット数)。Ref-1 の回路がなければ None。"""
+        out = np.zeros(3, dtype=np.uint32)
+        if self.lib.csrt_chain_pixel_size(self.h, out.ctypes.data):
+            return None
+        return int(out[0]), int(out[1]), int(out[2])
+
+    def set_pixels(self, pix: np.ndarray, fmt: int | None = None) -> None:
+        """次に送るフレームの画素。(H, W, 4) uint8 / (H, W) uint32 は RGBA8、(H, W) uint16 は DAC のコード、(H, W) uint8 はパレット番号。"""
+        a = np.asarray(pix)
+        if fmt is None:
+            if a.dtype == np.uint8 and a.ndim == 3 and a.shape[2] == 4:
+                fmt, a = self.PIX_RGBA8, a.view(np.uint32)[..., 0]
+            elif a.dtype == np.uint32 and a.ndim == 2:
+                fmt = self.PIX_RGBA8
+            elif a.dtype == np.uint16 and a.ndim == 2:
+                fmt = self.PIX_CODE16
+            elif a.dtype == np.uint8 and a.ndim == 2:
+                fmt = self.PIX_INDEX8
+            else:
+                raise ValueError(f"画素の形 {a.shape} {a.dtype} は扱えません")
+        h, w = a.shape[:2]
+        stride = a.strides[0]
+        if a.strides[1] != a.itemsize:
+            a = np.ascontiguousarray(a)
+            stride = a.strides[0]
+        n_bytes = stride * (h - 1) + w * a.itemsize
+        self._check(self.lib.csrt_chain_set_pixels(self.h, a.ctypes.data, n_bytes, fmt, w, h, stride, self._err, ERR_LEN))
+
+    def set_palette(self, rgba: np.ndarray) -> None:
+        """パレット (n, 4) uint8 または (n,) uint32 の RGBA8。"""
+        p = np.asarray(rgba)
+        p = np.ascontiguousarray(p.view(np.uint32)[..., 0] if p.dtype == np.uint8 else p, dtype=np.uint32)
+        self._check(self.lib.csrt_chain_set_palette(self.h, p.ctypes.data, p.size, self._err, ERR_LEN))
 
     def yuv(self) -> np.ndarray:
         """表示 (2H, W, 3) の YUV (IRE)。"""

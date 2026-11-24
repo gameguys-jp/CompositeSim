@@ -89,7 +89,9 @@ fn linear_run(dir: &str, name: &str, backend: &str, checked: bool, frames: usize
         gpu.write(&inbuf, (hin as usize * ns) as u64, &input[f * n * ns..(f + 1) * n * ns]);
         match (&prof, f + 1 == frames) {
             (Some(pr), true) => times = pr.run(&gpu, &prog)?,
-            _ => prog.run(&gpu),
+            _ => {
+                prog.run(&gpu);
+            }
         }
         let y: Vec<f32> = gpu.read(&outbuf, 0, n * p)?;
         output[f * n * p..(f + 1) * n * p].copy_from_slice(&y);
@@ -353,10 +355,52 @@ pub unsafe extern "C" fn csrt_chain_flush(c: *mut chain::Chain, err: *mut c_char
 /// # Safety
 /// c は有効な鎖、out は n_out 個の u32。
 #[no_mangle]
-pub unsafe extern "C" fn csrt_chain_read_rgba(c: *const chain::Chain, out: *mut u32, n_out: usize, err: *mut c_char, err_len: usize) -> i32 {
+pub unsafe extern "C" fn csrt_chain_read_rgba(c: *const chain::Chain, out: *mut u32, n_out: usize, row0: u32, row_step: u32, err: *mut c_char,
+                                              err_len: usize) -> i32 {
     let c = &*c;
     let o = std::slice::from_raw_parts_mut(out, n_out);
-    status(guard(|| if o.len() == (c.rx.shape().0 * c.rx.shape().1) as usize { c.read_rgba(o) } else { Err("出力の大きさが違います".into()) }), err, err_len)
+    status(guard(|| c.read_rgba(o, row0, row_step)), err, err_len)
+}
+
+/// 映像チップの出力の大きさ: out[0..3] = [横の画素数、行数、DAC のビット数]。Ref-1 の回路がない鎖では −1。
+///
+/// # Safety
+/// c は有効な鎖、out は 3 個の u32。
+#[no_mangle]
+pub unsafe extern "C" fn csrt_chain_pixel_size(c: *const chain::Chain, out: *mut u32) -> i32 {
+    let c = &*c;
+    match c.pixel_size() {
+        Ok((w, h, b)) => {
+            std::slice::from_raw_parts_mut(out, 3).copy_from_slice(&[w, h, b]);
+            0
+        }
+        Err(_) => -1,
+    }
+}
+
+/// 次に送るフレームの画素 (映像チップの出力)。format: 0 = RGBA8 (u32、R が下位のバイト。DAC のビット数に丸める)、
+/// 1 = DAC のコード r | g << B | b << 2B (u16)、2 = パレット番号 (u8、`csrt_chain_set_palette`)。stride は行の間隔 (バイト)。
+/// 書くまでは前の画素のまま (静止画なら 1 回でよい)。
+///
+/// # Safety
+/// c は有効な鎖、data は n_bytes バイト、err は err_len バイト。
+#[no_mangle]
+pub unsafe extern "C" fn csrt_chain_set_pixels(c: *mut chain::Chain, data: *const u8, n_bytes: usize, format: u32, width: u32, height: u32,
+                                               stride: usize, err: *mut c_char, err_len: usize) -> i32 {
+    let c = &*c;
+    let d = std::slice::from_raw_parts(data, n_bytes);
+    status(guard(|| c.set_pixels(d, format, width, height, stride)), err, err_len)
+}
+
+/// パレット (RGBA8、count は 1〜256)。
+///
+/// # Safety
+/// c は有効な鎖、rgba は count 個の u32、err は err_len バイト。
+#[no_mangle]
+pub unsafe extern "C" fn csrt_chain_set_palette(c: *mut chain::Chain, rgba: *const u32, count: usize, err: *mut c_char, err_len: usize) -> i32 {
+    let c = &*c;
+    let p = std::slice::from_raw_parts(rgba, count);
+    status(guard(|| c.set_palette(p)), err, err_len)
 }
 
 /// 表示を YUV (IRE、(2H, W, 3) の f32) で読む。GPU の完了を待つ。

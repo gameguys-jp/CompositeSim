@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import shutil
 from pathlib import Path
 
 import numpy as np
@@ -252,24 +253,120 @@ def test_channel_noise_matches_cuda(tmp_path):
     _check_rows(rows, idx, *_fields_rows([f for _ in xs for f in rt.step()]))
 
 
-@pytest.mark.skipif(not torch_cuda(), reason="CUDA がない")
-def test_ref1_chain_native_matches_cuda(ref1_bundle, tmp_path):
-    """Ref-1 の回路 → 伝送路 → 受像機の鎖全体を、CUDA 版の ChainRuntime (Ref1Source) と比べる。"""
+def _ref1_chain(model, codes, path):
+    """Ref-1 の回路 → 受像機 (くし形) の鎖のバンドルを書く。返り値: (n, start, fs, 受像機の設定, export_chain の返り値)。"""
     from compositesim.receiver import ReceiverConfig
-    from compositesim.runtime.chain import ChainRuntime, Ref1Source
     from compositesim.runtime.export import export_chain
     from compositesim.runtime.ref1_gpu import LATENCY, Ref1Gpu
 
-    model, codes = ref1_bundle[:2]
     fsc = 1.0 / (8 * model.T)
     vt = model.gen.video_timing(fsc)
     n, start, fs = vt.samples_per_frame, vt.frame_offset(0) + LATENCY, 1.0 / model.T
     rcfg = ReceiverConfig.for_timing(vt, width=640, picture=model.gen.picture_window(fsc), yc="comb")
-    d = export_chain(tmp_path, fs, n, receiver=rcfg, ref1=Ref1Gpu(model, n, codes, start=start, passes=2, device="cpu"))
+    d = export_chain(path, fs, n, receiver=rcfg, ref1=Ref1Gpu(model, n, codes, start=start, passes=2, device="cpu"))
+    return n, start, fs, rcfg, d
+
+
+@pytest.mark.skipif(not torch_cuda(), reason="CUDA がない")
+def test_ref1_chain_native_matches_cuda(ref1_bundle, tmp_path):
+    """Ref-1 の回路 → 伝送路 → 受像機の鎖全体を、CUDA 版の ChainRuntime (Ref1Source) と比べる。"""
+    from compositesim.runtime.chain import ChainRuntime, Ref1Source
+    from compositesim.runtime.ref1_gpu import Ref1Gpu
+
+    model, codes = ref1_bundle[:2]
+    n, start, fs, rcfg, d = _ref1_chain(model, codes, tmp_path)
     _, info, rows, idx = native_rt.chain_run(tmp_path, 3, (d["rx"]["H2"], d["rx"]["W"]), max_rows=2000)
     assert info["late"] == 0
     rt = ChainRuntime(Ref1Source(Ref1Gpu(model, n, codes, start=start, passes=2)), fs, n, receiver=rcfg, collect=True)
     _check_rows(rows, idx, *_fields_rows([f for _ in range(3) for f in rt.step()]))
+
+
+def _moving_box(codes, f):
+    """カラーバーの上を横に動く白い四角 (フレーム f)。"""
+    c = codes.copy()
+    top = c.max()
+    c[100:140, 20 + 30 * f : 60 + 30 * f] = top
+    return c
+
+
+def _code16(codes, bits):
+    return (codes[..., 0] | (codes[..., 1] << bits) | (codes[..., 2] << 2 * bits)).astype(np.uint16)
+
+
+def test_native_pixels_formats(ref1_bundle, tmp_path):
+    """画素の入力 (エミュレータ組み込み): バンドルに焼いた画素と、実行時に 3 つの形式で渡した画素で、表示がビット単位で同じになる。"""
+    model, codes = ref1_bundle[:2]
+    _ref1_chain(model, codes, tmp_path / "baked")
+    _ref1_chain(model, np.zeros_like(codes), tmp_path / "blank")
+    a = native_rt.NativeChain(tmp_path / "baked")
+    pw, ph, bits = a.pixel_size()
+    assert (ph, pw) == codes.shape[:2]
+    top = (1 << bits) - 1
+    # RGBA8: コード c を v = rint(255 c / top) にすると、量子化で c に戻る
+    v = np.rint(codes * 255.0 / top).astype(np.uint8)
+    rgba = np.concatenate([v, np.full(codes.shape[:2] + (1,), 255, np.uint8)], axis=2)
+    # パレット: 使っている色に番号をつける
+    pal, index = np.unique(rgba.reshape(-1, 4).view(np.uint32)[:, 0], return_inverse=True)
+    inputs = {"code16": (_code16(codes, bits), None), "rgba8": (rgba, None), "index8": (index.reshape(ph, pw).astype(np.uint8), pal)}
+    for _ in range(3):
+        a.step()
+    ref = a.yuv()
+    assert np.abs(ref).max() > 50
+    a.close()
+    for name, (pix, palette) in inputs.items():
+        b = native_rt.NativeChain(tmp_path / "blank")
+        if palette is not None:
+            b.set_palette(palette)
+        b.set_pixels(pix)
+        for _ in range(3):
+            b.step()
+        assert np.array_equal(b.yuv(), ref), name
+        b.close()
+    # 行の間隔のある配列 (エミュレータのフレームバッファ) も同じ
+    wide = np.zeros((ph, pw + 7), np.uint16)
+    wide[:, :pw] = _code16(codes, bits)
+    b = native_rt.NativeChain(tmp_path / "blank")
+    b.set_pixels(wide[:, :pw])
+    for _ in range(3):
+        b.step()
+    assert np.array_equal(b.yuv(), ref)
+    with pytest.raises(RuntimeError):
+        b.set_pixels(np.zeros((ph, pw - 1), np.uint16))
+    b.close()
+
+
+@pytest.mark.skipif(not torch_cuda(), reason="CUDA がない")
+def test_native_pixels_dynamic_matches_cuda(ref1_bundle, tmp_path):
+    """フレームごとに変わる画素 (動く四角) を、同期 (step) とパイプライン (submit) で流し、CUDA 版 (set_codes) と比べる。"""
+    from compositesim.runtime.chain import ChainRuntime, Ref1Source
+    from compositesim.runtime.ref1_gpu import Ref1Gpu
+
+    model, codes = ref1_bundle[:2]
+    n, start, fs, rcfg, _ = _ref1_chain(model, codes, tmp_path)
+    frames = [_moving_box(codes, f) for f in range(4)]
+    a, b = native_rt.NativeChain(tmp_path), native_rt.NativeChain(tmp_path)
+    bits = a.pixel_size()[2]
+    for c in frames:
+        a.set_pixels(_code16(c, bits))
+        a.step()
+        b.set_pixels(_code16(c, bits))
+        b.submit()
+    b.flush()
+    ya = a.yuv()
+    assert np.array_equal(ya, b.yuv())
+    assert np.array_equal(a.rgba(0, 2), a.rgba()[0::2])
+    a.close()
+    b.close()
+    g = Ref1Gpu(model, n, codes, start=start, passes=2)
+    rt = ChainRuntime(Ref1Source(g), fs, n, receiver=rcfg)
+    for c in frames:
+        g.set_codes(c)
+        rt.step()
+    yc = rt.rx.frame().cpu().numpy()
+    lim = np.array([1e-3, 2e-4, 2e-4]) + 2e-5 * np.abs(np.gradient(yc, axis=1))
+    assert (np.abs(ya - yc) / lim).max() < 1.0, np.abs(ya - yc).max(axis=(0, 1))
+    # 表示が空でない
+    assert np.abs(ya).max() > 50
 
 
 def test_native_chain_api(tmp_path):
@@ -292,3 +389,47 @@ def test_native_chain_api(tmp_path):
     assert a.info()["late"] == 0
     a.close()
     b.close()
+
+
+def _demo_frame(w: int, h: int, f: int) -> np.ndarray:
+    """`examples/emu_demo.c` の make_frame と同じ画素 (RGBA8、(h, w) の uint32)。"""
+    x, y = np.meshgrid(np.arange(w, dtype=np.uint32), np.arange(h, dtype=np.uint32))
+    r, g, b = x * 255 // (w - 1), y * 255 // (h - 1), np.full_like(x, 128)
+    bx, by = (3 * f) % (w - 32), h // 2 - 16
+    box = (x >= bx) & (x < bx + 32) & (y >= by) & (y < by + 32)
+    r, g, b = np.where(box, 255, r), np.where(box, 255, g), np.where(box, 255, b)
+    return (r | (g << 8) | (b << 16) | np.uint32(0xFF000000)).astype(np.uint32)
+
+
+@pytest.mark.skipif(shutil.which("gcc") is None, reason="gcc がない")
+def test_c_header_demo(ref1_bundle, tmp_path):
+    """C ヘッダ (`include/compositesim_rt.h`) と例 (`examples/emu_demo.c`) を gcc でビルドして流し、ctypes と同じ表示になる。"""
+    import os
+    import subprocess
+
+    model, codes = ref1_bundle[:2]
+    _ref1_chain(model, codes, tmp_path / "b")
+    native_rt.load()  # DLL が古ければビルドする
+    crate = native_rt.CRATE
+    dll = crate / "target" / "release" / native_rt.LIB_NAME
+    exe = tmp_path / "emu_demo.exe"
+    subprocess.run(["gcc", "-O2", "-std=c11", "-Wall", "-Wextra", "-Werror", "-I", str(crate / "include"), str(crate / "examples" / "emu_demo.c"),
+                    str(dll), "-o", str(exe)], check=True)  # fmt: skip
+    env = dict(os.environ)
+    for key in ("PATH", "LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH"):
+        env[key] = str(dll.parent) + os.pathsep + env.get(key, "")
+    frames = 5
+    subprocess.run([str(exe), str(tmp_path / "b"), str(frames), str(tmp_path / "c.ppm")], check=True, env=env, capture_output=True)
+    raw = (tmp_path / "c.ppm").read_bytes()
+    magic, size, _, data = raw.split(b"\n", 3)
+    w, h = map(int, size.split())
+    img = np.frombuffer(data, np.uint8).reshape(h, w, 3)
+    nc = native_rt.NativeChain(tmp_path / "b")
+    pw, ph, _ = nc.pixel_size()
+    for f in range(frames):
+        nc.set_pixels(_demo_frame(pw, ph, f))
+        nc.submit()
+    nc.flush()
+    ref = nc.rgba(0, 2)[..., :3]
+    nc.close()
+    assert magic == b"P6" and img.shape == ref.shape and np.array_equal(img, ref)

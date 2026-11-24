@@ -272,11 +272,24 @@ def export_ref1(g, path: str | Path | None, seg: int | None = None, bw: BundleWr
     # ---- デジタル部と履歴 ----
     bw.array(k("tbits"), g.tbits.numpy().astype(np.int64), "u32")
     bw.array(k("pix"), g.pix.numpy(), "i32")
-    bw.array(k("cbits"), g.cbits.numpy().astype(np.int64), "u32")
+    # 画素: 映像チップの出力 (DAC のコード r | g << B | b << 2B) を u16 で 2 画素 / 語。実行時に `csrt_chain_set_pixels` で差し替える
+    dg = g.digital
+    B = int(dg.cfg.dac_bits)
+    pnames = [f"{c}{i}" for c in "rgb" for i in range(B)]
+    shift = g.sig_names.index(pnames[0])
+    if g.sig_names[shift : shift + 3 * B] != pnames or 3 * B > 16:
+        raise ValueError("画素のビットが論理信号の並びで連続していないか、u16 に収まりません")
+    codes = dg.codes.cpu().numpy().astype(np.int64)
+    packed = (codes[..., 0] | (codes[..., 1] << B) | (codes[..., 2] << 2 * B)).reshape(-1)
+    if not np.array_equal(packed << shift, g.cbits.cpu().numpy().astype(np.int64)):
+        raise ValueError("画素のコードと論理出力のビットが合いません")
+    p16 = np.append(packed, [0] * (len(packed) % 2)).astype(np.uint16)
+    bw.array(k("pix_raw"), p16.view(np.uint32).astype(np.int64), "u32")
     bw.array(k("bits_hist"), np.full(HB, iv["b0"], dtype=np.int64), "u32")
     bw.array(k("ya_hist"), np.tile(yA0, (HY, 1)))
     sc = {"n": n, "HB": HB, "HY": HY, "warm": warm, "seg": seg, "passes": g.passes, "latency": LATENCY, "P": P, "NS": NS, "J": J, "NT": NT, "R": R, "F": nF, "NN": NN,
-              "lo": lo, "inv": inv, "ph0": (g.k - 1) % P, "y_op": g.y_op, "lo0": lo0, "inv0": inv0, "n0": n0s, "lo1": lo1, "inv1": inv1, "n1": n1s}  # fmt: skip
+              "lo": lo, "inv": inv, "ph0": (g.k - 1) % P, "y_op": g.y_op, "lo0": lo0, "inv0": inv0, "n0": n0s, "lo1": lo1, "inv1": inv1, "n1": n1s,
+              "pw": codes.shape[1], "ph": codes.shape[0], "dac_bits": B, "pix_shift": shift}  # fmt: skip
     for nm, v in sc.items():
         bw.scalar(k(nm), v)
     if own:

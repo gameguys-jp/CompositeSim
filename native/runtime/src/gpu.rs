@@ -21,24 +21,33 @@ pub struct Gpu {
 }
 
 impl Gpu {
-    /// backend: "vulkan" | "dx12" | "metal" | "" (既定)。
+    /// backend: "vulkan" | "dx12" | "metal" | "" (既定: Vulkan があれば Vulkan、なければ Metal / DX12)。
+    /// DX12 は既定のシェーダコンパイラ (FXC) だと行列積のシェーダのコンパイルに十数分かかるので、既定では後回しにする
+    /// (DX12 を使うときは dxcompiler.dll を PATH に置くと DXC になる)。
     pub fn new(backend: &str, checked: bool) -> Res<Arc<Gpu>> {
-        let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
-        desc.backends = match backend {
-            "vulkan" => wgpu::Backends::VULKAN,
-            "dx12" => wgpu::Backends::DX12,
-            "metal" => wgpu::Backends::METAL,
-            "" => wgpu::Backends::PRIMARY,
+        let order: &[wgpu::Backends] = match backend {
+            "vulkan" => &[wgpu::Backends::VULKAN],
+            "dx12" => &[wgpu::Backends::DX12],
+            "metal" => &[wgpu::Backends::METAL],
+            "" => &[wgpu::Backends::VULKAN, wgpu::Backends::PRIMARY],
             b => return Err(format!("不明なバックエンド {b}")),
         };
-        let instance = wgpu::Instance::new(desc);
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            force_fallback_adapter: false,
-            compatible_surface: None,
-            apply_limit_buckets: false,
-        }))
-        .map_err(|e| format!("GPU のアダプタがありません: {e}"))?;
+        let mut found = None;
+        for &b in order {
+            let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+            desc.backends = b;
+            let instance = wgpu::Instance::new(desc);
+            if let Ok(a) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                force_fallback_adapter: false,
+                compatible_surface: None,
+                apply_limit_buckets: false,
+            })) {
+                found = Some(a);
+                break;
+            }
+        }
+        let adapter = found.ok_or("GPU のアダプタがありません")?;
         let ai = adapter.get_info();
         let features = adapter.features() & wgpu::Features::TIMESTAMP_QUERY;
         let limits = adapter.limits();
@@ -305,10 +314,10 @@ impl Program {
         }
     }
 
-    pub fn run(&self, gpu: &Gpu) {
+    pub fn run(&self, gpu: &Gpu) -> wgpu::SubmissionIndex {
         let mut enc = gpu.device.create_command_encoder(&Default::default());
         self.encode(&mut enc);
-        gpu.queue.submit([enc.finish()]);
+        gpu.queue.submit([enc.finish()])
     }
 }
 

@@ -4,6 +4,8 @@
 //! - 信号源: Ref-1 の回路 (バンドルに `ref1.*` があるとき) か、ホストが渡すフレーム。
 //! - 伝送路が何もしない (利得 1 だけ) なら、伝送路のカーネルを飛ばして信号源の出力を受像機の入力に写す。
 //! - コマンドバッファは毎ブロック記録し直す (wgpu には CUDA Graph に当たるものがない)。バインドグループは作っておく。
+//! - G2 の最後で表示を RGBA8 にして読み戻し用のバッファに写す。`read_rgba` は最後の G2 の送信だけを待つ
+//!   (パイプラインでは、その後に送った G1 の完了は待たない)。
 
 use std::path::Path;
 use std::sync::Arc;
@@ -14,6 +16,15 @@ use crate::channel::Channel;
 use crate::gpu::{Gpu, Pipelines, Profiler, Program, Res};
 use crate::receiver::Receiver;
 use crate::ref1::{lit, Ref1};
+
+/// G2 の後ろに、表示 → RGBA8 → 読み戻し用のバッファを足す。
+fn add_output(gpu: &Gpu, pipes: &mut Pipelines, prog: &mut Program, rx: &Receiver, rgba: &wgpu::Buffer, rb: &wgpu::Buffer, kc: [f64; 4]) -> Res<()> {
+    let (h2, w) = rx.shape();
+    let p = pipes.get(gpu, "rgb", &rgb_src(h2 * w, kc))?;
+    prog.dispatch(gpu, "rgb", &p, &[&rx.disp, rgba], [(h2 * w).div_ceil(256), 1, 1]);
+    prog.copy(rgba, 0, rb, 0, 4 * (h2 * w) as u64);
+    Ok(())
+}
 
 /// 1 ブロックの時間 (µs)
 #[derive(Clone, Copy, Default, Debug)]
@@ -42,8 +53,13 @@ pub struct Chain {
     g1: Program,
     g2: Program,
     g2_collect: Option<Program>,
-    rgb: Program,
     pub rgba: wgpu::Buffer,
+    /// 表示の RGBA8 の読み戻し (G2 の最後で写す)
+    rb_rgba: wgpu::Buffer,
+    /// 最後に G2 を送った送信の番号 (None: すべて完了を待つ)
+    g2_sub: Option<wgpu::SubmissionIndex>,
+    /// 表示の YUV → RGB の係数 (KR, KB, U_SCALE, V_SCALE)
+    kc: [f64; 4],
     pub frames: u64,
     /// パイプライン (`submit`): G1 を出したが、まだ遅いパスと G2 を済ませていない
     in_flight: bool,
@@ -73,21 +89,19 @@ impl Chain {
             g1: Program::default(),
             g2: Program::default(),
             g2_collect: None,
-            rgb: Program::default(),
+            rb_rgba: gpu.readback("rgba_rb", 4 * (h2 * w) as u64),
             rgba,
+            g2_sub: None,
+            kc: [bd.scalar("rx.KR")?, bd.scalar("rx.KB")?, bd.scalar("rx.U_SCALE")?, bd.scalar("rx.V_SCALE")?],
             frames: 0,
             in_flight: false,
             timing: StepTiming::default(),
         };
-        let kc = [bd.scalar("rx.KR")?, bd.scalar("rx.KB")?, bd.scalar("rx.U_SCALE")?, bd.scalar("rx.V_SCALE")?];
         if c.ref1.is_some() {
             c.g1_first = Some(c.g1_program(true)?);
         }
         c.g1 = c.g1_program(false)?;
-        c.g2 = c.rx.stage2(&gpu, &mut c.pipes, false)?;
-        c.g2.finish(&gpu, &mut c.pipes)?;
-        let p = c.pipes.get(&gpu, "rgb", &rgb_src(h2 * w, kc))?;
-        c.rgb.dispatch(&gpu, "rgb", &p, &[&c.rx.disp, &c.rgba], [(h2 * w).div_ceil(256), 1, 1]);
+        c.g2 = c.g2_program(false)?;
         Ok(c)
     }
 
@@ -110,6 +124,32 @@ impl Chain {
         prog.append(self.rx.stage1(&gpu, &mut self.pipes)?);
         prog.finish(&gpu, &mut self.pipes)?;
         Ok(prog)
+    }
+
+    fn g2_program(&mut self, collect: bool) -> Res<Program> {
+        let gpu = self.gpu.clone();
+        let mut p = self.rx.stage2(&gpu, &mut self.pipes, collect)?;
+        p.finish(&gpu, &mut self.pipes)?;
+        add_output(&gpu, &mut self.pipes, &mut p, &self.rx, &self.rgba, &self.rb_rgba, self.kc)?;
+        Ok(p)
+    }
+
+    fn ref1(&self) -> Res<&Ref1> {
+        self.ref1.as_ref().ok_or_else(|| "鎖: Ref-1 の回路がありません (ホストの信号源)".into())
+    }
+
+    /// 映像チップの出力の大きさ (横の画素数、行数、DAC のビット数)。Ref-1 の回路があるときだけ。
+    pub fn pixel_size(&self) -> Res<(u32, u32, u32)> {
+        Ok(self.ref1()?.pixel_size())
+    }
+
+    /// 次に送るフレームの画素 (`ref1::PIX_*` の形式)。書くまでは前の画素のまま。
+    pub fn set_pixels(&self, data: &[u8], format: u32, width: u32, height: u32, stride: usize) -> Res<()> {
+        self.ref1()?.set_pixels(&self.gpu, data, format, width, height, stride)
+    }
+
+    pub fn set_palette(&self, rgba: &[u32]) -> Res<()> {
+        self.ref1()?.set_palette(&self.gpu, rgba)
     }
 
     /// ホストが入力を渡す鎖か (Ref-1 の回路がない)。
@@ -161,13 +201,11 @@ impl Chain {
         let t2 = Instant::now();
         if collect {
             if self.g2_collect.is_none() {
-                let mut p = self.rx.stage2(&gpu, &mut self.pipes, true)?;
-                p.finish(&gpu, &mut self.pipes)?;
-                self.g2_collect = Some(p);
+                self.g2_collect = Some(self.g2_program(true)?);
             }
-            self.g2_collect.as_ref().unwrap().run(&gpu);
+            self.g2_sub = Some(self.g2_collect.as_ref().unwrap().run(&gpu));
         } else {
-            self.g2.run(&gpu);
+            self.g2_sub = Some(self.g2.run(&gpu));
         }
         let t3 = Instant::now();
         let us = |a: Instant, b: Instant| (b - a).as_secs_f64() * 1e6;
@@ -183,7 +221,7 @@ impl Chain {
     }
 
     /// パイプライン化した 1 ブロック (エミュレータ向け): 前のブロックの G1 の完了を待って遅いパスと表を済ませ、
-    /// [前のブロックの G2、このブロックの G1] を 1 つのコマンドバッファで送って、待たずに戻る。
+    /// 前のブロックの G2 と、このブロックの G1 を送って、待たずに戻る (G2 は別の送信にして、`read_rgba` が G1 を待たないようにする)。
     /// 表示は 1 ブロック遅れる (前のブロックの G2 の結果)。CPU が待つのは前の G1 が終わっていないときだけ。
     pub fn submit(&mut self, input: Option<&[f32]>) -> Res<()> {
         let gpu = self.gpu.clone();
@@ -195,14 +233,11 @@ impl Chain {
         let c = if prev { self.rx.cpu_us } else { [0.0; 3] };
         self.begin_frame(input)?;
         let t1 = Instant::now();
-        let mut enc = gpu.device.create_command_encoder(&Default::default());
         if prev {
-            self.g2.encode(&mut enc);
+            self.g2_sub = Some(self.g2.run(&gpu));
         }
         let g1 = if self.frames == 0 { self.g1_first.as_ref().unwrap_or(&self.g1) } else { &self.g1 };
-        g1.encode(&mut enc);
-        let cb = enc.finish();
-        gpu.queue.submit([cb]);
+        g1.run(&gpu);
         let t2 = Instant::now();
         let us = |a: Instant, b: Instant| (b - a).as_secs_f64() * 1e6;
         self.timing = StepTiming {
@@ -223,7 +258,7 @@ impl Chain {
         if self.in_flight {
             let gpu = self.gpu.clone();
             self.rx.slow(&gpu)?;
-            self.g2.run(&gpu);
+            self.g2_sub = Some(self.g2.run(&gpu));
             self.in_flight = false;
         }
         Ok(())
@@ -239,6 +274,7 @@ impl Chain {
         let t1 = prof.run(&gpu, g1)?;
         self.rx.slow(&gpu)?;
         let t2 = prof.run(&gpu, &self.g2)?;
+        self.g2_sub = None;
         self.frames += 1;
         Ok((t1, t2))
     }
@@ -251,12 +287,38 @@ impl Chain {
         Ok(())
     }
 
-    /// 表示を RGBA8 (u32、R が下位のバイト) にして読む。
-    pub fn read_rgba(&self, out: &mut [u32]) -> Res<()> {
-        self.rgb.run(&self.gpu);
-        let (h2, w) = self.rx.shape();
-        let v: Vec<u32> = self.gpu.read(&self.rgba, 0, (h2 * w) as usize)?;
-        out.copy_from_slice(&v);
+    /// 表示の行数 (row0 から row_step おき)。
+    pub fn rgba_rows(&self, row0: u32, row_step: u32) -> u32 {
+        let h2 = self.rx.shape().0;
+        if row_step == 0 || row0 >= h2 { 0 } else { (h2 - row0).div_ceil(row_step) }
+    }
+
+    /// 最後の G2 の後の表示を RGBA8 (u32、R が下位のバイト) で読む。行は row0 から row_step おき
+    /// (240p は row0 = 0, row_step = 2 でフィールドの行だけ)。待つのは最後の G2 の送信の完了だけ。
+    pub fn read_rgba(&self, out: &mut [u32], row0: u32, row_step: u32) -> Res<()> {
+        let (_, w) = self.rx.shape();
+        let rows = self.rgba_rows(row0, row_step);
+        if rows == 0 || out.len() != (rows * w) as usize {
+            return Err("出力の大きさが違います".into());
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.rb_rgba.map_async(wgpu::MapMode::Read, .., move |r| {
+            let _ = tx.send(r);
+        });
+        self.gpu
+            .device
+            .poll(wgpu::PollType::Wait { submission_index: self.g2_sub.clone(), timeout: None })
+            .map_err(|e| format!("poll: {e}"))?;
+        rx.recv().map_err(|e| e.to_string())?.map_err(|e| format!("map: {e}"))?;
+        {
+            let view = self.rb_rgba.get_mapped_range(..).map_err(|e| format!("{e:?}"))?;
+            let src: &[u32] = bytemuck::cast_slice(&view);
+            let w = w as usize;
+            for (i, r) in (row0 as usize..).step_by(row_step as usize).take(rows as usize).enumerate() {
+                out[i * w..(i + 1) * w].copy_from_slice(&src[r * w..(r + 1) * w]);
+            }
+        }
+        self.rb_rgba.unmap();
         Ok(())
     }
 }

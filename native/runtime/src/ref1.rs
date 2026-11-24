@@ -1,7 +1,8 @@
 //! Ref-1 の生成側 (`compositesim/runtime/ref1_gpu.py` の WGSL 版)。係数はバンドル (`export.export_ref1`) から読む。
 //!
 //! 1 フレーム (生成側の n サンプル、絶対番号 [K, K + n)) の流れ:
-//! 1. bits: 論理出力のビット (タイミング | 画素) を履歴 HB 行の後ろに書く。
+//! 1. bits: 論理出力のビット (タイミング | 画素) を履歴 HB 行の後ろに書く。画素はホストが渡した形式 (`set_pixels`) から
+//!    DAC のコードにして、論理出力のビットの位置に置く。
 //! 2. 線形ブロック a (ビットの窓 → yA = [s_u, s_v, q0, q1, r]、前に HY 行の履歴)。
 //! 3. 変調器: 補正 s − Δ²s/12、位相別の表、前のサンプルの Zs (共有メモリ)、線形群への入力 ce と
 //!    F 群への駆動 kw (論理入力の分はビットから) を 1 つのカーネルで (行 i = サンプル K − 2 + i)。
@@ -74,7 +75,18 @@ struct Consts {
     lo1: f32,
     inv1: f32,
     n1: u32,
+    pw: u32,
+    ph: u32,
+    dac_bits: u32,
+    pix_shift: u32,
 }
+
+/// 画素の形式 (`set_pixels`)。
+pub const PIX_RGBA8: u32 = 0;
+/// DAC のコード r | g << B | b << 2B を u16 で (B = DAC のビット数)。
+pub const PIX_CODE16: u32 = 1;
+/// u8 のパレット番号 (`set_palette` の RGBA8 の表を引く)。
+pub const PIX_INDEX8: u32 = 2;
 
 pub struct Ref1 {
     pub n: u32,
@@ -85,7 +97,9 @@ pub struct Ref1 {
     nb: LinearBlock,
     tbits: wgpu::Buffer,
     pix: wgpu::Buffer,
-    cbits: wgpu::Buffer,
+    praw: wgpu::Buffer,
+    pal: wgpu::Buffer,
+    pfmt: wgpu::Buffer,
     bits: wgpu::Buffer,
     ya: wgpu::Buffer,
     offa: wgpu::Buffer,
@@ -136,7 +150,14 @@ impl Ref1 {
             lo1: s("lo1")? as f32,
             inv1: s("inv1")? as f32,
             n1: u("n1")?,
+            pw: u("pw")?,
+            ph: u("ph")?,
+            dac_bits: u("dac_bits")?,
+            pix_shift: u("pix_shift")?,
         };
+        if 3 * k.dac_bits > 16 || k.pix_shift + 3 * k.dac_bits > 32 {
+            return Err("ref1: 画素のビットの位置が想定外".into());
+        }
         if u("NN")? != 4 || k.nf > 4 || k.j > 4 || k.hb < 3 || k.hy < k.j + 3 || 64 % k.p != 0 || !k.n.is_multiple_of(k.seg) {
             return Err("ref1: 想定していない次元".into());
         }
@@ -163,7 +184,13 @@ impl Ref1 {
             passes: k.passes,
             tbits: gpu.upload("tbits", &bd.u32("ref1.tbits")?),
             pix: gpu.upload("pix", &bd.i32("ref1.pix")?),
-            cbits: gpu.upload("cbits", &bd.u32("ref1.cbits")?),
+            praw: {
+                let b = gpu.storage("pix_raw", 4 * (k.pw * k.ph) as u64);
+                gpu.write(&b, 0, &bd.u32("ref1.pix_raw")?);
+                b
+            },
+            pal: gpu.storage("palette", 4 * 256),
+            pfmt: gpu.upload("pix_fmt", &[PIX_CODE16, 0, 0, 0]),
             bits,
             ya,
             offa: gpu.upload("off_a", &f("off_a")?),
@@ -197,8 +224,8 @@ impl Ref1 {
         let n = k.n;
         let mut prog = Program::default();
         // 1. ビット
-        let p = pipes.get(gpu, "ref1.bits", &bits_src(n, k.hb))?;
-        prog.dispatch(gpu, "ref1.bits", &p, &[&self.tbits, &self.pix, &self.cbits, &self.bits], [n.div_ceil(256), 1, 1]);
+        let p = pipes.get(gpu, "ref1.bits", &bits_src(k))?;
+        prog.dispatch(gpu, "ref1.bits", &p, &[&self.tbits, &self.pix, &self.praw, &self.pal, &self.pfmt, &self.bits], [n.div_ceil(256), 1, 1]);
         // 2. 線形ブロック a
         prog.append(self.a.program(gpu, pipes, &self.bits, k.hb, &self.ya, k.hy, Some(&self.offa))?);
         // 3. 変調器
@@ -227,24 +254,84 @@ impl Ref1 {
         prog.defer(&self.nout, 4 * (n - 1), &self.nl, 0, 4);
         Ok(prog)
     }
+
+    /// 映像チップの出力の大きさ: (横の画素数、行数、DAC のビット数)。
+    pub fn pixel_size(&self) -> (u32, u32, u32) {
+        (self.k.pw, self.k.ph, self.k.dac_bits)
+    }
+
+    /// 次のフレームから使う画素を書く (書くまでは前の画素のまま)。stride は行の間隔 (バイト)。
+    pub fn set_pixels(&self, gpu: &Gpu, data: &[u8], format: u32, width: u32, height: u32, stride: usize) -> Res<()> {
+        let bpp = match format {
+            PIX_RGBA8 => 4,
+            PIX_CODE16 => 2,
+            PIX_INDEX8 => 1,
+            _ => return Err(format!("画素の形式 {format} は知りません")),
+        };
+        if (width, height) != (self.k.pw, self.k.ph) {
+            return Err(format!("画素の大きさ {width}×{height} が回路 ({}×{}) と違います", self.k.pw, self.k.ph));
+        }
+        let (w, h) = (width as usize * bpp, height as usize);
+        if stride < w || data.len() < stride * (h - 1) + w {
+            return Err("画素の配列が短いか、行の間隔が横幅より短い".into());
+        }
+        let packed: std::borrow::Cow<[u8]> = if stride == w && (w * h) % 4 == 0 {
+            std::borrow::Cow::Borrowed(&data[..w * h])
+        } else {
+            let mut v = vec![0u8; (w * h).next_multiple_of(4)];
+            for r in 0..h {
+                v[r * w..(r + 1) * w].copy_from_slice(&data[r * stride..r * stride + w]);
+            }
+            std::borrow::Cow::Owned(v)
+        };
+        gpu.write(&self.praw, 0, &packed);
+        gpu.write(&self.pfmt, 0, &[format]);
+        Ok(())
+    }
+
+    /// パレット (RGBA8、R が下位のバイト。PIX_INDEX8 で引く。256 個まで)。
+    pub fn set_palette(&self, gpu: &Gpu, rgba: &[u32]) -> Res<()> {
+        if rgba.is_empty() || rgba.len() > 256 {
+            return Err("パレットは 1〜256 個".into());
+        }
+        gpu.write(&self.pal, 0, rgba);
+        Ok(())
+    }
 }
 
-fn bits_src(n: u32, hb: u32) -> String {
+/// 論理出力のビット: タイミング (表) | 画素 (ホストの形式 → DAC のコード → ビットの位置)。
+/// RGBA8 の量子化は `TimingGenerator.quantize` と同じ rint(v / 255 · top) (v · top / 255 は半端にならない)。
+fn bits_src(k: &Consts) -> String {
+    let (n, hb, bb, sh) = (k.n, k.hb, k.dac_bits, k.pix_shift);
+    let top = (1u32 << bb) - 1;
     format!(
         r#"@group(0) @binding(0) var<storage, read> TB: array<u32>;
 @group(0) @binding(1) var<storage, read> PIX: array<i32>;
-@group(0) @binding(2) var<storage, read> CB: array<u32>;
-@group(0) @binding(3) var<storage, read_write> BITS: array<u32>;
+@group(0) @binding(2) var<storage, read> RAW: array<u32>;
+@group(0) @binding(3) var<storage, read> PAL: array<u32>;
+@group(0) @binding(4) var<storage, read> PF: array<u32>;
+@group(0) @binding(5) var<storage, read_write> BITS: array<u32>;
+fn q(v: u32) -> u32 {{ return (v * {top2}u + 255u) / 510u; }}
+fn code(p: u32) -> u32 {{
+  let f = PF[0];
+  if (f == 1u) {{ return (RAW[p >> 1u] >> ((p & 1u) * 16u)) & 0xffffu; }}
+  var c: u32;
+  if (f == 2u) {{ c = PAL[(RAW[p >> 2u] >> ((p & 3u) * 8u)) & 0xffu]; }} else {{ c = RAW[p]; }}
+  return q(c & 0xffu) | (q((c >> 8u) & 0xffu) << {bb}u) | (q((c >> 16u) & 0xffu) << {bb2}u);
+}}
 @compute @workgroup_size(256)
 fn main(@builtin(global_invocation_id) g: vec3<u32>) {{
   let i = g.x;
   if (i >= {n}u) {{ return; }}
   var b = TB[i];
   let p = PIX[i];
-  if (p >= 0) {{ b = b | CB[u32(p)]; }}
+  if (p >= 0) {{ b = b | ((code(u32(p)) & {mask}u) << {sh}u); }}
   BITS[{hb}u + i] = b;
 }}
-"#
+"#,
+        top2 = 2 * top,
+        bb2 = 2 * bb,
+        mask = (1u32 << (3 * bb)) - 1
     )
 }
 
