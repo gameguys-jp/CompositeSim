@@ -4,6 +4,8 @@
 - `LINEAR_BLOCKS`: 線形ブロック (Phase 2)
 - `NONLINEAR_BLOCKS`: 非線形デバイスを含むブロック (Phase 3)。トランジスタは 2N3904 (公開の SPICE モデル)。
 - 発振器 (Phase 4): 水晶 (BVD 等価回路) + CMOS インバータのピアス発振回路 (`pierce_oscillator`)。
+- 受像機と伝送路 (Phase 5): 入力の結合、復調後の低域通過、デジタル部の電源網 (線形ブロックに登録)。
+  受像機の Y/C 分離は `chroma_bpf`、`luma_trap`、`y_delay_line` を定数を変えて使う。
 """
 
 from __future__ import annotations
@@ -97,6 +99,40 @@ def output_stage(r_e: float = 5.0, r_s: float = 75.0, c_couple: float = 220e-6, 
     return ckt
 
 
+# ---- 受像機と伝送路 (Phase 5) ----------------------------------------------------------------------------------
+
+
+def rx_input(c: float = 10e-6, r: float = 10e3) -> Circuit:
+    """受像機の映像入力の結合 (C 結合 + バイアス抵抗、時定数 0.1 s)。75 Ω の終端は伝送路の側で扱う。"""
+    ckt = Circuit("rx_input")
+    ckt.V("in", "in", "0").C("c", "in", "a", c).R("b", "a", "0", r).output("out", "a")
+    return ckt
+
+
+def rx_demod_lpf(fc: float = 1.0e6, r: float = 1e3) -> Circuit:
+    """復調後の色差の低域通過 (3 次バターワースの LC、両終端 R、利得 1/2)。"""
+    w = 2 * math.pi * fc
+    ckt = Circuit("rx_demod_lpf")
+    ckt.V("in", "in", "0").R("s", "in", "a", r)
+    ckt.C("1", "a", "0", 1.0 / (r * w)).L("2", "a", "out", 2.0 * r / w).C("3", "out", "0", 1.0 / (r * w))
+    ckt.R("load", "out", "0", r).output("out", "out")
+    return ckt
+
+
+def supply_network(c_load: float = 300e-12, c_dec: float = 100e-9, r_esr: float = 0.05, r_s: float = 0.3, l_s: float = 30e-9) -> Circuit:
+    """デジタル部の電源網 (交流分): ロジック出力 (入力 vlogic、0〜5 V) が負荷容量 `c_load` を充放電する電流が、
+    電源の配線 (`r_s` + `l_s`) とデカップリング (`c_dec` + ESR) で電源の揺れ (出力 vdd) になる。
+
+    電源 (レギュレータ) は交流的に接地。負荷容量はロジック出力と電源の間に置き、充放電の電流を線形で近似する。
+    """
+    ckt = Circuit("supply_network")
+    ckt.V("logic", "lg", "0").C("load", "lg", "vdd", c_load)
+    ckt.C("dec", "vdd", "d1", c_dec).R("esr", "d1", "0", r_esr)
+    ckt.R("s", "vdd", "s1", r_s).L("s", "s1", "0", l_s)
+    ckt.output("vdd", "vdd")
+    return ckt
+
+
 LINEAR_BLOCKS = {
     "rc_lowpass": rc_lowpass,
     "chroma_bpf": chroma_bpf,
@@ -104,6 +140,9 @@ LINEAR_BLOCKS = {
     "y_delay_line": y_delay_line,
     "rgb_matrix": rgb_matrix,
     "output_stage": output_stage,
+    "rx_input": rx_input,
+    "rx_demod_lpf": rx_demod_lpf,
+    "supply_network": supply_network,
 }
 
 

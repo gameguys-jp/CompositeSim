@@ -90,3 +90,39 @@ def test_chain_matches_ngspice(model):
     for name, a in (("cu", r.extra["cu"]), ("cv", r.extra["cv"])):
         b = sp[name][sk:]
         assert np.sqrt(np.mean((a[sk:] - b) ** 2)) / np.ptp(b) < 1e-3, name
+
+
+def test_ref1_through_receiver(model):
+    """Ref-1 の出力 (1 フレームを繰り返す) を受像機に通すと同期・色がかかり、カラーバーが L0 (同じ量子化の画像) と近い値になる。
+
+    差は Ref-1 の回路の特性 (変調器の非対称、フィルタ) による: 輝度 0.6 IRE、色の振幅 2 %、色相 0.7° 以内 (受像機は共通)。
+    """
+    from compositesim.encoder_ideal import EncoderConfig
+    from compositesim.receiver import ReceiverConfig
+    from compositesim.scenario import l0_frames, ref1_frames, run_chain
+
+    tm = ntsc_240p()
+    img = color_bars(256, tm.height)
+    fsc = 1 / (8 * T)
+    vt = model.gen.video_timing(fsc)
+    pic = model.gen.picture_window(fsc)
+    cfg = ReceiverConfig.for_timing(vt, width=256, picture=pic)
+    r1 = run_chain(ref1_frames(model, img, 3), 1 / T, None, cfg)
+    img_q = model.gen.code_image(model.gen.quantize(img))
+    enc = EncoderConfig(picture_start=pic[0], picture_width=pic[1])
+    r0 = run_chain(l0_frames(vt, img_q, 3, config=enc), 1 / T, None, cfg)
+    assert [f.synced for f in r1.fields[:3]] == [False, True, True]
+
+    def bars(fl):
+        Y, U, V = (np.nanmean(fl.plane(i, tm.height)[60:180], axis=0) for i in range(3))
+        out = []
+        for b in range(8):
+            c0, c1 = int(32 * b + 11), int(32 * b + 21)
+            out.append((Y[c0:c1].mean(), np.hypot(U[c0:c1].mean(), V[c0:c1].mean()), np.degrees(np.arctan2(V[c0:c1].mean(), U[c0:c1].mean()))))
+        return np.array(out)
+
+    a, b = bars(r1.fields[-1]), bars(r0.fields[-1])
+    assert np.abs(a[:, 0] - b[:, 0]).max() < 1.0
+    chroma = b[:, 1] > 1
+    assert np.abs(a[chroma, 1] / b[chroma, 1] - 1).max() < 0.03
+    assert np.abs((a[chroma, 2] - b[chroma, 2] + 180) % 360 - 180).max() < 1.0

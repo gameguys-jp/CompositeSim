@@ -10,14 +10,15 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 コンポジットビデオ信号 (NTSC-J) を生成するゲーム機風の映像回路をシミュレーションする。色副搬送波の発振、タイミング生成、色差変調、Y/C/Sync の合成、出力段まで、すべてを **回路として定義** する。最終用途はエミュレータに組み込む実時間処理で、アナログビデオのグリッチ表現まで再現するのが理想。
 
-- 現状 (2026-11-23): Phase 4 (発振器の PSS / PPV、デジタル部、Ref-1 生成側の完成と ngspice との一致) まで完了。次は Phase 5 (受像機と伝送路)。
+- 現状 (2026-11-24): Phase 5 (受像機と伝送路、§5 の主なグリッチの再現) まで完了。次は Phase 6 (実時間ランタイム)。
 - 決定事項、根拠、ロードマップ、進捗は `docs/PLAN.md` にある。設計判断を変えたときは `docs/PLAN.md` も更新する。
 
 ## コマンド
 
 リポジトリ直下で、システムの Python 3.14 をそのまま使う (インストール不要。pytest の `pythonpath = ["."]` で import できる)。
 
-- テスト全体: `python -m pytest -q` (ngspice との比較を含めて 3 分ほど。非線形の参照シミュレーションが重い)
+- テスト全体: `python -m pytest -q` (ngspice との比較を含めて 5 分ほど。非線形の参照シミュレーションが重い)
+  - 受像機とグリッチのテスト (`test_receiver.py`、`test_glitches.py`) は L0 を数フィールド流すので 1.5 分ほどかかる。
   - Ref-1 のテスト (`test_ref1.py`) は変調器の表を `out/cache` に保存して使い回す。表がなければ作成に 5 分ほどかかる。
   - ngspice との比較を除く: `python -m pytest -q -m "not ngspice"` (ngspice が見つからなければ自動でスキップ)
   - GPU のテストは CUDA がなければスキップ
@@ -39,6 +40,12 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   - 1 フレームを生成し、同じ理想受像機 (直流再生 + AGC) で L0 と比べる (バー、バースト、遅延、PSNR)。画像と波形を `--out` (既定 `out/ref1`) に出す。
   - `--spice LINE`: ライン LINE の近くの短区間を回路全体の ngspice (最大刻み T/64) と比べる (1 ラインで 1.5 分ほど)。
   - `--calibrate`: 加算器の利得の調整値 (trim) を求める。
+- 受像機: `python -m compositesim receive [--source l0|ref1] [--yc trap|comb] [--ch KEY=VALUE ...] [--rx KEY=VALUE ...]`
+  - 信号源 → 伝送路 (`ChannelConfig`) → 受像機 (`ReceiverConfig`) を数フレーム流し、フィールドごとの同期・色の状態を表示する。
+  - 表示を `field_NNN.png` (480i は `frame.png` も) として `--out` (既定 `out/receive`) に出す。
+  - 例: ゴースト `--ch length=150 --ch r_source=37.5 --ch r_load=150`、縦流れ `--rx v_free=65`、
+    ジェイルバー `--ch crosstalk=0.5`、ハム `--ch hum_v=0.03 --ch hum_freq=50 --rx clamp=false`。
+  - `--switch SKIP`: 途中で位相のそろっていない信号源に切り替える。
 
 ## コードの規約 (全モジュール共通)
 
@@ -98,6 +105,24 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   - 表のキャッシュ (`out/cache`) のキーには、回路・格子・キャリア・表を作るコードの中身を含める。
 - 回路全体と ngspice を比べるときは、最大刻み T/64 にする (T/16 では ngspice の誤差が 3.5e-4 出る)。
   オペアンプを含む回路では ngspice 自身に 1e-4 V 程度の誤差がある (線形部は `eval_pwl` の厳密解で確かめる)。
+
+## 受像機・伝送路の規約 (`receiver/`、`channel.py`、`scenario.py`)
+
+- 受像機は生成側の格子 (fs) の上で動き、自分の発振器 (H、V、VCXO) の位相を連続時間 (サンプル単位の実数) で持つ。信号の再標本化はしない。
+  表示の画素は、走査の時刻で 3 次補間して取り出す。
+- 時刻はすべて受像機の内部の番号 (入力のサンプル番号 + `COMP_LATENCY` = 3)。速いパス 2 の出力は、さらに `d_out` だけ遅れる。
+- 受像機の線形回路は FOH (`ModalSystem.discretize_foh` → `FohFilter`) で離散化する。
+  - 入力は帯域制限の信号とみなし、7 タップの補償 FIR (`foh_compensator`) を状態の駆動の前に通す (D 項は格子点の値そのもの)。
+  - `FohFilter` は実係数の 2 次の IIR の並列和で回す (区分線形入力の厳密解と 1e-14 で一致)。
+- 三段構成 (§4.1):
+  1. 速いパス 1: 結合、同期の路、色の路 (バーストの比較用)。
+  2. 遅いパス (`_slow_step`): 受像機のラインごとに 1 回。V 積分と V 発振、H-AFC、クランプ、バースト PLL・ACC・キラー。
+  3. 速いパス 2: 輝度、色、検波、表示。
+  - 遅いパスはライン単位の値 (時刻、位相、利得) だけを作る。速いパス 2 はそれを引くだけ (`CarrierTrack`、`_clamp_at`)。
+- H-AFC は、窓の中に通常でない幅のパルス (等化パルス、垂直同期) があるラインで比較を止める (`afc_vgate`)。
+- 調整値 (同期の路の遅延、表示の窓、輝度の遅延線、ACC の目標) は、受像機を作るときに標準の信号で較正する (工場での調整に当たる)。
+- グリッチの評価: L0 を `scenario.run_chain` で流し、物理の予測 (反射係数、RC の時定数、ループの静的誤差など) と比べる (`test_glitches.py`)。
+- 伝送路の入力は生成側の 75 Ω 終端の電圧。ケーブルは反射の和を小数遅延の FIR で実装し、遅れは `Channel.latency` サンプル。
 
 ## 最優先の制約
 

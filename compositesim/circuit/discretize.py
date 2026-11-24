@@ -7,6 +7,8 @@
       z_{k+1} = a z_k + Γ u_k (+ エッジ補正),   y_k = Re(c z_k) + D u(t_k)
   になる。同じ極が重なる (同じ段の縦続など) ときだけ、その固有空間を小さな上三角ブロックにまとめる。
 - 共役な固有値の対は片方だけを持ち、c に重み 2 を含める。
+- なめらかな (帯域制限された) 信号を通すフィルタ (受像機など) は FOH (サンプル間を直線) でも離散化できる
+  (`ModalSystem.discretize_foh` → `DiscreteFoh`)。
 """
 
 from __future__ import annotations
@@ -95,6 +97,23 @@ def _flow(Ab: np.ndarray, bb: np.ndarray, dt: np.ndarray) -> tuple[np.ndarray, n
     M[:, :k, k:] = bb[None] * dt[:, None, None]
     E = expm_batch(M)
     return E[:, :k, :k], E[:, :k, k:]
+
+
+def advance(Phi: np.ndarray, blocks: list[tuple[int, int]], v: np.ndarray, z0: np.ndarray) -> np.ndarray:
+    """z_{k+1} = Φ z_k + v_k (k = 0..N−1) を z_0 = z0 から解き、(z_1, …, z_N) を返す。形 (d, N)。
+
+    Φ はブロック対角 (各ブロックは上三角)。モードごとに 1 次の漸化式 (lfilter) を下の行から後退代入で解く。
+    """
+    d, N = v.shape
+    w = np.empty((d, N), dtype=complex)
+    for s, k in blocks:
+        for r in range(s + k - 1, s - 1, -1):
+            drive = v[r].astype(complex)
+            for cc in range(r + 1, s + k):  # 上三角の結合 (z[cc] は既に求めた)
+                drive = drive + Phi[r, cc] * np.concatenate([[z0[cc]], w[cc, :-1]])
+            a = Phi[r, r]
+            w[r], _ = scipy.signal.lfilter([1.0], [1.0, -a], drive, zi=[a * z0[r]])
+    return w
 
 
 def _cluster(lam: np.ndarray, rtol: float, atol: float) -> list[list[int]]:
@@ -283,6 +302,19 @@ class ModalSystem:
             Phi[s : s + k, s : s + k], Gam[s : s + k] = P[0], G[0]
         return DiscreteModal(T, Phi, Gam, self)
 
+    def discretize_foh(self, T: float) -> DiscreteFoh:
+        """FOH (入力をサンプル間で直線とみなす) の厳密離散化。"""
+        d, m = self.b.shape
+        Phi = np.zeros((d, d), complex)
+        G0 = np.zeros((d, m), complex)
+        G1 = np.zeros((d, m), complex)
+        for s, k in self.blocks:
+            P, Ga, Gb = _flow_lin(self.Am[s : s + k, s : s + k], self.b[s : s + k], np.array([T]))
+            Phi[s : s + k, s : s + k] = P[0]
+            G0[s : s + k] = Ga[0] - Gb[0] / T
+            G1[s : s + k] = Gb[0] / T
+        return DiscreteFoh(T, Phi, G0, G1, self)
+
     def eval_pwl(self, t_pts: np.ndarray, v_pts: np.ndarray, t_eval: np.ndarray, z0: np.ndarray | None = None) -> np.ndarray:
         """区分線形入力に対する連続時間の厳密解を任意の時刻で求める (ngspice との比較用)。
 
@@ -415,21 +447,9 @@ class DiscreteModal:
         up = self.u_dc if u_prev is None else np.asarray(u_prev, dtype=float)
         z0 = self.initial_state(up) if z0 is None else np.asarray(z0, dtype=complex)
         v = self.input_drive(u, tau, up)
-        N = u.shape[1]
-        z = np.empty((self.n_modes, N), dtype=complex)
-        z_end = np.empty(self.n_modes, dtype=complex)
-        for s, k in self.blocks:
-            for r in range(s + k - 1, s - 1, -1):
-                drive = v[r].copy()
-                for cc in range(r + 1, s + k):
-                    drive += self.Phi[r, cc] * z[cc]  # 上三角の結合 (z[cc] は既に求めた)
-                a = self.Phi[r, r]
-                w, _ = scipy.signal.lfilter([1.0], [1.0, -a], drive, zi=[a * z0[r]])
-                z[r, 0] = z0[r]
-                z[r, 1:] = w[:-1]
-                z_end[r] = w[-1] if k == 1 else 0.0
-            if k > 1:  # 後退代入の終端は z[N-1] から 1 ステップ進めて求める
-                z_end[s : s + k] = self.Phi[s : s + k, s : s + k] @ z[s : s + k, -1] + v[s : s + k, -1]
+        w = advance(self.Phi, self.blocks, v, z0)
+        z = np.concatenate([z0[:, None], w[:, :-1]], axis=1)
+        z_end = w[:, -1].copy()
         u_at = u
         if tau is not None:
             tau = np.atleast_2d(tau)
@@ -496,6 +516,62 @@ class DiscreteModal:
                 zs = Zb @ zs
             parts.append(zs.real if self._block_is_real(s, k) else np.concatenate([zs.real, zs.imag]))
         return np.concatenate(parts) if parts else np.zeros(0)
+
+
+@dataclass
+class DiscreteFoh:
+    """FOH の離散モデル: z_{k+1} = Φ z_k + Γ0 u_k + Γ1 u_{k+1}、y_k = Re(c z_k) + D u_k。
+
+    入力をサンプル間で直線とみなしたときの厳密解 (ZOH の半サンプルの遅れがない)。帯域制限された信号に対しては、
+    直線補間の通過域の減衰 sinc²(f/fs) が残るので、必要なら入力に補償の FIR をかけてから渡す
+    (状態を駆動する入力 `u` と、D 項に使う入力 `u_out` を分けて渡せる)。
+    """
+
+    T: float
+    Phi: np.ndarray
+    Gam0: np.ndarray
+    Gam1: np.ndarray
+    cont: ModalSystem
+
+    @property
+    def n_modes(self) -> int:
+        return self.Phi.shape[0]
+
+    @property
+    def c(self) -> np.ndarray:
+        return self.cont.c
+
+    @property
+    def D(self) -> np.ndarray:
+        return self.cont.D
+
+    def initial_state(self, u: np.ndarray | None = None) -> np.ndarray:
+        """一定入力での定常状態。"""
+        u = self.cont.u_dc if u is None else np.atleast_1d(np.asarray(u, dtype=float))
+        if self.n_modes == 0:
+            return np.zeros(0, complex)
+        return np.linalg.lstsq(np.eye(self.n_modes) - self.Phi, (self.Gam0 + self.Gam1) @ u, rcond=None)[0]
+
+    def run(self, u: np.ndarray, z_prev: np.ndarray | None = None, u_prev: np.ndarray | None = None,
+            u_out: np.ndarray | None = None) -> tuple[np.ndarray, np.ndarray]:  # fmt: skip
+        """逐次の計算。u (m, N) は直前のサンプル (状態 z_prev、入力 u_prev) に続く入力。
+
+        既定の z_prev は u_prev (既定は u の最初の値) での定常状態。返り値は (y (p, N), z_{N−1})。
+        """
+        u = np.atleast_2d(np.asarray(u, dtype=float))
+        up = u[:, 0] if u_prev is None else np.atleast_1d(np.asarray(u_prev, dtype=float))
+        zp = self.initial_state(up) if z_prev is None else np.asarray(z_prev, dtype=complex)
+        prev = np.concatenate([up[:, None], u[:, :-1]], axis=1)
+        uo = u if u_out is None else np.atleast_2d(np.asarray(u_out, dtype=float))
+        y = self.D @ uo
+        z_end = np.empty(self.n_modes, dtype=complex)
+        for s, k in self.cont.blocks:  # ブロックごとに (d × N の大きな配列を作らない)
+            sl = slice(s, s + k)
+            v = self.Gam0[sl] @ prev + self.Gam1[sl] @ u
+            z = advance(self.Phi[sl, sl], [(0, k)], v, zp[sl])
+            y += (self.c[:, sl] @ z).real
+            z_end[sl] = z[:, -1]
+        return y, z_end
 
 
 def zoh_dense(ss: StateSpace, T: float) -> tuple[np.ndarray, np.ndarray]:

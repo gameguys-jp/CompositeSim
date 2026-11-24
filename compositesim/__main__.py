@@ -1,4 +1,4 @@
-"""コマンドライン: python -m compositesim {roundtrip | golden | bench | dgdp} ..."""
+"""コマンドライン: python -m compositesim {roundtrip | golden | bench | dgdp | osc | ref1 | receive} ..."""
 
 from __future__ import annotations
 
@@ -293,6 +293,88 @@ def cmd_ref1(args: argparse.Namespace) -> None:
     print(f"出力: {outdir.resolve()}")
 
 
+def _parse_overrides(items: list[str] | None, cls) -> dict:
+    """"key=value" の並びを dataclass のフィールドの型に合わせて変換する。"""
+    import dataclasses
+
+    fields = {f.name: f for f in dataclasses.fields(cls)}
+    out = {}
+    for it in items or []:
+        k, _, v = it.partition("=")
+        k = k.strip().replace("-", "_")
+        if k not in fields:
+            raise SystemExit(f"{cls.__name__} に {k} という設定はありません: {', '.join(fields)}")
+        default = fields[k].default
+        if isinstance(default, bool):
+            out[k] = v.strip().lower() in ("1", "true", "yes", "on")
+        elif isinstance(default, tuple):
+            out[k] = tuple(float(x) for x in v.split(",") if x.strip())
+        elif isinstance(default, int):
+            out[k] = int(v)
+        elif isinstance(default, float):
+            out[k] = float(v)
+        else:
+            out[k] = v
+    return out
+
+
+def cmd_receive(args: argparse.Namespace) -> None:
+    """信号源 → 伝送路 → 受像機を数フレーム流し、表示されたフィールドを画像に書き出す (グリッチの観察用)。"""
+    from .channel import ChannelConfig
+    from .receiver import ReceiverConfig
+    from .scenario import frame_image, l0_frames, ref1_frames, run_chain, switch_source
+
+    timing = TIMINGS[args.timing]()
+    ch_kw = _parse_overrides(args.ch, ChannelConfig)
+    rx_kw = _parse_overrides(args.rx, ReceiverConfig)
+    rx_kw.setdefault("yc", args.yc)
+    t0 = time.perf_counter()
+    if args.source == "ref1":
+        from .circuit.ref1_sim import Ref1Model, oscillator_grid
+
+        T = oscillator_grid(log=print)[0] if args.grid == "osc" else 1.0 / timing.fs
+        model = Ref1Model(timing, T, log=print)
+        fsc = 1.0 / (8 * T)
+        vt = model.gen.video_timing(fsc)
+        img = _make_input(args, timing.height, model.gen.picture_window(fsc)[1])
+        frames = ref1_frames(model, img, args.frames, log=print)
+        fs = 1.0 / T
+        cfg = ReceiverConfig.for_timing(vt, width=args.out_width, picture=model.gen.picture_window(fsc), **rx_kw)
+        print(f"信号源: Ref-1 (格子 {args.grid}、fsc = {fsc / 1e6:.6f} MHz)")
+    else:
+        img = _make_input(args, timing.height, IdealEncoder(timing).picture_width)
+        frames = l0_frames(timing, img, args.frames, start=args.frame)
+        if args.switch is not None:
+            frames = switch_source(l0_frames(timing, img, args.switch_after, start=args.frame), 
+                                   l0_frames(timing, img, args.frames, start=args.frame + 7), args.switch)  # fmt: skip
+        fs = timing.fs
+        cfg = ReceiverConfig.for_timing(timing, width=args.out_width, **rx_kw)
+        print("信号源: L0 (理想エンコーダ)")
+    r = run_chain(frames, fs, ChannelConfig(**ch_kw), cfg)
+    dt = time.perf_counter() - t0
+    rx = r.receiver
+    print(f"{len(r.fields)} フィールド、{len(rx.lines)} ライン ({dt:.1f} s)")
+    print("field  帰線   行数  AFC誤差[ns] (最大/中央)  周期[サンプル]  色ON  ロック  バースト[IRE]")
+    for fl in r.fields:
+        e = np.array([abs(ln.afc_error) for ln in fl.lines if not ln.afc_gated]) / fs * 1e9
+        P = np.median([ln.period for ln in fl.lines]) if fl.lines else float("nan")
+        on = np.mean([ln.chroma.color_on for ln in fl.lines]) if fl.lines else 0.0
+        lk = np.median([ln.chroma.lock for ln in fl.lines]) if fl.lines else 0.0
+        b = np.median([ln.chroma.burst_amp for ln in fl.lines]) if fl.lines else 0.0
+        e_max, e_med = (e.max(), np.median(e)) if len(e) else (0.0, 0.0)
+        print(f"{fl.index:5d}  {'同期' if fl.synced else '自走'}  {len(fl.rows):4d}  {e_max:9.2f} / {e_med:7.2f}"
+              f"         {P:9.3f}   {on:4.2f}  {lk:6.3f}  {b:8.2f}")  # fmt: skip
+    outdir = Path(args.out)
+    outdir.mkdir(parents=True, exist_ok=True)
+    save_image(img, outdir / "input.png", scale=args.scale)
+    interlaced = timing.lines_per_frame % 2 == 1
+    for fl in r.fields:
+        save_image(np.clip(fl.image(cfg.height), 0, 1), outdir / f"field_{fl.index:03d}.png", scale=args.scale)
+    if interlaced and len(r.fields) >= 2:
+        save_image(np.clip(frame_image(r.fields[-3:-1], cfg.height), 0, 1), outdir / "frame.png", scale=args.scale)
+    print(f"出力: {outdir.resolve()}")
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(prog="compositesim")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -352,6 +434,27 @@ def main() -> None:
     r1.add_argument("--scale", type=int, default=2)
     r1.add_argument("--out", default="out/ref1")
     r1.set_defaults(func=cmd_ref1)
+
+    rc = sub.add_parser("receive", help="信号源 → 伝送路 → 受像機 (同期・クランプ・色) を流し、表示を画像に出す")
+    rc.add_argument("--source", default="l0", choices=["l0", "ref1"])
+    rc.add_argument("--pattern", default="bars75", help="bars75 | bars100 | ramp | multiburst | smooth")
+    rc.add_argument("--image", help="入力画像のパス")
+    rc.add_argument("--timing", default="240p", choices=sorted(TIMINGS))
+    rc.add_argument("--width", type=int, default=256, help="入力画像の横画素数")
+    rc.add_argument("--out-width", type=int, default=640, help="表示の横画素数")
+    rc.add_argument("--frames", type=int, default=4)
+    rc.add_argument("--frame", type=int, default=0, help="最初のフレーム番号 (L0)")
+    rc.add_argument("--grid", default="osc", choices=["osc", "nominal"], help="Ref-1 の格子")
+    rc.add_argument("--yc", default="trap", choices=["trap", "comb"])
+    rc.add_argument("--ch", action="append", metavar="KEY=VALUE",
+                    help="伝送路の設定 (ChannelConfig)。例: --ch length=150 --ch r_load=1e4 --ch noise_rms=0.01")  # fmt: skip
+    rc.add_argument("--rx", action="append", metavar="KEY=VALUE",
+                    help="受像機の設定 (ReceiverConfig)。例: --rx h_hold=0.05 --rx v_free=65 --rx clamp=false")  # fmt: skip
+    rc.add_argument("--switch", type=int, metavar="SKIP", help="L0 の信号源を途中で切り替える (次の信号源の先頭 SKIP サンプルを捨てる)")
+    rc.add_argument("--switch-after", type=int, default=2, help="切り替えまでのフレーム数")
+    rc.add_argument("--scale", type=int, default=1)
+    rc.add_argument("--out", default="out/receive")
+    rc.set_defaults(func=cmd_receive)
     args = ap.parse_args()
     if not sys.stdout.isatty():  # パイプ / リダイレクト時は UTF-8 で出す
         sys.stdout.reconfigure(encoding="utf-8")
