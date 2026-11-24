@@ -1,0 +1,14 @@
+[package]
+name = "compositesim_slow"
+version = "0.1.0"
+edition = "2021"
+description = "受像機の遅いパス (ライン単位の逐次処理) の実行時実装"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"

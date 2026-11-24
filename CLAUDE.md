@@ -10,7 +10,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 コンポジットビデオ信号 (NTSC-J) を生成するゲーム機風の映像回路をシミュレーションする。色副搬送波の発振、タイミング生成、色差変調、Y/C/Sync の合成、出力段まで、すべてを **回路として定義** する。最終用途はエミュレータに組み込む実時間処理で、アナログビデオのグリッチ表現まで再現するのが理想。
 
-- 現状 (2026-11-24): Phase 5 (受像機と伝送路、§5 の主なグリッチの再現) まで完了。次は Phase 6 (実時間ランタイム)。
+- 現状 (2026-11-24): Phase 6 (実時間ランタイム) まで実装した。GPU 時間は受像側 1.3 ms、Ref-1 の生成側を含めて 3.4 ms / フィールドで、
+  目標 (1〜2 ms) は Ref-1 込みでは未達 (`docs/PLAN.md` §4.2・§9)。次は Phase 7 (エミュレータ組み込み API、本番は Rust + wgpu)。
 - 決定事項、根拠、ロードマップ、進捗は `docs/PLAN.md` にある。設計判断を変えたときは `docs/PLAN.md` も更新する。
 
 ## コマンド
@@ -22,6 +23,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   - Ref-1 のテスト (`test_ref1.py`) は変調器の表を `out/cache` に保存して使い回す。表がなければ作成に 5 分ほどかかる。
   - ngspice との比較を除く: `python -m pytest -q -m "not ngspice"` (ngspice が見つからなければ自動でスキップ)
   - GPU のテストは CUDA がなければスキップ
+  - ランタイムのテスト (`test_runtime.py`) は 15 秒ほど。受像機のテストは Rust の遅いパスを使う (cargo がなく DLL もなければスキップ)。
+    Ref-1 のテストは表の参照の 1 フィールドを `out/cache` に保存して使い回す。
 - 1 件だけ: `python -m pytest -q "tests/test_roundtrip.py::test_bar_vectors"`
 - 往復デモ: `python -m compositesim roundtrip --pattern bars75 --timing 240p --yc comb --out out/bars75`
   - 理想エンコーダ → 理想受像機の往復を行う。
@@ -46,6 +49,11 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   - 例: ゴースト `--ch length=150 --ch r_source=37.5 --ch r_load=150`、縦流れ `--rx v_free=65`、
     ジェイルバー `--ch crosstalk=0.5`、ハム `--ch hum_v=0.03 --ch hum_freq=50 --rx clamp=false`。
   - `--switch SKIP`: 途中で位相のそろっていない信号源に切り替える。
+- 実時間ランタイム: `python -m compositesim runtime [--source ref1|l0] [--timing 240p|480i] [--yc trap|comb] [--ch …] [--rx …] [--passes N]`
+  - 信号源 (Ref-1 の回路の GPU 版、または CPU で作った L0) → 伝送路 → 受像機を CUDA Graph と Rust の遅いパスで回す。
+  - 1 フレームあたりの時間 (GPU 段 1、CPU、GPU 段 2、計) を表示し、表示を `--out` (既定 `out/runtime`) に出す。
+  - `--passes 0`: OUT の固定点の回数を誤差の予算 (`--budget`、既定 1e-5) で自動選択する。
+  - Rust の遅いパス (`native/slowpath`) は、初回 (またはソースが新しいとき) に cargo で自動ビルドされる。
 
 ## コードの規約 (全モジュール共通)
 
@@ -123,6 +131,27 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 - 調整値 (同期の路の遅延、表示の窓、輝度の遅延線、ACC の目標) は、受像機を作るときに標準の信号で較正する (工場での調整に当たる)。
 - グリッチの評価: L0 を `scenario.run_chain` で流し、物理の予測 (反射係数、RC の時定数、ループの静的誤差など) と比べる (`test_glitches.py`)。
 - 伝送路の入力は生成側の 75 Ω 終端の電圧。ケーブルは反射の和を小数遅延の FIR で実装し、遅れは `Channel.latency` サンプル。
+
+## 実時間ランタイムの規約 (`runtime/`、`backend/scan_triton.py`、`native/slowpath/`)
+
+- 1 回の処理は生成側の 1 フレーム (固定長 n)。GPU の部分は CUDA Graph に取り込む:
+  - 状態はその場で書き換える (`copy_`)。スカラ (サンプル番号など) はデバイスのテンソルで持つ。グラフの中で CPU と同期しない。
+  - 最初の 1 回は通常の実行 (Triton のコンパイル、履歴の初期化) にし、2 回目から取り込む (`capture()`)。
+  - `torch.compile` は使わない (Windows で止まり、動いても遅くなった。PLAN §9)。
+- 鎖 (`ChainRuntime`): G1 (信号源 → 伝送路 → 受像機の段 1) → CPU (Rust の遅いパス + 段 2 の表) → G2 (段 2 + 表示)。
+  - 段 2 は段 1 より `lag` サンプル遅れて進む。遅いパスが確定する前を読んだら `late` を数える (0 であること)。
+  - 段 2 の表は float64 の 1 本の配列 (`receiver_rt.py` / `rx_kernels.py` の冒頭に並び)。時刻は昇順で、後ろは +inf で埋める。
+- `ReceiverRuntime` は NumPy 版の `Receiver` を継承する。回路・較正・定数は共有し、GPU 版は同じフィルタを FOH のタップ系 (`lti.foh_system`) にする。
+  受像機の式を変えたら、`Receiver._slow_step` と `native/slowpath/src/lib.rs` の両方を直す (`slowpath.py` の PARAMS / RECORD の順番も)。
+- 線形部 (`ChunkedLinear`、`StreamLti`):
+  - `scan="auto"` (CUDA の float32) は、チャンクをまたぐ伝搬をモーダル形でスキャンする。遅いモード (|λ|^L ≥ 1e-10) だけ走らせ、
+    速いモードは射影で前のチャンクの寄与だけを持つ。固有ベクトルの条件が悪ければ Kogge–Stone に戻す。
+  - 累乗は float64 で作って 1 回だけ丸める。float32 で累乗を掛け重ねない (誤差がべき数に比例して増える。同期の先端の保持は対数の領域で結合する)。
+  - タップに前のサンプル (lag 1) があれば、信号の列に前のサンプルの行を足した窓で読む (`taps`)。
+- `Ref1Gpu`: 出力は 2 サンプル遅れ (`LATENCY`)。n は生成側のフレームとチャンク長 (70) の倍数。
+  lti_a に |λ| = 0.645 の縮退に近い極の組があり、チャンクを 35 にするとモーダルが使えない。
+- 雑音の乱数は Triton の Philox (絶対サンプル番号とシード)。NumPy 版とは乱数列が違う (統計は同じ)。
+- 本番の実装は Rust + wgpu (WGSL)。float64 を使わない形 (ライン基準の相対時刻) に直して移す (PLAN §4.3)。
 
 ## 最優先の制約
 

@@ -1,4 +1,4 @@
-"""コマンドライン: python -m compositesim {roundtrip | golden | bench | dgdp | osc | ref1 | receive} ..."""
+"""コマンドライン: python -m compositesim {roundtrip | golden | bench | dgdp | osc | ref1 | receive | runtime} ..."""
 
 from __future__ import annotations
 
@@ -375,6 +375,72 @@ def cmd_receive(args: argparse.Namespace) -> None:
     print(f"出力: {outdir.resolve()}")
 
 
+def cmd_runtime(args: argparse.Namespace) -> None:
+    """実時間ランタイム (GPU + Rust の遅いパス) で信号源 → 伝送路 → 受像機を回し、1 フレームあたりの時間を測る。"""
+    import torch
+
+    from .channel import ChannelConfig
+    from .receiver import ReceiverConfig
+    from .runtime.chain import ChainRuntime, HostSource, Ref1Source, summarize
+    from .scenario import l0_frames
+
+    if not torch.cuda.is_available():
+        raise SystemExit("CUDA が必要です")
+    timing = TIMINGS[args.timing]()
+    ch_kw = _parse_overrides(args.ch, ChannelConfig)
+    rx_kw = _parse_overrides(args.rx, ReceiverConfig)
+    rx_kw.setdefault("yc", args.yc)
+    t0 = time.perf_counter()
+    if args.source == "ref1":
+        from .circuit.ref1_sim import Ref1Model, oscillator_grid
+        from .runtime.ref1_gpu import LATENCY, Ref1Gpu
+
+        T = oscillator_grid(log=print)[0] if args.grid == "osc" else 1.0 / timing.fs
+        model = Ref1Model(timing, T, log=print)
+        fsc = 1.0 / (8 * T)
+        vt = model.gen.video_timing(fsc)
+        img = _make_input(args, timing.height, model.gen.picture_window(fsc)[1])
+        codes = model.gen.quantize(img)
+        n = vt.samples_per_frame
+        passes = args.passes
+        if passes == 0:
+            passes, est = Ref1Gpu.choose_passes(model, n, codes, budget=args.budget, start=vt.frame_offset(0) + LATENCY)
+            print("固定点の回数の自動選択: " + ", ".join(f"{i + 1} 回 {e:.1e}" for i, e in enumerate(est)) + f" → {passes} 回")
+        source = Ref1Source(Ref1Gpu(model, n, codes, start=vt.frame_offset(0) + LATENCY, passes=passes))
+        fs = 1.0 / T
+        cfg = ReceiverConfig.for_timing(vt, width=args.out_width, picture=model.gen.picture_window(fsc), **rx_kw)
+        print(f"信号源: Ref-1 GPU (格子 {args.grid}、固定点 {passes} 回)")
+    else:
+        img = _make_input(args, timing.height, IdealEncoder(timing).picture_width)
+        n = timing.samples_per_frame
+        print("L0 のフレームを用意中…")
+        source = HostSource(list(l0_frames(timing, img, args.frames)), n)
+        fs = timing.fs
+        cfg = ReceiverConfig.for_timing(timing, width=args.out_width, **rx_kw)
+        print("信号源: L0 (CPU で作って転送)")
+    rt = ChainRuntime(source, fs, n, ChannelConfig(**ch_kw), cfg)
+    print(f"準備 {time.perf_counter() - t0:.1f} s。{args.frames} フレームを回します (CUDA Graph: {'なし' if args.no_graph else 'あり'})")
+    for i in range(args.frames):
+        rt.step()
+        if i == 0 and not args.no_graph:
+            rt.capture()
+    s = summarize(rt.timings)
+    print("1 フレームあたり (中央値、最初の 2 フレームを除く):")
+    print(f"  GPU 段 1 (信号源 + 伝送路 + 受像機の速いパス 1): {s['gpu1_ms']:.2f} ms")
+    print(f"  CPU (Rust の遅いパス + 表):                      {s['cpu_ms']:.2f} ms")
+    print(f"  GPU 段 2 (受像機の速いパス 2 + 表示):            {s['gpu2_ms']:.2f} ms")
+    print(f"  計 (実時間):                                     {s['wall_ms']:.2f} ms")
+    if rt.rx.late:
+        print(f"  注意: 段 2 が遅いパスより先を読んだブロックが {rt.rx.late} 回 (lag を増やす)")
+    outdir = Path(args.out)
+    outdir.mkdir(parents=True, exist_ok=True)
+    rgb = rt.rgb().clamp(0, 1).cpu().numpy()
+    save_image(rgb[0::2], outdir / "display_even.png", scale=args.scale)
+    if timing.lines_per_frame % 2:
+        save_image(rgb, outdir / "display.png", scale=args.scale)
+    print(f"出力: {outdir.resolve()}")
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(prog="compositesim")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -455,6 +521,25 @@ def main() -> None:
     rc.add_argument("--scale", type=int, default=1)
     rc.add_argument("--out", default="out/receive")
     rc.set_defaults(func=cmd_receive)
+
+    ru = sub.add_parser("runtime", help="実時間ランタイム (GPU + Rust の遅いパス) で回し、1 フレームあたりの時間を測る")
+    ru.add_argument("--source", default="ref1", choices=["ref1", "l0"])
+    ru.add_argument("--pattern", default="bars75", help="bars75 | bars100 | ramp | multiburst | smooth")
+    ru.add_argument("--image", help="入力画像のパス")
+    ru.add_argument("--timing", default="240p", choices=sorted(TIMINGS))
+    ru.add_argument("--width", type=int, default=256, help="入力画像の横画素数")
+    ru.add_argument("--out-width", type=int, default=640, help="表示の横画素数")
+    ru.add_argument("--frames", type=int, default=30)
+    ru.add_argument("--grid", default="osc", choices=["osc", "nominal"], help="Ref-1 の格子")
+    ru.add_argument("--passes", type=int, default=2, help="Ref-1 の出力段の固定点の回数 (0 = 誤差の予算で自動選択)")
+    ru.add_argument("--budget", type=float, default=1e-5, help="--passes 0 のときの誤差の予算 (出力の振れ幅比)")
+    ru.add_argument("--yc", default="trap", choices=["trap", "comb"])
+    ru.add_argument("--ch", action="append", metavar="KEY=VALUE", help="伝送路の設定 (ChannelConfig)")
+    ru.add_argument("--rx", action="append", metavar="KEY=VALUE", help="受像機の設定 (ReceiverConfig)")
+    ru.add_argument("--no-graph", action="store_true", help="CUDA Graph を使わない")
+    ru.add_argument("--scale", type=int, default=1)
+    ru.add_argument("--out", default="out/runtime")
+    ru.set_defaults(func=cmd_runtime)
     args = ap.parse_args()
     if not sys.stdout.isatty():  # パイプ / リダイレクト時は UTF-8 で出す
         sys.stdout.reconfigure(encoding="utf-8")
