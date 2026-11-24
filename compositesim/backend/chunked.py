@@ -11,16 +11,19 @@
 どれも行列積なので GPU で効率よく動き、カーネル数はチャンク数によらず O(log S) に収まる。
 
 scan="modal" (CUDA で A を条件よく対角化できるときの既定): 3. を A の固有ベクトルの座標 (複素) で行う。
-F が対角になるので、モードごとの 1 次漸化式を Triton のスキャン 1 回で解く (`scan_triton.mode_scan`)。
+F が対角になるので、モードごとの 1 次漸化式を Triton のスキャンで解く (`scan_triton.DiagScan`)。
 - 固有値分解は A の連結成分 (疎な配置) ごとに行う (別の成分の重根で基底があいまいにならないように)。
-- 1 チャンクで減衰しきるモード (|λ|^L < 1e-10、ほぼ 0 の固有値の縮退した組を含む) はチャンクをまたいで伝わらない
-  ので、スキャンせずに x_s の成分を (I − P_s) e_{s−1} とする (P_s は残りのモードへの射影)。
+- J チャンク (terms) で減衰しきるモード (|λ|^{J·L} < 1e-10、ほぼ 0 の固有値や縮退に近い組を含む) はスキャンしない。
+  x_s のその成分は Σ_{j<J} F^j P_n e_{s−1−j} (P_n = I − P_s、P_s は残りのモードへの射影) で、F^j P_n の低ランクの
+  因子の座標を j + 1 行ずらして写すだけにする (固有ベクトルを使わないので、条件の悪い組でもよい)。
+  J は 1 から増やし、遅いモードを条件よく対角化できる最小のものを選ぶ。
 - 残りのモードは、実の固有値と共役対の片方 (虚部が正) だけを持ち、実の状態は x = Re(Ṽ z) (共役対は係数 2) で戻す。
 - K と P は前もって座標を変えておくので、行列積の回数は変わらない。
 
-taps (入力 j = 信号 s_j の lag_j (0 / 1) サンプル前) を渡すと、入力は信号の列 (N + 1, n_sig) (先頭の行は前の呼び出しの
-最後のサンプル) になる。チャンク s は行 [s·L, s·L + L] の重なった窓として読み、テプリッツと K は窓の行に並べ替えて
-おく (今と前のサンプルのタップを組み立てない。FOH の系では行列積も半分になる)。
+taps (入力 j = 信号 s_j の lag_j サンプル前、lag ≤ L) を渡すと、入力は信号の列 (N + H, n_sig) (H = 最大の遅れ。
+先頭の H 行は前の呼び出しの最後のサンプル) になる。チャンク s は行 [s·L, s·L + L + H) の重なった窓として読み、テプリッツと
+K は窓の行に並べ替えておく (遅れたタップを組み立てない。FIR の前処理も遅れのタップとしてここに畳み込める)。
+窓は「チャンクの L 行」と「その前の H 行」の 2 つの行列積に分けて読む (どちらも行の間隔 L·n_sig の、コピーの要らない形)。
 状態は実数形 (`DiscreteModal.to_real`) を使う。1 サンプルあたりの計算量は 2·(L·m·p + d·(m + p)) flop + スキャンの分。
 """
 
@@ -34,7 +37,8 @@ from ..circuit.discretize import DiscreteModal
 
 class ChunkedLinear:
     def __init__(self, dm: DiscreteModal | None, n_samples: int, chunk: int = 70, device: str | torch.device = "cuda", dtype: torch.dtype = torch.float32, matrices=None,
-                 scan: str = "auto", max_cond: float = 100.0, taps: list[tuple[int, int]] | None = None):  # fmt: skip
+                 scan: str = "auto", max_cond: float = 100.0, taps: list[tuple[int, int]] | None = None,
+                 max_terms: int = 3):  # fmt: skip
         if n_samples % chunk:
             raise ValueError(f"サンプル数 {n_samples} がチャンク長 {chunk} で割り切れません")
         A, B, C, D = dm.to_real() if matrices is None else (np.asarray(m, dtype=float) for m in matrices)
@@ -63,18 +67,22 @@ class ChunkedLinear:
         K = np.ascontiguousarray(AB[::-1].transpose(0, 2, 1)).reshape(L * m, d)  # K[(jj, j)] = (A^{L-1-jj} B)[:, j]
         P = CA.transpose(2, 0, 1).reshape(d, L * p)  # P[i, (k, o)] = (C A^k)[o, i]
         self.taps = taps
-        if taps is not None:  # 窓の行 (jj + 1 − lag, 信号) に並べ替える
+        self.H = 0
+        if taps is not None:  # 窓の行 (jj + H − lag, 信号) に並べ替える
             if len(taps) != m:
                 raise ValueError("taps の数が入力の数と違います")
             self.n_sig = 1 + max(sg for sg, _ in taps)
-            Tw = np.zeros((L + 1, self.n_sig, L, p))
-            Kw = np.zeros((L + 1, self.n_sig, d))
+            H = self.H = max(lag for _, lag in taps)
+            if H > L or min(lag for _, lag in taps) < 0:
+                raise ValueError("タップの遅れは 0 以上、チャンク長以下")
+            Tw = np.zeros((L + H, self.n_sig, L, p))
+            Kw = np.zeros((L + H, self.n_sig, d))
             K3 = K.reshape(L, m, d)
             for j, (sg, lag) in enumerate(taps):
-                Tw[1 - lag : L + 1 - lag, sg] += Tm[:, j]
-                Kw[1 - lag : L + 1 - lag, sg] += K3[:, j]
+                Tw[H - lag : H - lag + L, sg] += Tm[:, j]
+                Kw[H - lag : H - lag + L, sg] += K3[:, j]
             Tm = Tw
-            K = Kw.reshape((L + 1) * self.n_sig, d)
+            K = Kw.reshape((L + H) * self.n_sig, d)
 
         F = Ak[L]
         n_levels = int(np.ceil(np.log2(self.S + 1))) if self.S > 0 else 0
@@ -87,40 +95,54 @@ class ChunkedLinear:
         to = lambda a: torch.as_tensor(np.ascontiguousarray(a), dtype=dtype, device=self.device)  # noqa: E731
         self.Tm = to(Tm.reshape(-1, L * p))
         self.K = to(K)
+        self._nh = self.H * (self.n_sig if taps is not None else 0)  # 窓の前の H 行の分の行列の行数
         self.P = to(P)
         self.Fpow = [to(f) for f in Fpow]
         self.modal = None
         if scan not in ("auto", "modal", "kogge"):
             raise ValueError(scan)
         if scan != "kogge" and d and self.device.type == "cuda" and dtype == torch.float32:
-            md = _modal_coords(A, L, max_cond)
+            md = None
+            for J in range(1, max_terms + 1):
+                md = _modal_coords(A, L, max_cond, terms=J)
+                if md is not None:
+                    break
             if md is None and scan == "modal":
                 raise ValueError("A を条件よく対角化できません")
             if md is not None:
-                lam, W, Vt, Pn = md  # z = W x、x = Re(Vt z) + (速いモードの分: Pn x)
-                Kc = K @ W.T  # (L·m, dk)
-                Pc = Vt.T @ P  # (dk, L·p)
-                Kx, Px, X0, Xe = [Kc.real, Kc.imag], [Pc.real, -Pc.imag], [W.real.T, W.imag.T], [Vt.real.T, -Vt.imag.T]
-                if Pn is not None:  # 速いモードの射影 Pn = Xn Yn (ランクの分の列だけ持つ)
-                    Uu, sv, Vh = np.linalg.svd(Pn)
-                    r = int(np.sum(sv > 1e-12 * sv[0]))
-                    Xn, Yn = Uu[:, :r] * sv[:r], Vh[:r]
-                    Kx.append(K @ Yn.T)
-                    Px.append(Xn.T @ P)
-                    X0.append(Yn.T)
-                    Xe.append(Xn.T)
-                c = sum(k.shape[1] for k in Kx)
-                pad = -c % 4  # 列数を 4 の倍数にする (行列積が整列したカーネルを使える。足した列は 0)
-                if pad:
-                    Kx.append(np.zeros((K.shape[0], pad)))
-                    Px.append(np.zeros((pad, P.shape[1])))
-                    X0.append(np.zeros((d, pad)))
-                    Xe.append(np.zeros((pad, d)))
-                self.modal = dict(
-                    K=to(np.hstack(Kx)), P=to(np.vstack(Px)), W=to(np.hstack(X0)), V=to(np.vstack(Xe)),
-                    pw=_power_tables(lam**L, self.device), dk=len(lam), fast=Pn is not None,
-                )  # fmt: skip
+                self._init_modal(md, K, P, to)
         self.flops_per_sample = 2 * (L * m * p + d * m + d * p) + 2 * d * d * n_levels * (self.S + 1) / n_samples
+
+    def _init_modal(self, md, K: np.ndarray, P: np.ndarray, to) -> None:
+        from .scan_triton import DiagScan
+
+        lam, W, Vt, groups = md  # z = W x、x = Re(Vt z) + Σ_j X_j (Y_j の座標を j 行ずらした値)
+        d = self.d
+        Kc = K @ W.T  # (L·m, dk)
+        Pc = Vt.T @ P  # (dk, L·p)
+        Kx, Px, X0, Xe = [Kc.real, Kc.imag], [Pc.real, -Pc.imag], [W.real.T, W.imag.T], [Vt.real.T, -Vt.imag.T]
+        shifts = []
+        for j, Xj, Yj in groups:
+            Kx.append(K @ Yj.T)
+            Px.append(Xj.T @ P)
+            X0.append(Yj.T)
+            Xe.append(Xj.T)
+            shifts += [j] * Yj.shape[0]
+        c = sum(k.shape[1] for k in Kx)
+        pad = -c % 4  # 列数を 4 の倍数にする (行列積が整列したカーネルを使える。足した列は 0)
+        if pad:
+            Kx.append(np.zeros((K.shape[0], pad)))
+            Px.append(np.zeros((pad, P.shape[1])))
+            X0.append(np.zeros((d, pad)))
+            Xe.append(np.zeros((pad, d)))
+        c += pad
+        f32 = dict(dtype=self.dtype, device=self.device)
+        self.modal = dict(
+            K=to(np.hstack(Kx)), P=to(np.vstack(Px)), W=to(np.hstack(X0)), V=to(np.vstack(Xe)), dk=len(lam),
+            fast=bool(groups), terms=max([j for j, _, _ in groups], default=1), cols=c,
+            scan=DiagScan(lam**self.L, self.S + 1, self.device, copy_shifts=shifts),
+            b=torch.zeros((self.S, c), **f32), w=torch.zeros((self.S + 1, c), **f32), z0=torch.zeros((1, c), **f32),
+        )  # fmt: skip
 
     @classmethod
     def from_matrices(cls, A, B, C, D, n_samples: int, chunk: int = 70, device="cuda", dtype=torch.float32,
@@ -133,23 +155,24 @@ class ChunkedLinear:
         return torch.as_tensor(self.dm.state_to_real(z), dtype=self.dtype, device=self.device)
 
     def forward(self, u: torch.Tensor, x0: torch.Tensor, n_valid: int | torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor]:
-        """u: (N, m)、x0: (d,) → (y: (N, p), 終端状態: (d,))。taps を渡したときは u: (N + 1, n_sig) (先頭は前のサンプル)。
+        """u: (N, m)、x0: (d,) → (y: (N, p), 終端状態: (d,))。taps を渡したときは u: (N + H, n_sig) (先頭 H 行は前のサンプル)。
 
         n_valid (チャンク長の倍数) を渡すと、先頭の n_valid サンプルの後の状態を返す (残りは詰め物とみなす)。
         テンソルで渡せば CUDA Graph の中でも長さを変えられる。
         """
         if self.taps is None:
-            U = u.reshape(self.S, self.L * self.m)
+            U = (u.reshape(self.S, self.L * self.m), None)
         else:
-            if u.shape != (self.n + 1, self.n_sig) or not u.is_contiguous():
-                raise ValueError("窓の入力は連続した (n + 1, n_sig)")
-            U = u.as_strided((self.S, (self.L + 1) * self.n_sig), (self.L * self.n_sig, 1)).contiguous()
-        Y = U @ self.Tm
+            if u.shape != (self.n + self.H, self.n_sig) or not u.is_contiguous():
+                raise ValueError("窓の入力は連続した (n + H, n_sig)")
+            Lw = self.L * self.n_sig
+            U = (u[self.H :].view(self.S, Lw), u[: self.n].view(self.S, Lw)[:, : self._nh] if self.H else None)
+        Y = self._mm(U, self.Tm)
         if self.d == 0:
             return Y.reshape(self.n, self.p), x0
         if self.modal is not None:
             return self._forward_modal(U, Y, x0, n_valid)
-        w = torch.cat([x0[None, :], U @ self.K], dim=0)  # w[0] = x0, w[s+1] = e_s
+        w = torch.cat([x0[None, :], self._mm(U, self.K)], dim=0)  # w[0] = x0, w[s+1] = e_s
         off = 1
         for Fp in self.Fpow:  # 包含的プレフィックス: w[s] = Σ_{r≤s} F^{s-r} w[r]
             w = torch.cat([w[:off], w[off:] + w[:-off] @ Fp], dim=0)
@@ -163,17 +186,22 @@ class ChunkedLinear:
             raise ValueError(f"n_valid {n_valid} がチャンク長 {self.L} の倍数ではありません")
         return Y.reshape(self.n, self.p), w[n_valid // self.L]
 
-    def _forward_modal(self, U, Y, x0, n_valid):
-        from .scan_triton import mode_scan
+    def _mm(self, U, M, out=None):
+        """窓の入力 U = (チャンクの行, 前の H 行 or None) と行列 M (窓の行の順) の積。"""
+        Um, Uh = U
+        nh = self._nh
+        Y = torch.mm(Um, M[nh:], out=out)
+        if Uh is not None:
+            Y = torch.addmm(Y, Uh, M[:nh], out=Y)
+        return Y
 
+    def _forward_modal(self, U, Y, x0, n_valid):
         md = self.modal
-        b = md.get("b")
-        if b is None:  # 作業用 (呼び出しをまたいで使い回す。CUDA Graph でも同じメモリ)
-            b = md["b"] = torch.empty((self.S + 1, md["K"].shape[1]), dtype=self.dtype, device=self.device)
-        torch.mm(x0[None, :], md["W"], out=b[:1])
-        torch.mm(U, md["K"], out=b[1:])  # (S + 1, 2·dk [+ 速いモードのランク] [+ 詰め物])
-        w = mode_scan(b, md["pw"], out=b, n_modes=md["dk"])  # 速いモードの列 (後ろの d 列) はそのまま
-        Y = torch.addmm(Y, w[: self.S], md["P"])
+        b, w, z0 = md["b"], md["w"], md["z0"]  # 作業用 (呼び出しをまたいで使い回す。CUDA Graph でも同じメモリ)
+        torch.mm(x0[None, :], md["W"], out=z0)
+        self._mm(U, md["K"], out=b)  # (S, 2·dk [+ 写す列] [+ 詰め物])
+        md["scan"](b, w, z0[0])  # w[s] = チャンク s の先頭の状態の座標 (w[S] は終わり)
+        Y = torch.addmm(Y, w[: self.S], md["P"], out=Y)
         if n_valid is None:
             idx = w[self.S]
         elif isinstance(n_valid, torch.Tensor):
@@ -185,12 +213,6 @@ class ChunkedLinear:
         return Y.reshape(self.n, self.p), idx @ md["V"]
 
     __call__ = forward
-
-
-def _power_tables(mu, device):
-    from .scan_triton import power_tables
-
-    return power_tables(mu, device)
 
 
 def _components(A: np.ndarray) -> list[list[int]]:
@@ -213,11 +235,12 @@ def _components(A: np.ndarray) -> list[list[int]]:
     return out
 
 
-def _modal_coords(A: np.ndarray, L: int, max_cond: float, tiny: float = 1e-10):
-    """チャンクをまたぐ伝搬 F = A^L の、遅いモードの座標。(λ, W, Ṽ, Pn) か None (条件が悪いとき)。
+def _modal_coords(A: np.ndarray, L: int, max_cond: float, tiny: float = 1e-10, terms: int = 1):
+    """チャンクをまたぐ伝搬 F = A^L の、遅いモードの座標。(λ, W, Ṽ, groups) か None (条件が悪いとき)。
 
-    z = W x (遅いモード: 実の固有値と共役対の片方)、x = Re(Ṽ z) + Pn x (Pn は速いモード、|λ|^L < tiny への射影。
-    なければ None)。成分ごとに左右の固有ベクトルを求め、固有値の条件数が max_cond を超えたら None。
+    z = W x (遅いモード |λ|^{terms·L} ≥ tiny: 実の固有値と共役対の片方)、x = Re(Ṽ z) + Pn x (Pn は残りのモードへの射影)。
+    groups: [(j, X_j, Y_j)] (j = 1..terms) は F^{j−1} Pn = X_j Y_j の低ランクの因子 (Pn x_s = Σ_j X_j Y_j q_{s−j+1})。
+    成分ごとに左右の固有ベクトルを求め、固有値の条件数が max_cond を超えたら None。
     """
     import scipy.linalg
 
@@ -228,7 +251,7 @@ def _modal_coords(A: np.ndarray, L: int, max_cond: float, tiny: float = 1e-10):
         lam, vl, vr = scipy.linalg.eig(Ab, left=True, right=True)
         if not np.all(np.isfinite(lam)):
             return None
-        slow = np.abs(lam) ** L >= tiny
+        slow = np.abs(lam) ** (L * terms) >= tiny
         scale = np.maximum(np.abs(lam), 1e-300)
         real = np.abs(lam.imag) <= 1e-12 * scale
         keep = slow & (real | (lam.imag > 0))
@@ -251,14 +274,24 @@ def _modal_coords(A: np.ndarray, L: int, max_cond: float, tiny: float = 1e-10):
     Vt = np.array(Vs).reshape(len(lams), d).T
     Ps = (Vt @ W).real  # 遅いモードへの射影
     Pn = np.eye(d) - Ps
-    # 確かめる: 遅いモードは F を対角にし、速いモードの F は無視できる
+    # 確かめる: 遅いモードは F を対角にし、残りのモードは terms チャンクで無視できる
     F = np.linalg.matrix_power(A, L)
     G = (Vt * (lam**L)[None, :]) @ W
-    if np.abs(F - G.real).max() > 1e-7 * max(1.0, np.abs(F).max()) or np.abs(Ps @ Ps - Ps).max() > 1e-8:
+    scale = max(1.0, np.abs(F).max())
+    if np.abs(F @ Ps - G.real).max() > 1e-7 * scale or np.abs(Ps @ Ps - Ps).max() > 1e-8:
         return None
-    if np.abs(Pn).max() < 1e-14:
-        Pn = None
-    return lam, W, Vt, Pn
+    if np.abs(np.linalg.matrix_power(F, terms) @ Pn).max() > 1e-7 * scale:
+        return None
+    groups = []
+    M = Pn
+    s0 = np.linalg.norm(Pn, 2)
+    for j in range(1, terms + 1):
+        Uu, sv, Vh = np.linalg.svd(M)
+        r = int(np.sum(sv > 1e-12 * max(s0, 1.0)))
+        if r:
+            groups.append((j, Uu[:, :r] * sv[:r], Vh[:r]))
+        M = F @ M
+    return lam, W, Vt, groups
 
 
 class GraphRunner:

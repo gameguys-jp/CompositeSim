@@ -18,7 +18,7 @@ if not torch.cuda.is_available():
     pytest.skip("CUDA がない", allow_module_level=True)
 
 from compositesim.backend.chunked import ChunkedLinear  # noqa: E402
-from compositesim.backend.scan_triton import mode_scan, power_tables  # noqa: E402
+from compositesim.backend.scan_triton import DiagScan  # noqa: E402
 from compositesim.channel import Channel, ChannelConfig  # noqa: E402
 from compositesim.encoder_ideal import IdealEncoder  # noqa: E402
 from compositesim.patterns import color_bars  # noqa: E402
@@ -26,7 +26,7 @@ from compositesim.receiver import Receiver, ReceiverConfig  # noqa: E402
 from compositesim.receiver.sync import SyncSeparator  # noqa: E402
 from compositesim.runtime import slowpath  # noqa: E402
 from compositesim.runtime.channel_gpu import ChannelGpu  # noqa: E402
-from compositesim.runtime.lti import StreamLti, TapSystem  # noqa: E402
+from compositesim.runtime.lti import StreamLti, TapSystem, fold_fir  # noqa: E402
 from compositesim.runtime.sync_gpu import SyncSeparatorTriton  # noqa: E402
 from compositesim.timing import ntsc_240p, ntsc_480i  # noqa: E402
 
@@ -42,21 +42,40 @@ def _need_rust():
 # ---- スキャンと線形ブロック ---------------------------------------------------------------------------------------
 
 
-def test_mode_scan_matches_float64():
-    """w[r] = μ w[r−1] + b[r] (w[0] = b[0]) を、タイルをまたいで (3000 行 > 32 × 32) float64 の逐次と比べる。"""
+@pytest.mark.parametrize("shift", [0, 1])
+def test_diag_scan_matches_float64(shift):
+    """w[r] = μ w[r−1] + q[r] を、タイルをまたいで (3000 行 > 32 × 32) float64 の逐次と比べる。
+
+    shift = 0: q = b。shift = 1: q[0] = z0、q[r] = b[r − 1]。写す列 (ずらし h) は w[r] = b[r − h]、w[h − 1] = z0。
+    """
     rng = np.random.default_rng(1)
     mu = np.array([0.9999, 0.99 * np.exp(0.3j), 0.5 * np.exp(2.0j), -0.8, 1.0])
     n_rows, M = 3000, len(mu)
-    b = rng.standard_normal((n_rows, M)) + 1j * rng.standard_normal((n_rows, M))
-    w = np.empty_like(b)
-    w[0] = b[0]
+    shifts = [1, 2, 2, 3]
+    nc = len(shifts)
+    b = rng.standard_normal((n_rows - shift, 2 * M + nc + 3))
+    z0 = rng.standard_normal(2 * M + nc + 3)
+    bq = b.astype(np.float32).astype(float)
+    zq = z0.astype(np.float32).astype(float)
+    q = np.vstack([zq[None], bq]) if shift else bq
+    qc = q[:, :M] + 1j * q[:, M : 2 * M]
+    w = np.empty_like(qc)
+    w[0] = qc[0]
     for r in range(1, n_rows):
-        w[r] = mu * w[r - 1] + b[r]
-    bt = torch.tensor(np.hstack([b.real, b.imag, np.ones((n_rows, 3))]), dtype=torch.float32, device="cuda")
-    out = mode_scan(bt, power_tables(mu, "cuda"), out=bt.clone(), n_modes=M).double().cpu().numpy()
+        w[r] = mu * w[r - 1] + qc[r]
+    sc = DiagScan(mu, n_rows, "cuda", copy_shifts=shifts, shift=shift)
+    out = torch.full((n_rows, b.shape[1]), 7.0, device="cuda")
+    sc(torch.tensor(b, dtype=torch.float32, device="cuda"), out, torch.tensor(z0, dtype=torch.float32, device="cuda"))
+    out = out.double().cpu().numpy()
     got = out[:, :M] + 1j * out[:, M : 2 * M]
     assert np.abs(got - w).max() / np.abs(w).max() < 2e-6
-    assert np.all(out[:, 2 * M :] == 1.0)  # 残りの列は変えない
+    for k, h in enumerate(shifts):
+        col = 2 * M + k
+        exp = np.zeros(n_rows)
+        exp[h - 1] = zq[col]
+        exp[h:] = bq[: n_rows - h, col]
+        np.testing.assert_array_equal(out[:, col], exp)
+    assert np.all(out[:, 2 * M + nc :] == 7.0)  # 残りの列は変えない
 
 
 def _sequential(A, B, C, D, u, x0):
@@ -82,15 +101,18 @@ def _test_system(rng):
     return A, rng.standard_normal((d, m)), rng.standard_normal((p, d)), rng.standard_normal((p, m))
 
 
-@pytest.mark.parametrize("scan", ["auto", "kogge"])
-def test_chunked_modal_with_fast_projector(scan):
-    """モーダルのスキャン (遅いモードだけ。速いモードは射影で 1 チャンク分) が、逐次の float64 と一致する。"""
+@pytest.mark.parametrize("scan,L,terms", [("auto", 140, 1), ("kogge", 140, None), ("auto", 35, 2)])
+def test_chunked_modal_with_fast_projector(scan, L, terms):
+    """モーダルのスキャン (遅いモードだけ。速いモードは射影で数チャンク分) が、逐次の float64 と一致する。
+
+    L = 35 では 0.6 のジョルダン鎖が 1 チャンクで減衰しきらない (0.6^35 = 2e-8) ので、2 チャンク分を持つ。
+    """
     rng = np.random.default_rng(2)
     A, B, C, D = _test_system(rng)
-    n, L = 140 * 40, 140
+    n = L * (5600 // L)
     op = ChunkedLinear.from_matrices(A, B, C, D, n, L, scan=scan)
     if scan == "auto":
-        assert op.modal is not None and op.modal["fast"]
+        assert op.modal is not None and op.modal["fast"] and op.modal["terms"] == terms
     u = rng.standard_normal((n, B.shape[1]))
     x0 = rng.standard_normal(len(A))
     y_ref, x_ref = _sequential(A, B, C, D, u, x0)
@@ -100,21 +122,44 @@ def test_chunked_modal_with_fast_projector(scan):
     assert np.abs(x.double().cpu().numpy() - x_ref).max() / np.abs(x_ref).max() < 5e-6
 
 
-def test_stream_lti_windowed_taps():
-    """前のサンプルのタップ (lag 1) を持つ系を、窓の入力で 2 回に分けて流し、逐次と比べる。"""
+@pytest.mark.parametrize("fold", [False, True], ids=["lag1", "fir-lag7"])
+def test_stream_lti_windowed_taps(fold):
+    """遅れたタップを持つ系を、窓の入力で 2 回に分けて流し、逐次と比べる。
+
+    fold: 信号 1 を信号 0 の 7 タップの FIR とみなして畳み込む (`fold_fir`、遅れ 7 まで)。信号は `inbuf` に書いて流す。
+    """
     rng = np.random.default_rng(3)
     A, B, C, D = _test_system(rng)
     taps = [(0, 0), (1, 1), (0, 1)]  # 入力 j = 信号 s_j の lag_j サンプル前
     sys = TapSystem(A, B, C, D, taps)
     n = 70 * 20
     u0 = np.array([0.3, -0.2])
+    h = rng.standard_normal(7)
+    if fold:
+        sys = fold_fir(sys, {0: (0, np.ones(1)), 1: (0, h)})
+        assert max(lag for _, lag in sys.taps) == 7
+        u0 = u0[:1]
     lt = StreamLti(sys, n, x0_signals=u0)
     assert not lt.identity
-    sig = rng.standard_normal((2 * n, 2))
-    prev = np.vstack([u0, sig[:-1]])
-    v = np.stack([sig[:, 0], prev[:, 1], prev[:, 0]], axis=1)
-    y_ref, _ = _sequential(A, B, C, D, v, sys.steady_state(np.array([u0[0], u0[1], u0[0]])))
-    ys = [lt.step(torch.tensor(sig[i * n : (i + 1) * n], dtype=torch.float32, device="cuda")).double().cpu().numpy() for i in range(2)]
+    sig = rng.standard_normal((2 * n, len(u0)))
+    if fold:  # 逐次の参照は、FIR をかけた信号 (起動の前は u0 が続く) で
+        ext = np.concatenate([np.full(6, u0[0]), sig[:, 0]])
+        s1 = np.convolve(ext, h, mode="valid")
+        sig2 = np.stack([sig[:, 0], s1], axis=1)
+        u2 = np.array([u0[0], u0[0] * h.sum()])
+    else:
+        sig2, u2 = sig, u0
+    prev = np.vstack([u2, sig2[:-1]])
+    v = np.stack([sig2[:, 0], prev[:, 1], prev[:, 0]], axis=1)
+    y_ref, _ = _sequential(A, B, C, D, v, TapSystem(A, B, C, D, taps).steady_state(np.array([u2[0], u2[1], u2[0]])))
+    ys = []
+    for i in range(2):
+        s = torch.tensor(sig[i * n : (i + 1) * n], dtype=torch.float32, device="cuda")
+        if fold:
+            lt.inbuf.copy_(s)
+            ys.append(lt.step().double().cpu().numpy())
+        else:
+            ys.append(lt.step(s).double().cpu().numpy())
     assert np.abs(np.concatenate(ys) - y_ref).max() / np.abs(y_ref).max() < 5e-6
 
 

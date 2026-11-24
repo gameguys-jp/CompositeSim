@@ -169,47 +169,122 @@ def _logic_kernel(tb_ptr, pix_ptr, cb_ptr, prev_in_ptr, prev_out_ptr, sel_ptr, l
 
 
 @triton.jit
-def _mod_kernel(su_ptr, sv_ptr, out_ptr, n, ph0_ptr, coef_ptr, lo, inv_step,
-                NS: tl.constexpr, P: tl.constexpr, J: tl.constexpr, NT: tl.constexpr, BLOCK: tl.constexpr):  # fmt: skip
-    """表 t (t < NT) の値の U + V。s の配列は先頭に 4 サンプルの履歴を持つ (局所の k は配列の k + 4)。
+def _prefilter_kernel(y_ptr, stride_y, sh_ptr, out_ptr, n, SPH: tl.constexpr, BLOCK: tl.constexpr):
+    """補正した s (サンプル K − 1 + i) = s − Δ²s/12 を out[w, SPH + i] に書く (変調器の信号は格子点の間を直線とみなすので)。
+
+    s (サンプル K + j) は j ≥ 0 なら lti_a の出力 y[j, w]、j = −2, −1 は履歴 sh (2, 2)。out (2, SPH + n) の先頭 SPH 列は履歴。
+    """
+    i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    m = i < n
+    for w in tl.static_range(2):
+        a = tl.where(i >= 2, tl.load(y_ptr + tl.maximum(i - 2, 0) * stride_y + w, mask=m & (i >= 2), other=0.0),
+                     tl.load(sh_ptr + tl.minimum(i, 1) * 2 + w, mask=m & (i < 2), other=0.0))  # fmt: skip
+        b = tl.where(i >= 1, tl.load(y_ptr + tl.maximum(i - 1, 0) * stride_y + w, mask=m & (i >= 1), other=0.0),
+                     tl.load(sh_ptr + 2 + w + i * 0, mask=m & (i < 1), other=0.0))  # fmt: skip
+        c = tl.load(y_ptr + i * stride_y + w, mask=m, other=0.0)
+        tl.store(out_ptr + w * (SPH + n) + SPH + i, b - (c - 2.0 * b + a) / 12.0, mask=m)
+
+
+@triton.jit
+def _mod_tables(s_ptr, coef_ptr, k, m, ph, lo, inv_step, t_lo, NS: tl.constexpr, J: tl.constexpr, NT: tl.constexpr,
+                NTO: tl.constexpr, H: tl.constexpr, BLOCK: tl.constexpr):  # fmt: skip
+    """表 t_lo..t_lo + NTO − 1 の、サンプル K − 1 + k の値。s は補正した信号 (サンプル K − 1 + k が s[H + k])。(BLOCK, NTO)。
 
     y_t = F_t(s[k], s[k−1]) + Σ_{j=2..J} H_{t,j}(s[k], s[k−1]) (s[k−j] − s[k−1])。表は [φ, a, b, t, j]。
+    """
+    it = tl.arange(0, NTO)
+    ij = tl.arange(0, J)
+    s0 = tl.load(s_ptr + H + k, mask=m, other=0.0)
+    s1 = tl.load(s_ptr + H + k - 1, mask=m, other=0.0)
+    u0 = (s0 - lo) * inv_step
+    i0 = tl.minimum(tl.maximum(tl.floor(u0).to(tl.int32), 1), NS - 3)
+    t0 = tl.minimum(tl.maximum(u0 - i0.to(tl.float32), 0.0), 1.0)
+    u1 = (s1 - lo) * inv_step
+    i1 = tl.minimum(tl.maximum(tl.floor(u1).to(tl.int32), 1), NS - 3)
+    t1 = tl.minimum(tl.maximum(u1 - i1.to(tl.float32), 0.0), 1.0)
+    acc = tl.zeros([BLOCK, NTO, J], dtype=tl.float32)
+    for a in tl.static_range(4):
+        wa = _bw(t0, a)
+        for b in tl.static_range(4):
+            wab = wa * _bw(t1, b)
+            base = (((ph * NS + i0 - 1 + a) * NS + i1 - 1 + b) * NT + t_lo) * J
+            c = tl.load(coef_ptr + base[:, None, None] + it[None, :, None] * J + ij[None, None, :], mask=m[:, None, None], other=0.0)
+            acc += wab[:, None, None] * c
+    # 記憶の項の係数 (s[k−j] − s[k−1])、j = 2..J (チャンネル 0 は 1)
+    fac = tl.zeros([BLOCK, J], dtype=tl.float32) + tl.where(ij[None, :] == 0, 1.0, 0.0)
+    for j in tl.static_range(1, J):
+        sj = tl.load(s_ptr + H + k - 1 - j, mask=m, other=0.0)
+        fac += tl.where(ij[None, :] == j, 1.0, 0.0) * (sj - s1)[:, None]
+    return tl.sum(acc * fac[:, None, :], axis=2)
+
+
+@triton.jit
+def _mod_kernel(sp_ptr, coef_ptr, ph0_ptr, lo, inv_step, q0_ptr, ec_ptr, wf_ptr, wl_ptr, ce_ptr, kw_ptr, z_ptr, n,
+                NS: tl.constexpr, P: tl.constexpr, J: tl.constexpr, NT: tl.constexpr, R: tl.constexpr, NF: tl.constexpr,
+                D: tl.constexpr, H: tl.constexpr, BLOCK: tl.constexpr):  # fmt: skip
+    """変調器 (表) → 線形群への入力 ce (n, R) と F 群への駆動 kw (n, D) (行 i = サンプル K − 2 + i)。
+
+    表 t < R はサンプル K − 1 + i の区間の駆動 Pm、表 R は格子点の値 Zs。ce[i] = Pm(K − 1 + i) + Zs(K − 2 + i)·Q0 − 定数、
+    kw[i] = wl[i] + WF ce[i] (wl は論理入力の分、2 サンプル遅れ。履歴を先頭に持つ配列の行 i)。
+    sp は補正した s (2, H + n) (`_prefilter_kernel`、先頭 H 列は履歴)。
+
+    前のサンプルの Zs は、ブロックを 1 行重ねて (先頭の行は前のブロックの最後の行と同じ計算) 作業用の z (n + 1) を
+    通してブロックの中で受け渡す (同じ CTA の中なのでバリアの後に見える)。重なった行は両方のブロックが同じ値を書く。
     """
     # レーンは位相ごとにまとめる (k = 先頭 + P·(レーン mod B) + レーン div B): 同じ位相のレーンは近い s で
     # 同じ表の場所を引くので、キャッシュに乗る
     li = tl.arange(0, BLOCK)
-    k = tl.program_id(0) * BLOCK + (li % (BLOCK // P)) * P + li // (BLOCK // P)
+    start = tl.program_id(0) * (BLOCK - 1) - 1
+    k = start + (li % (BLOCK // P)) * P + li // (BLOCK // P)
     m = k < n
     ph0 = tl.load(ph0_ptr)
     it = tl.arange(0, NT)
-    ij = tl.arange(0, J)
     tot = tl.zeros([BLOCK, NT], dtype=tl.float32)
     for w in tl.static_range(2):
-        s_ptr = su_ptr if w == 0 else sv_ptr
-        s0 = tl.load(s_ptr + k + 4, mask=m, other=0.0)
-        s1 = tl.load(s_ptr + k + 3, mask=m, other=0.0)
-        ph = (k + ph0 + 2 * w) % P
-        u0 = (s0 - lo) * inv_step
-        i0 = tl.minimum(tl.maximum(tl.floor(u0).to(tl.int32), 1), NS - 3)
-        t0 = tl.minimum(tl.maximum(u0 - i0.to(tl.float32), 0.0), 1.0)
-        u1 = (s1 - lo) * inv_step
-        i1 = tl.minimum(tl.maximum(tl.floor(u1).to(tl.int32), 1), NS - 3)
-        t1 = tl.minimum(tl.maximum(u1 - i1.to(tl.float32), 0.0), 1.0)
-        acc = tl.zeros([BLOCK, NT, J], dtype=tl.float32)
-        for a in tl.static_range(4):
-            wa = _bw(t0, a)
-            for b in tl.static_range(4):
-                wab = wa * _bw(t1, b)
-                base = (((ph * NS + i0 - 1 + a) * NS + i1 - 1 + b) * NT) * J
-                c = tl.load(coef_ptr + base[:, None, None] + it[None, :, None] * J + ij[None, None, :], mask=m[:, None, None], other=0.0)
-                acc += wab[:, None, None] * c
-        # 記憶の項の係数 (s[k−j] − s[k−1])、j = 2..J (チャンネル 0 は 1)
-        fac = tl.zeros([BLOCK, J], dtype=tl.float32) + tl.where(ij[None, :] == 0, 1.0, 0.0)
-        for j in tl.static_range(1, J):
-            sj = tl.load(s_ptr + k + 3 - j, mask=m, other=0.0)
-            fac += tl.where(ij[None, :] == j, 1.0, 0.0) * (sj - s1)[:, None]
-        tot += tl.sum(acc * fac[:, None, :], axis=2)
-    tl.store(out_ptr + k[:, None] * NT + it[None, :], tot, mask=m[:, None])
+        tot += _mod_tables(sp_ptr + w * (H + n), coef_ptr, k, m, (k + ph0 + 2 * w + P) % P, lo, inv_step, 0, NS, J, NT, NT, H, BLOCK)
+    tl.store(z_ptr + 1 + k, tl.sum(tl.where(it[None, :] == R, tot, 0.0), axis=1), mask=m)
+    tl.debug_barrier()
+    own = m & (k > start)
+    zp = tl.load(z_ptr + k, mask=own, other=0.0)  # Zs(K − 2 + i)
+    mr = it < R
+    q0 = tl.load(q0_ptr + it, mask=mr, other=0.0)
+    ec = tl.load(ec_ptr + it, mask=mr, other=0.0)
+    ce = tl.where(mr[None, :], tot + zp[:, None] * q0[None, :] - ec[None, :], 0.0)
+    m = own
+    tl.store(ce_ptr + k[:, None] * R + it[None, :], ce, mask=m[:, None] & mr[None, :])
+    iD = tl.arange(0, D)
+    WF = tl.load(wf_ptr + iD[:, None] * NT + it[None, :])  # (D, NT)、R 列目以降と NF 行目以降は 0
+    wl = tl.load(wl_ptr + k[:, None] * NF + iD[None, :], mask=m[:, None] & (iD < NF)[None, :], other=0.0)
+    kw = wl + tl.sum(ce[:, None, :] * WF[None, :, :], axis=2)
+    tl.store(kw_ptr + k[:, None] * D + iD[None, :], kw, mask=m[:, None])
+
+
+@triton.jit
+def _pass_input_kernel(y_ptr, stride_y, qh_ptr, off_ptr, yb_ptr, qn_ptr, stride_qn, yop, kp_ptr, ky_ptr, n,
+                       LAT: tl.constexpr, NV: tl.constexpr, P: tl.constexpr, BLOCK: tl.constexpr):  # fmt: skip
+    """固定点の 1 回分の OUT の入力: [pu (端子電圧の 2 本), yu (出力)] = 論理入力の分 (LAT サンプル遅れ) + 変調器の分 + N の分。
+
+    論理入力の分は lti_a の出力 y の列 2..4 (i < LAT は履歴 qh (LAT, 3))。N の分 qn は stride_qn = 0 なら一定の行。
+    kp (n, NV)、ky (n, P) に書く (足りない列は 0)。出力の動作点 yop は yu に足しておく (OUT の出力にそのまま出る)。
+    """
+    i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    m = i < n
+    c = tl.arange(0, 4)
+    mc = c < 3
+    mm = m[:, None] & mc[None, :]
+    iy = tl.maximum(i - LAT, 0)
+    vy = tl.load(y_ptr + iy[:, None] * stride_y + 2 + c[None, :], mask=mm & (i >= LAT)[:, None], other=0.0)
+    vh = tl.load(qh_ptr + tl.minimum(i, LAT - 1)[:, None] * 3 + c[None, :], mask=mm & (i < LAT)[:, None], other=0.0)
+    q = tl.where((i >= LAT)[:, None], vy, vh)
+    q += tl.load(off_ptr + c, mask=mc, other=0.0)[None, :]
+    q += tl.load(yb_ptr + i[:, None] * 3 + c[None, :], mask=mm, other=0.0)
+    q += tl.load(qn_ptr + i[:, None] * stride_qn + c[None, :], mask=mm, other=0.0)
+    v = tl.arange(0, NV)
+    pu = tl.sum(tl.where(c[None, None, :] == v[None, :, None], q[:, None, :], 0.0), axis=2)
+    tl.store(kp_ptr + i[:, None] * NV + v[None, :], pu, mask=m[:, None])
+    o = tl.arange(0, P)
+    yu = tl.sum(tl.where(c[None, :] == 2, q, 0.0), axis=1) + yop
+    tl.store(ky_ptr + i[:, None] * P + o[None, :], tl.where(o[None, :] == 0, yu[:, None], 0.0), mask=m[:, None])
 
 
 # ---- OUT の F 群のカーネル ---------------------------------------------------------------------------------------
@@ -250,7 +325,7 @@ def _out_kernel(
         if i >= warm:
             yu = tl.load(yu_ptr + r[:, None] * P + iP[None, :], mask=act[:, None], other=0.0)
             y = _matvec(x, Cy) + yu + _matvec(Nk, DyN1) + _matvec(Np, DyN0)
-            tl.store(y_ptr + k[:, None] * P + iP[None, :], y, mask=act[:, None])
+            tl.store(y_ptr + k[:, None] + iP[None, :] * 0, y, mask=act[:, None] & (iP[None, :] == 0))  # 出力は列 0 だけ
             tl.store(nout_ptr + k[:, None] * NN + iN[None, :], Nk, mask=act[:, None])
         w = tl.load(w_ptr + r[:, None] * D + iD[None, :], mask=act[:, None], other=0.0)
         xt = _matvec(x, Ad) + w + _matvec(Nk, BN0)
@@ -284,25 +359,6 @@ def _pad(M: np.ndarray, rows: int, cols: int) -> np.ndarray:
     return out
 
 
-class _Hist:
-    """先頭に h 行の履歴を持つ GPU の配列 (n + h, c)。push(x) で履歴を x の最後の h 行に入れ替える。"""
-
-    def __init__(self, h: int, n: int, c: int, device, dtype=torch.float32):
-        self.h, self.n = h, n
-        self.buf = torch.zeros((h, c), dtype=dtype, device=device)
-
-    def fill(self, row: torch.Tensor) -> None:
-        self.buf[: self.h] = row
-
-    def load(self, x: torch.Tensor) -> torch.Tensor:
-        """x (n, c) を履歴の後ろに置いた配列 (n + h, c) を返す (次の呼び出しのために履歴を更新する)。"""
-        if not self.h:
-            return x
-        out = torch.cat([self.buf[: self.h], x])
-        self.buf[: self.h].copy_(x[-self.h :])
-        return out
-
-
 class Ref1Gpu:
     """Ref-1 の生成側 (コンポジット出力まで) の GPU 実装。`step()` で 1 フィールド (n サンプル) ずつ進める。
 
@@ -311,11 +367,13 @@ class Ref1Gpu:
 
     def __init__(self, model, n: int, codes: np.ndarray | None = None, start: int = 0, passes: int = 3,
                  warm: int = 8, seg: int = 70, tol: float = 1e-9, device="cuda", f_loop: float = 1e3,
-                 chunk: int = 70):  # fmt: skip
+                 chunk: int = 35):  # fmt: skip
         if n % seg or n % chunk:
             raise ValueError("n は区間長とチャンク長 (70) の倍数")
         self.model = model
         self.n, self.seg, self.warm, self.passes = n, seg, warm, passes
+        self.out_launch = (8, 1)  # OUT のカーネルの (レーン数, ワープ数)。占有率が上がり 16 レーンより 2 割速い
+        self.logic_launch = (256, 4)
         dev = self.device = torch.device(device)
         f32 = lambda a: torch.as_tensor(np.ascontiguousarray(a), dtype=torch.float32, device=dev)  # noqa: E731
         self._f32 = f32
@@ -543,23 +601,29 @@ class Ref1Gpu:
         self._ar = torch.arange(n, dtype=torch.int64, device=dev)
         self.ph_dev = torch.zeros(1, dtype=torch.int32, device=dev)
         self.xF0 = f32(_pad(x_all[self.F][None, :], 1, self.Dk)[0])
-        # 履歴 (最初の呼び出しの前の値は、初期の一定値で埋める)
+        # 履歴 (最初の呼び出しの前の値は、初期の一定値で埋める)。配列は呼び出しをまたいで使い回す (CUDA Graph でも同じ場所)
+        J = self.mod_par[4]
         s0 = torch.tensor(yA0[:2], dtype=torch.float32, device=dev)
-        self.h_s = _Hist(2, n, 2, dev)  # s (L1 の出力) の履歴 2 サンプル (補正 s − Δ²s/12 に要る)
-        self.h_s.fill(s0)
-        self.h_sp = _Hist(4, n, 2, dev)  # 補正後の s の履歴 4 サンプル (表の記憶)
-        self.h_sp.fill(s0)
-        self.h_qr = _Hist(LATENCY, n, 3, dev)  # 論理入力の線形群の出力 (OUT は 2 サンプル遅れ)
-        self.h_qr.fill(torch.tensor(yA0[2:], dtype=torch.float32, device=dev))
+        self.s_hist = s0[None, :].repeat(2, 1).contiguous()  # s の前の 2 サンプル (補正 s − Δ²s/12 に要る)
+        self.SPH = J + 1  # 補正した s の履歴 (表の記憶 J と、前のサンプルの Zs)
+        self.sp_buf = s0[:, None].repeat(1, self.SPH + n).contiguous()  # (2, SPH + n)
+        self.q_hist = torch.tensor(yA0[2:], dtype=torch.float32, device=dev)[None, :].repeat(LATENCY, 1).contiguous()
         v0t = torch.tensor(v0 - self._v_op_taps(), dtype=torch.float32, device=dev)
-        self.h_wl = _Hist(LATENCY, n, len(self.F), dev)  # F 群への論理入力の駆動
-        self.h_wl.fill(v0t @ f32(self.BF_logic))
-        self.zs_last = torch.zeros(1, dtype=torch.float32, device=dev)  # 変調器の格子点の値の合計 (前のサンプル)
-        self.h_kw = _Hist(self.warm, 0, self.Dk, dev)
-        self.h_kp = _Hist(self.warm, 0, self.NV, dev)
-        self.h_ky = _Hist(self.warm, 0, self.P, dev)
+        self.wl_buf = torch.zeros((LATENCY + n, len(self.F)), dtype=torch.float32, device=dev)  # F 群への論理入力の駆動
+        self.wl_buf[:LATENCY] = v0t @ f32(self.BF_logic)
+        self.ce = torch.zeros((n, self.r_ext), dtype=torch.float32, device=dev)
+        self.zbuf = torch.zeros(n + 1, dtype=torch.float32, device=dev)  # 変調器の作業用 (前のサンプルの Zs)
+        w = self.warm  # OUT の入力 (先頭の warm 行は前の呼び出しの最後)
+        self.kw = torch.zeros((w + n, self.Dk), dtype=torch.float32, device=dev)
+        self.kp = torch.zeros((w + n, self.NV), dtype=torch.float32, device=dev)
+        self.ky = torch.zeros((w + n, self.P), dtype=torch.float32, device=dev)
         self._first = True
         self._wl_op = f32(self._v_op_taps() @ self.BF_logic)
+        NT = self.mod_par[5]
+        self._WF_pad = f32(_pad(self.WF_ext, self.Dk, NT))
+        if np.abs(self.off_a[:2]).max() > 0:
+            raise NotImplementedError("s (L1 の出力) の動作点のずれは 0 を想定")
+        self._off_q = f32(self.off_a[2:])
         # 最初のサンプルの前は、最初のサンプルと同じ値 (一定入力の定常状態から始める)
         b0 = int(self.tbits[0]) | (int(self.cbits[int(self.pix[0])]) if int(self.pix[0]) >= 0 else 0)
         self.prev_bits.fill_(b0)
@@ -606,94 +670,72 @@ class Ref1Gpu:
         n = self.n
         MT, NO, n_out = self.logic_par
         ca = torch.empty((n, self.n_c), dtype=torch.float32, device=self.device)
-        wl = torch.empty((n, n_out - self.n_c), dtype=torch.float32, device=self.device)
-        BLOCK = 128
+        wl = self.wl_buf[LATENCY:]
+        BLOCK, NW = self.logic_launch
         _logic_kernel[(triton.cdiv(n, BLOCK),)](self.tbits, self.pix, self.cbits, self.prev_bits[0:1], self.prev_bits[1:2],
                                                  self.logic_sel, self.logic_lag, self.logic_M, ca, wl, self._wl_op,
-                                                 n, self.n_c, n_out, MT=MT, NO=NO, BLOCK=BLOCK, num_warps=4)  # fmt: skip
+                                                 n, self.n_c, n_out, MT=MT, NO=NO, BLOCK=BLOCK, num_warps=NW)  # fmt: skip
         self.prev_bits[0:1].copy_(self.prev_bits[1:2])
         return ca, wl
 
     def step(self) -> torch.Tensor:
         """次のフィールドの出力 (n,) [V]。絶対番号 [k − 2, k + n − 2) のサンプル。"""
-        n = self.n
-        cA, wl = self._logic()
-        yA = self.lti_a.step(cA) + self._off_a[None, :]
-        s_abs = yA[:, :2]
-        qr = yA[:, 2:]
-        # 補正 s − Δ²s/12: [K − 1, K + n − 1) の値 (s は [K − 2, K + n) が要る)
-        sh = self.h_s.load(s_abs)  # 行 i = サンプル K − 2 + i
-        sp = sh[1:-1] - (sh[2:] - 2 * sh[1:-1] + sh[:-2]) / 12.0  # 行 i = K − 1 + i、n 行
-        sph = self.h_sp.load(sp)  # 先頭 4 行が履歴
-        # 変調器 [K − 1, K + n − 1)
-        out = self._mod(sph[:, 0].contiguous(), sph[:, 1].contiguous())
-        r = self.r_ext
-        Pm, Zs = out[:, :r], out[:, r]  # 行 i = サンプル K − 1 + i
-        if self._first:  # 最初の呼び出しの前のサンプルは、最初の値で埋める
-            self.zs_last.copy_(Zs[:1])
-        Zk = torch.cat([self.zs_last, Zs[:-1]])  # Zs(k)、k = K − 2 + i
-        self.zs_last.copy_(Zs[-1:])
-        ce = Pm + Zk[:, None] * self._Q0[None, :] - self._ext_const[None, :]  # c(k)、k = K − 2 + i
-        yB = self.lti_b.step(ce)  # [q0, q1, r] の変調器の分
-        wF_ext = ce @ self._WF_ext.T
-        # 論理入力の分を 2 サンプル遅らせる
-        qr_l = self.h_qr.load(qr)[:n]
-        wl = self.h_wl.load(wl)[:n]
-        wF = torch.nn.functional.pad(wl + wF_ext, (0, self.Dk - len(self.F)))
-        base_q = qr_l + yB  # (n, 3)
+        n, w = self.n, self.warm
+        cA, _ = self._logic()  # wl は wl_buf の後ろ
+        yA = self.lti_a.step(cA)  # [s_u, s_v, q0, q1, r] (動作点のずれは q の分だけ。下で足す)
+        # 変調器 → ce (線形群への入力、行 i = サンプル K − 2 + i) と F 群への駆動 (kw の後ろ)
+        lo, inv, NS, P, J, NT = self.mod_par
+        self.ph_dev.copy_(torch.remainder(self.k_dev - 1, P))
+        _prefilter_kernel[(triton.cdiv(n, 512),)](yA, yA.stride(0), self.s_hist, self.sp_buf, n, SPH=self.SPH, BLOCK=512)
+        BLK = 64  # 128 (4 ワープ) より 9 倍速い (レジスタの割り当て)
+        _mod_kernel[(triton.cdiv(n, BLK - 1),)](self.sp_buf, self.mod_coef, self.ph_dev, lo, inv, self._Q0, self._ext_const,
+                                               self._WF_pad, self.wl_buf, self.ce, self.kw[w:], self.zbuf, n, NS=NS, P=P, J=J, NT=NT,
+                                           R=self.r_ext, NF=len(self.F), D=self.Dk, H=self.SPH, BLOCK=BLK, num_warps=4)  # fmt: skip
+        yB = self.lti_b.step(self.ce)  # [q0, q1, r] の変調器の分
+        if self._first:  # 最初の呼び出しの前は、最初の値で埋める
+            self.kw[:w] = self.kw[w]
         # N の分: 1 回目は線形群の N による状態を区間の先頭の値で止める
         z0 = self.lti_n.x.clone()
         N0 = self.N_last
         xN0 = z0 + self._BN1L @ N0
         qN = torch.cat([self._CvL @ (self._AdL @ xN0 + self._BN0L @ N0), self._CyL @ xN0])
-        qN = qN[None, :].expand(n, -1)
-        y = None
+        y = Nk = None
+        NN = self.model.out_dk.BN0.shape[1]
         for it in range(self.passes):
-            pu = base_q[:, :2] + qN[:, :2]
-            yu = base_q[:, 2:3] + qN[:, 2:3]
-            pu = torch.nn.functional.pad(pu, (0, self.NV - 2))
-            yu = torch.nn.functional.pad(yu, (0, self.P - 1))
-            if self._first:  # 最初の呼び出しの前は、最初の値で埋める
-                self.h_kw.fill(wF[:1])
-                self.h_kp.fill(pu[:1])
-                self.h_ky.fill(yu[:1])
-            if it == 0:
-                kw = torch.cat([self.h_kw.buf[: self.warm], wF])
-            kp = torch.cat([self.h_kp.buf[: self.warm], pu])
-            ky = torch.cat([self.h_ky.buf[: self.warm], yu])
-            y, Nk = self._kernel(kw, kp, ky)
+            BLOCK = 256
+            _pass_input_kernel[(triton.cdiv(n, BLOCK),)](yA, yA.stride(0), self.q_hist, self._off_q, yB, qN, qN.stride(0) if qN.dim() == 2 else 0,
+                                                         self.y_op, self.kp[w:], self.ky[w:], n, LAT=LATENCY, NV=self.NV, P=self.P,
+                                                         BLOCK=BLOCK, num_warps=4)  # fmt: skip
+            if self._first:
+                self.kp[:w] = self.kp[w]
+                self.ky[:w] = self.ky[w]
+            y, Nk = self._kernel(self.kw, self.kp, self.ky)
             self.lti_n.x.copy_(z0)
-            qN = self.lti_n.step(Nk[:, : self.model.out_dk.BN0.shape[1]])
-        # 次の呼び出しへ
-        for h, a in ((self.h_kw, kw), (self.h_kp, kp), (self.h_ky, ky)):
-            h.buf[: self.warm].copy_(a[-self.warm :])
-        self.N_last.copy_(Nk[-1, : self.model.out_dk.BN0.shape[1]])
+            qN = self.lti_n.step(Nk[:, :NN])
+        # 次の呼び出しへ (履歴)
+        for b in (self.kw, self.kp, self.ky):
+            b[:w].copy_(b[n:])
+        self.wl_buf[:LATENCY].copy_(self.wl_buf[n:])
+        self.s_hist.copy_(yA[n - 2 :, :2])
+        self.sp_buf[:, : self.SPH].copy_(self.sp_buf[:, n:])
+        self.q_hist.copy_(yA[n - LATENCY :, 2:])
+        self.N_last.copy_(Nk[-1, :NN])
         self.k += n
         self.k_dev += n
         self._first = False
-        return y[:, 0] + self.y_op
-
-    def _mod(self, su, sv):
-        n = self.n
-        lo, inv, NS, P, J, NT = self.mod_par
-        out = torch.empty((n, NT), dtype=torch.float32, device=self.device)
-        BLK = 64  # 128 (4 ワープ) より 9 倍速い (レジスタの割り当て)
-        self.ph_dev.copy_(torch.remainder(self.k_dev - 1, P))
-        _mod_kernel[(triton.cdiv(n, BLK),)](su, sv, out, n, self.ph_dev, self.mod_coef, lo, inv,
-                                           NS=NS, P=P, J=J, NT=NT, BLOCK=BLK, num_warps=4)  # fmt: skip
-        return out
+        return y
 
     def _kernel(self, kw, kp, ky):
         n, seg = self.n, self.seg
         S = n // seg
-        y = torch.empty((n, self.P), dtype=torch.float32, device=self.device)
+        y = torch.empty((n,), dtype=torch.float32, device=self.device)
         nout = torch.empty((n, self.NNp), dtype=torch.float32, device=self.device)
         n0 = torch.nn.functional.pad(self.N_last, (0, self.NNp - len(self.N_last)))
         lo0, inv0, n0s, lo1, inv1, n1s = self.tab_par
-        BLOCK = 16
+        BLOCK, NW = self.out_launch
         _out_kernel[(triton.cdiv(S, BLOCK),)](
-            kw.contiguous(), kp.contiguous(), ky.contiguous(), self.xF0, n0, *self.kmats, self.tab_coef,
+            kw, kp, ky, self.xF0, n0, *self.kmats, self.tab_coef,
             lo0, inv0, n0s, lo1, inv1, n1s, y, nout, S, seg, self.warm, self.warm,
-            D=self.Dk, NV=self.NV, NN=self.NNp, P=self.P, BLOCK=BLOCK, num_warps=1,
+            D=self.Dk, NV=self.NV, NN=self.NNp, P=self.P, BLOCK=BLOCK, num_warps=NW,
         )  # fmt: skip
         return y, nout

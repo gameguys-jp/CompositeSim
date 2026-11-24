@@ -2,8 +2,8 @@
 
 1 ブロック (生成側の 1 フレーム) の流れ:
 
-1. GPU 段 1 (`stage1`): 補償 FIR、結合・同期の路・色の路、くし形、同期分離 (Triton)。hp と c をリングバッファ B1 に書き、
-   ホストの固定メモリにも写す (遅いパス用)。同期のエッジも固定長のバッファで写す。
+1. GPU 段 1 (`stage1`): 結合・同期の路・色の路 (補償 FIR はタップとして畳み込み済み)、くし形、同期分離 (Triton)。
+   hp と c をリングバッファ B1 に書き、ホストの固定メモリにも写す (遅いパス用)。同期のエッジも固定長のバッファで写す。
 2. CPU (`slow`): エッジと hp / c を Rust の遅いパスに渡して、処理できるラインを全部処理する。ラインの記録から、
    速いパス 2 と表示が引く表 (副搬送波の位相、クランプ、描くラインの走査の時刻) を作り、固定メモリに詰める。
 3. GPU 段 2 (`stage2`): 表を GPU に写し、速いパス 2 (クランプ、輝度・色、検波) を [S2, S2 + n) で計算して B2 に書く。
@@ -19,16 +19,27 @@ import numpy as np
 import torch
 
 from ..receiver.chroma import ChromaLine
-from ..receiver.filters import COMP_LATENCY, foh_compensator
+from ..receiver.filters import COMP_LATENCY, foh_compensator, frac_delay_taps
 from ..receiver.receiver import LineInfo, Receiver, ReceiverConfig
 from ..timing import VOLTS_PER_IRE
 from . import rx_kernels as rxk
-from .lti import StreamLti, foh_system, stack
-from .ops import Ring, StreamDelay, StreamFir, StreamFracDelay
+from .lti import StreamLti, fold_fir, foh_system, stack
+from .ops import Ring
 from .slowpath import R, SlowPath
 from .sync_gpu import SyncSeparatorTriton
 
 HOST_HIST = 8192  # 遅いパスに渡す hp / c の、前のブロックからの履歴 (サンプル)
+
+
+def comb_taps(d: float, half: int = 16) -> tuple[int, np.ndarray]:
+    """d サンプルの遅延 (`StreamFracDelay` と同じ): c_d[k] = Σ_j f[j] c[k − off − j]。(off, f) を返す。"""
+    n_int = int(np.floor(d))
+    mu = d - n_int
+    if mu == 0.0:
+        return n_int, np.ones(1)
+    if n_int < half:
+        raise ValueError(f"遅延 {d} は窓の片側 {half} 以上にしてください")
+    return n_int - half + 1, frac_delay_taps(mu, half)
 
 
 class ReceiverRuntime(Receiver):
@@ -44,24 +55,30 @@ class ReceiverRuntime(Receiver):
         dev = self.device = torch.device(device)
         f32 = torch.float32
         x0 = cfg.dc_init
+        # FOH の系の入力 [補償 FIR の出力, D 項用の入力] は、生の信号の遅れたタップとして系に畳み込む (FIR を別に回さない)
         h = foh_compensator()
+        dl = np.zeros(COMP_LATENCY + 1)
+        dl[-1] = 1.0
+        one = np.ones(1)
         # ---- 段 1 ----
-        self.fir_in, self.dly_in = StreamFir(h, x0, n, dev), StreamDelay(COMP_LATENCY, x0, n, dev)
         fast1 = stack([foh_system(f.model, 0, 1) for f in (self.f_hp, self.f_sync, self.f_chroma)])
-        self.fast1 = StreamLti(fast1, n, device=dev, x0_signals=np.array([x0, x0]))
-        if cfg.yc == "comb":  # 1H (生成側の格子が水晶の周波数なら小数サンプル)
-            self.comb1 = StreamFracDelay(cfg.comb_delay * fs, 0.0, n, dev)
+        self.fast1 = StreamLti(fold_fir(fast1, {0: (0, h), 1: (0, dl)}), n, device=dev, x0_signals=np.array([x0]))
+        self.comb = cfg.yc == "comb"
+        off, f = comb_taps(cfg.comb_delay * fs) if self.comb else (0, np.zeros(1))  # 1H (水晶の格子なら小数サンプル)
+        self.comb_off, self.comb_f = off, torch.as_tensor(f, dtype=f32, device=dev)
+        hc = off + len(f) - 1 if self.comb else 1
+        self.comb_h1 = torch.zeros(hc, dtype=f32, device=dev)  # くし形の c の履歴 (段 1、段 2)
+        self.comb_h2 = torch.zeros(hc, dtype=f32, device=dev)
         self.sep = SyncSeparatorTriton(cfg.sync_tip_tau * fs, cfg.sync_slice, cfg.sync_hyst, n_max=n, max_edges=max_edges, device=dev)
         self.cap = 2 * n + 2 * self.lag
         self.b1 = Ring(self.cap, 2, dev)  # hp, c
+        self.hc_dev = torch.zeros((n, 2), dtype=f32, device=dev)  # ホストへ写す [hp, c]
         # ---- 段 2 ----
-        self.fir_a, self.dly_a = StreamFir(h, 0.0, n, dev), StreamDelay(COMP_LATENCY, 0.0, n, dev)
-        self.fast2 = StreamLti(stack([foh_system(self.f_luma.model, 0, 1), foh_system(self.f_chroma2.model, 0, 1)]), n, device=dev)
-        if cfg.yc == "comb":
-            self.comb2 = StreamFracDelay(cfg.comb_delay * fs, 0.0, n, dev)
-        self.fir_u, self.fir_v = StreamFir(h, 0.0, n, dev), StreamFir(h, 0.0, n, dev)
-        self.demod = StreamLti(stack([foh_system(self.f_u.model, 0, 1), foh_system(self.f_v.model, 2, 3)]), n, device=dev)
-        self.dly_y = StreamDelay(self.n_y, 0.0, n, dev)
+        fast2 = stack([foh_system(self.f_luma.model, 0, 1), foh_system(self.f_chroma2.model, 0, 1)])
+        self.fast2 = StreamLti(fold_fir(fast2, {0: (0, h), 1: (0, dl)}), n, device=dev)
+        demod = stack([foh_system(self.f_u.model, 0, 1), foh_system(self.f_v.model, 2, 3)])
+        self.demod = StreamLti(fold_fir(demod, {0: (0, h), 1: (0, one), 2: (1, h), 3: (1, one)}), n, device=dev)
+        self.ybuf = torch.zeros(self.n_y + n, dtype=f32, device=dev)  # 輝度 (先頭 n_y 個は前の呼び出しの最後: 検波と遅れを合わせる)
         self.b2 = Ring(self.cap, 3, dev)  # Y, U, V
         # ---- 表示 ----
         W = cfg.width
@@ -83,7 +100,7 @@ class ReceiverRuntime(Receiver):
         self.k1_dev = torch.zeros(1, dtype=torch.int64, device=dev)
         self._ar = torch.arange(n, dtype=torch.int64, device=dev)
         self._arf = self._ar.double()
-        self.x_in = torch.zeros(n, dtype=f32, device=dev)
+        self.x_in = self.fast1.inbuf[:, 0]  # 段 1 の入力 (n,) (線形部の入力の配列にそのまま書く)
         self.late = 0
         self.graphs = None
         # ラインの表 (CPU): 副搬送波 [t, φ, ω, 利得, オン]、クランプ [t, v]、描くのを待つライン [走査の時刻, 周期, 行]
@@ -92,7 +109,7 @@ class ReceiverRuntime(Receiver):
         self._cl = np.array([[self.clamp_t[0], self.clamp_v[0]]])
         self._pend = np.zeros((0, 3))
         self._n_ready = self._n_draw = 0
-        self._a = torch.empty(n, dtype=f32, device=dev)
+        self._a = self.fast2.inbuf[:, 0]
         self._ph = torch.empty(n, dtype=f32, device=dev)
         self._gon = torch.empty(n, dtype=f32, device=dev)
         self._rows = torch.zeros((max_draw if collect else 1, W, 3), dtype=f32, device=dev)
@@ -100,15 +117,13 @@ class ReceiverRuntime(Receiver):
     # ------------------------------------------------------------------ GPU 段 1
     def stage1(self) -> None:
         """self.x_in (n,) を処理する (同期しない)。"""
-        x = self.x_in
-        y = self.fast1.step(torch.stack([self.fir_in(x), self.dly_in(x)], dim=1))
-        hp, vs, c = y[:, 0], y[:, 1], y[:, 2]
-        if self.config.yc == "comb":
-            c = 0.5 * (c - self.comb1(c))
-        self.sep.run(vs)
-        hc = torch.stack([hp, c], dim=1)
-        self.b1.write(self.k1_dev, self._ar, hc)
-        self.h_hc[HOST_HIST:].copy_(hc, non_blocking=True)
+        n = self.n
+        y = self.fast1.step()  # [hp, vs, c]
+        self.sep.run(y[:, 1])
+        rxk.stage1_post(y, self.comb_h1, self.comb_f, self.comb_off, self.comb, self.k1_dev, self.b1.data, self.cap, self.hc_dev, n)
+        if self.comb:
+            self.comb_h1.copy_(y[n - self.comb_h1.shape[0] :, 2])
+        self.h_hc[HOST_HIST:].copy_(self.hc_dev, non_blocking=True)
         self.h_count.copy_(self.sep.count, non_blocking=True)
         for h, d in zip(self.h_edges, (self.sep.ek, self.sep.ef, self.sep.el)):
             h.copy_(d, non_blocking=True)
@@ -224,17 +239,16 @@ class ReceiverRuntime(Receiver):
         n = self.n
         a, ph, gon = self._a, self._ph, self._gon
         rxk.lookup(tab, self.b1.data, self.cap, n, ML, COMP_LATENCY, self.tau_clamp, np.radians(cfg.hue_deg), cfg.clamp, a, ph, gon)
-        y2 = self.fast2.step(torch.stack([self.fir_a(a), self.dly_a(a)], dim=1))
-        y, c = y2[:, 0], y2[:, 1]
-        if cfg.yc == "comb":
-            c = 0.5 * (c - self.comb2(c))
-            y = y - self.comb_gain * c
-        cg = (2.0 * cfg.saturation) * gon * c
-        pu, pv = cg * torch.sin(ph), cg * torch.cos(ph)
-        d = self.demod.step(torch.stack([self.fir_u(pu), pu, self.fir_v(pv), pv], dim=1))
-        y = self.dly_y(y)
+        y2 = self.fast2.step()  # [輝度, 色] (入力 a は表引きが書いた)
+        rxk.stage2_mid(y2, self.comb_h2, self.comb_f, self.comb_off, self.comb, gon, ph, self.comb_gain, 2.0 * cfg.saturation,
+                       self.ybuf, self.n_y, self.demod.inbuf, n)  # fmt: skip
+        if self.comb:
+            self.comb_h2.copy_(y2[n - self.comb_h2.shape[0] :, 1])
+        d = self.demod.step()
         s = cfg.contrast / VOLTS_PER_IRE
-        self.b2.write(tab[0].long(), self._ar, torch.stack([s * y + cfg.brightness, s * d[:, 0], s * d[:, 1]], dim=1))
+        rxk.stage2_post(self.ybuf, d, tab, self.b2.data, self.cap, s, cfg.brightness, n)
+        if self.n_y:
+            self.ybuf[: self.n_y].copy_(self.ybuf[n:])
         # 表示 (描かない行の分は計算しない)
         rxk.render(tab, 1 + 7 * ML, self.th, self.b2.data, self.cap, self.disp, self._rows, cfg.width, self.H2, MD, self.collect)
 

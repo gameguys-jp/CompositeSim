@@ -14,7 +14,9 @@
   B = [Γ − G_τ, G_τ]、D = [0, D] (v_k = [u_k, u_{k−1}]、時刻 kT の値は u_{k−1})。G_τ は `edge_weight`。
 - 複数のブロック (同じ入力を共有する別の出力など) はブロック対角にまとめて 1 回の評価にする (カーネル起動を減らす)。
 
-ストリーム処理では、前の呼び出しの終端状態と最後の入力 (u_{k−1} のタップ用) を持ち越す。
+- 入力の前処理の FIR や遅延 (受像機の補償 FIR など) は、生の信号の遅れたタップとして系に畳み込む (`fold_fir`)。
+
+ストリーム処理では、前の呼び出しの終端状態と最後の H 個の入力 (遅れたタップ用) を持ち越す。
 """
 
 from __future__ import annotations
@@ -32,7 +34,7 @@ from ..circuit.discretize import DiscreteFoh, DiscreteModal
 
 @dataclass
 class TapSystem:
-    """入力のタップに対する実数の状態空間。taps[j] = (信号の番号, 遅れ 0 / 1)。"""
+    """入力のタップに対する実数の状態空間。taps[j] = (信号の番号, 遅れ (サンプル))。"""
 
     A: np.ndarray
     B: np.ndarray
@@ -86,6 +88,32 @@ def zoh_edge_system(dm: DiscreteModal, tau: float, edge_inputs: list[bool] | Non
     return TapSystem(A, np.hstack([Bnow, Bprev]), C, np.hstack([Dnow, Dprev]), taps)
 
 
+def fold_fir(sys: TapSystem, defs: dict[int, tuple[int, np.ndarray]]) -> TapSystem:
+    """信号 s が生の信号の FIR (defs[s] = (生の信号の番号, h)、s[k] = Σ_m h[m] raw[k − m]) のとき、生の信号のタップの系にする。
+
+    遅延は h = [0, …, 0, 1]。タップ (s, lag) は生の信号のタップ (raw, lag + m) に h[m] の重みで分かれ、同じタップはまとめる。
+    """
+    taps: list[tuple[int, int]] = []
+    cols: list[tuple[int, int, float]] = []  # (元の列, 新しい列, 重み)
+    for j, (sg, lag) in enumerate(sys.taps):
+        raw, h = defs[sg]
+        for mm, hv in enumerate(np.asarray(h, dtype=float)):
+            if hv == 0.0:
+                continue
+            t = (int(raw), int(lag + mm))
+            if t not in taps:
+                taps.append(t)
+            cols.append((j, taps.index(t), float(hv)))
+    order = sorted(range(len(taps)), key=lambda i: (taps[i][1], taps[i][0]))
+    pos = {old: new for new, old in enumerate(order)}
+    B = np.zeros((sys.B.shape[0], len(taps)))
+    D = np.zeros((sys.D.shape[0], len(taps)))
+    for j, i, hv in cols:
+        B[:, pos[i]] += hv * sys.B[:, j]
+        D[:, pos[i]] += hv * sys.D[:, j]
+    return TapSystem(sys.A, B, sys.C, D, [taps[i] for i in order])
+
+
 def stack(systems: list[TapSystem]) -> TapSystem:
     """出力を縦に並べたブロック対角の系 (タップは重複を除いて共有)。"""
     taps: list[tuple[int, int]] = []
@@ -114,8 +142,9 @@ def stack(systems: list[TapSystem]) -> TapSystem:
 class StreamLti:
     """`TapSystem` のストリーム評価 (GPU)。`step(signals (n, n_sig))` → y (n, p)。1 回の長さ n は固定 (チャンク長の倍数)。
 
-    タップが信号そのもの (lag 0 で 0, 1, … の順) でなければ、信号の列に前のサンプルの行を足した窓で評価する
+    タップが信号そのもの (lag 0 で 0, 1, … の順) でなければ、信号の列の前に H 行 (最大の遅れ) の履歴を足した窓で評価する
     (`ChunkedLinear` の taps)。状態はその場で更新する (CUDA Graph で同じメモリを読み書きするため)。
+    信号を作る側が `inbuf` (n, n_sig) に直接書けば、`step()` (引数なし) でコピーなしに評価できる。
     """
 
     def __init__(self, sys: TapSystem, n: int, chunk: int = 70, device="cuda", dtype=torch.float32,
@@ -131,27 +160,34 @@ class StreamLti:
         u0 = np.zeros(self.n_sig) if x0_signals is None else np.asarray(x0_signals, dtype=float)
         v0 = np.array([u0[s] for s, _ in sys.taps])
         self.x = torch.as_tensor(sys.steady_state(v0), dtype=dtype, device=self.device)
-        self.sbuf = torch.zeros((n + 1, self.n_sig), dtype=dtype, device=self.device)  # 行 0 = 前のサンプル
-        self.sbuf[0] = torch.as_tensor(u0, dtype=dtype)
+        self.H = max(1, self.op.H)  # 履歴の行 (恒等のときも前のサンプルを 1 行持つ)
+        self.sbuf = torch.zeros((self.H + n, self.n_sig), dtype=dtype, device=self.device)
+        self.sbuf[: self.H] = torch.as_tensor(u0, dtype=dtype)
+        self.inbuf = self.sbuf[self.H :]
 
     @property
     def prev(self) -> torch.Tensor:
-        return self.sbuf[0]
+        """前のサンプルの信号。"""
+        return self.sbuf[self.H - 1]
 
-    def step(self, sig: torch.Tensor) -> torch.Tensor:
-        if sig.shape[0] != self.n:
-            raise ValueError(f"長さ {sig.shape[0]} はブロック長 {self.n} と同じにしてください")
-        if self.identity:
-            y, x_end = self.op(sig, self.x)
-            self.sbuf[0].copy_(sig[-1])
-        else:
-            self.sbuf[1:].copy_(sig)
-            y, x_end = self.op(self.sbuf, self.x)
-            self.sbuf[0].copy_(self.sbuf[self.n])
+    def step(self, sig: torch.Tensor | None = None) -> torch.Tensor:
+        """sig (n, n_sig) を流す。None なら `inbuf` に書いてある信号を流す。"""
+        if sig is not None:
+            if sig.shape[0] != self.n:
+                raise ValueError(f"長さ {sig.shape[0]} はブロック長 {self.n} と同じにしてください")
+            if self.identity:
+                y, x_end = self.op(sig, self.x)
+                self.sbuf[self.H - 1].copy_(sig[-1])
+                self.x.copy_(x_end)
+                return y
+            self.inbuf.copy_(sig)
+        y, x_end = self.op(self.inbuf if self.identity else self.sbuf[self.H - self.op.H :], self.x)
+        self.sbuf[: self.H].copy_(self.sbuf[self.n :])
         self.x.copy_(x_end)
         return y
 
     def set_state(self, x: np.ndarray | torch.Tensor, prev: np.ndarray | torch.Tensor | None = None) -> None:
+        """状態と、前の H サンプルの信号 (一定値 prev)。"""
         self.x.copy_(torch.as_tensor(x, dtype=self.dtype, device=self.device))
         if prev is not None:
-            self.sbuf[0].copy_(torch.as_tensor(prev, dtype=self.dtype, device=self.device))
+            self.sbuf[: self.H] = torch.as_tensor(prev, dtype=self.dtype, device=self.device)
