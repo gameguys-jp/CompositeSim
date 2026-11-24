@@ -1,0 +1,518 @@
+//! Ref-1 の生成側 (`compositesim/runtime/ref1_gpu.py` の WGSL 版)。係数はバンドル (`export.export_ref1`) から読む。
+//!
+//! 1 フレーム (生成側の n サンプル、絶対番号 [K, K + n)) の流れ:
+//! 1. bits: 論理出力のビット (タイミング | 画素) を履歴 HB 行の後ろに書く。
+//! 2. 線形ブロック a (ビットの窓 → yA = [s_u, s_v, q0, q1, r]、前に HY 行の履歴)。
+//! 3. 変調器: 補正 s − Δ²s/12、位相別の表、前のサンプルの Zs (共有メモリ)、線形群への入力 ce と
+//!    F 群への駆動 kw (論理入力の分はビットから) を 1 つのカーネルで (行 i = サンプル K − 2 + i)。
+//! 4. 線形ブロック b (ce → yB)。
+//! 5. 固定点 (passes 回): OUT の F 群のカーネル (入力の和 yA + yB + qN を中で作る) → N → 線形ブロック n → qN。
+//!    1 回目の qN はフレームの先頭の状態からの一定値 (qconst)。線形ブロック n の状態は最後の回だけ進める。
+//! 6. 履歴 (ビット、yA、kw、入力の和の最後の warm 行、N の最後の値) を次のフレームへ。
+//!
+//! 出力 y はサンプル [K − 2, K + n − 2) のコンポジット電圧 [V]。
+
+use std::fmt::Write as _;
+
+use crate::bundle::Bundle;
+use crate::gpu::{Gpu, Pipelines, Program, Res};
+use crate::linear::{copy_within, LinearBlock};
+
+/// f32 の値を WGSL の定数に (最短で元に戻る表記)。
+pub fn lit(v: f32) -> String {
+    if v == 0.0 {
+        return "0.0".into();
+    }
+    let s = format!("{v:e}");
+    if v < 0.0 { format!("({s})") } else { s }
+}
+
+/// Σ c_i · v_i (0 の係数は省く)。
+fn dot(coefs: &[f32], vars: &[String]) -> String {
+    let t: Vec<String> = coefs.iter().zip(vars).filter(|(c, _)| **c != 0.0).map(|(c, v)| format!("{} * {v}", lit(*c))).collect();
+    if t.is_empty() { "0.0".into() } else { t.join(" + ") }
+}
+
+fn names(prefix: &str, n: usize) -> Vec<String> {
+    (0..n).map(|i| format!("{prefix}{i}")).collect()
+}
+
+const V4: [&str; 4] = ["x", "y", "z", "w"];
+
+fn comps(v: &str, n: usize) -> Vec<String> {
+    (0..n).map(|i| format!("{v}.{}", V4[i])).collect()
+}
+
+const BSPLINE: &str = r#"fn bw(t: f32) -> vec4<f32> {
+  let t2 = t * t;
+  let t3 = t2 * t;
+  let u = 1.0 - t;
+  return vec4<f32>(u * u * u / 6.0, (3.0 * t3 - 6.0 * t2 + 4.0) / 6.0, (-3.0 * t3 + 3.0 * t2 + 3.0 * t + 1.0) / 6.0, t3 / 6.0);
+}
+"#;
+
+struct Consts {
+    n: u32,
+    hb: u32,
+    hy: u32,
+    warm: u32,
+    seg: u32,
+    passes: u32,
+    p: u32,
+    ns: u32,
+    j: u32,
+    nt: u32,
+    r: u32,
+    nf: u32,
+    lo: f32,
+    inv: f32,
+    ph0: u32,
+    y_op: f32,
+    lo0: f32,
+    inv0: f32,
+    n0: u32,
+    lo1: f32,
+    inv1: f32,
+    n1: u32,
+}
+
+pub struct Ref1 {
+    pub n: u32,
+    pub passes: u32,
+    k: Consts,
+    a: LinearBlock,
+    b: LinearBlock,
+    nb: LinearBlock,
+    tbits: wgpu::Buffer,
+    pix: wgpu::Buffer,
+    cbits: wgpu::Buffer,
+    bits: wgpu::Buffer,
+    ya: wgpu::Buffer,
+    offa: wgpu::Buffer,
+    coef: wgpu::Buffer,
+    ce: wgpu::Buffer,
+    kw: wgpu::Buffer,
+    yb: wgpu::Buffer,
+    qn: wgpu::Buffer,
+    qc: wgpu::Buffer,
+    qh: wgpu::Buffer,
+    qt: wgpu::Buffer,
+    tab: wgpu::Buffer,
+    nl: wgpu::Buffer,
+    gz: wgpu::Buffer,
+    gn: wgpu::Buffer,
+    pub y: wgpu::Buffer,
+    nout: wgpu::Buffer,
+    src_mod: String,
+    src_out: [String; 4],
+    pub out_wg: u32,
+}
+
+impl Ref1 {
+    pub fn load(gpu: &Gpu, bd: &Bundle) -> Res<Ref1> {
+        let s = |nm: &str| bd.scalar(&format!("ref1.{nm}"));
+        let u = |nm: &str| bd.uint(&format!("ref1.{nm}"));
+        let f = |nm: &str| bd.f32(&format!("ref1.{nm}"));
+        let k = Consts {
+            n: u("n")?,
+            hb: u("HB")?,
+            hy: u("HY")?,
+            warm: u("warm")?,
+            seg: u("seg")?,
+            passes: u("passes")?,
+            p: u("P")?,
+            ns: u("NS")?,
+            j: u("J")?,
+            nt: u("NT")?,
+            r: u("R")?,
+            nf: u("F")?,
+            lo: s("lo")? as f32,
+            inv: s("inv")? as f32,
+            ph0: u("ph0")?,
+            y_op: s("y_op")? as f32,
+            lo0: s("lo0")? as f32,
+            inv0: s("inv0")? as f32,
+            n0: u("n0")?,
+            lo1: s("lo1")? as f32,
+            inv1: s("inv1")? as f32,
+            n1: u("n1")?,
+        };
+        if u("NN")? != 4 || k.nf > 4 || k.j > 4 || k.hb < 3 || k.hy < k.j + 3 || 64 % k.p != 0 || !k.n.is_multiple_of(k.seg) {
+            return Err("ref1: 想定していない次元".into());
+        }
+        let a = LinearBlock::load(gpu, bd, "a")?;
+        let b = LinearBlock::load(gpu, bd, "b")?;
+        let nb = LinearBlock::load(gpu, bd, "n")?;
+        if a.n() != k.n || b.n() != k.n || nb.n() != k.n || a.p != 5 || b.p != 3 || nb.p != 3 || b.n_sig != k.r || nb.n_sig != 4 {
+            return Err("ref1: 線形ブロックの次元が合いません".into());
+        }
+        let n = k.n as u64;
+        let bits = gpu.storage("bits", 4 * (k.hb as u64 + n));
+        gpu.write(&bits, 0, &bd.u32("ref1.bits_hist")?);
+        let ya = gpu.storage("ya", 4 * 5 * (k.hy as u64 + n));
+        gpu.write(&ya, 0, &f("ya_hist")?);
+        let nl = gpu.upload("nl", &f("N0")?);
+        let src_mod = mod_src(&k, bd)?;
+        let mut src_out: [String; 4] = Default::default();
+        let out_wg = std::env::var("CSRT_OUT_WG").ok().and_then(|v| v.parse().ok()).unwrap_or(64);
+        for (i, sv) in src_out.iter_mut().enumerate() {
+            *sv = out_src(&k, bd, i & 1 == 1, i & 2 == 2, out_wg)?;
+        }
+        Ok(Ref1 {
+            n: k.n,
+            passes: k.passes,
+            tbits: gpu.upload("tbits", &bd.u32("ref1.tbits")?),
+            pix: gpu.upload("pix", &bd.i32("ref1.pix")?),
+            cbits: gpu.upload("cbits", &bd.u32("ref1.cbits")?),
+            bits,
+            ya,
+            offa: gpu.upload("off_a", &f("off_a")?),
+            coef: gpu.upload("mod_coef", &f("mod_coef")?),
+            ce: gpu.storage("ce", 4 * k.r as u64 * n),
+            kw: gpu.storage("kw", 16 * (k.warm as u64 + n)),
+            yb: gpu.storage("yb", 12 * n),
+            qn: gpu.storage("qn", 12 * n),
+            qc: gpu.storage("qc", 16),
+            qh: gpu.storage("qh", 12 * k.warm as u64),
+            qt: gpu.storage("qt", 12 * k.warm as u64),
+            tab: gpu.upload("tab", &f("tab")?),
+            nl,
+            gz: gpu.upload("gz", &f("Gz")?),
+            gn: gpu.upload("gn", &f("Gn")?),
+            y: gpu.storage("y", 4 * n),
+            nout: gpu.storage("nout", 16 * n),
+            src_mod,
+            src_out,
+            out_wg,
+            a,
+            b,
+            nb,
+            k,
+        })
+    }
+
+    /// 1 フレームの操作の並び。first: 最初のフレーム (前の履歴がないので、先頭の値で埋める)。
+    pub fn program(&self, gpu: &Gpu, pipes: &mut Pipelines, first: bool) -> Res<Program> {
+        let k = &self.k;
+        let n = k.n;
+        let mut prog = Program::default();
+        // 1. ビット
+        let p = pipes.get(gpu, "ref1.bits", &bits_src(n, k.hb))?;
+        prog.dispatch(gpu, "ref1.bits", &p, &[&self.tbits, &self.pix, &self.cbits, &self.bits], [n.div_ceil(256), 1, 1]);
+        // 2. 線形ブロック a
+        prog.append(self.a.program(gpu, pipes, &self.bits, k.hb, &self.ya, k.hy, Some(&self.offa))?);
+        // 3. 変調器
+        let p = pipes.get(gpu, "ref1.mod", &self.src_mod)?;
+        prog.dispatch(gpu, "ref1.mod", &p, &[&self.ya, &self.bits, &self.coef, &self.ce, &self.kw], [n.div_ceil(63), 1, 1]);
+        // 4. 線形ブロック b
+        prog.append(self.b.program(gpu, pipes, &self.ce, 0, &self.yb, 0, None)?);
+        // 5. 固定点
+        let p = pipes.get(gpu, "ref1.qconst", &qconst_src(self.nb.c))?;
+        prog.dispatch(gpu, "ref1.qconst", &p, &[&self.nb.z0, &self.gz, &self.gn, &self.nl, &self.qc], [1, 1, 1]);
+        let nseg = n / k.seg;
+        for it in 0..k.passes {
+            let idx = (first as usize) | (((it > 0) as usize) << 1);
+            let p = pipes.get(gpu, "ref1.out", &self.src_out[idx])?;
+            let q = if it > 0 { &self.qn } else { &self.qc };
+            prog.dispatch(gpu, "ref1.out", &p,
+                          &[&self.kw, &self.ya, &self.yb, q, &self.qh, &self.tab, &self.nl, &self.y, &self.nout, &self.qt],
+                          [nseg.div_ceil(self.out_wg), 1, 1]);
+            prog.append(self.nb.program_opt(gpu, pipes, &self.nout, 0, &self.qn, 0, None, it + 1 == k.passes)?);
+        }
+        // 6. 履歴
+        copy_within(&mut prog, gpu, pipes, &self.bits, n, 0, k.hb)?;
+        copy_within(&mut prog, gpu, pipes, &self.ya, 5 * n, 0, 5 * k.hy)?;
+        copy_within(&mut prog, gpu, pipes, &self.kw, 4 * n, 0, 4 * k.warm)?;
+        prog.copy(&self.qt, 0, &self.qh, 0, 12 * k.warm as u64);
+        prog.copy(&self.nout, 16 * (n as u64 - 1), &self.nl, 0, 16);
+        Ok(prog)
+    }
+}
+
+fn bits_src(n: u32, hb: u32) -> String {
+    format!(
+        r#"@group(0) @binding(0) var<storage, read> TB: array<u32>;
+@group(0) @binding(1) var<storage, read> PIX: array<i32>;
+@group(0) @binding(2) var<storage, read> CB: array<u32>;
+@group(0) @binding(3) var<storage, read_write> BITS: array<u32>;
+@compute @workgroup_size(256)
+fn main(@builtin(global_invocation_id) g: vec3<u32>) {{
+  let i = g.x;
+  if (i >= {n}u) {{ return; }}
+  var b = TB[i];
+  let p = PIX[i];
+  if (p >= 0) {{ b = b | CB[u32(p)]; }}
+  BITS[{hb}u + i] = b;
+}}
+"#
+    )
+}
+
+fn qconst_src(c: u32) -> String {
+    format!(
+        r#"@group(0) @binding(0) var<storage, read> Z0: array<f32>;
+@group(0) @binding(1) var<storage, read> GZ: array<f32>;
+@group(0) @binding(2) var<storage, read> GN: array<f32>;
+@group(0) @binding(3) var<storage, read> NL: array<f32>;
+@group(0) @binding(4) var<storage, read_write> QC: array<f32>;
+@compute @workgroup_size(4)
+fn main(@builtin(local_invocation_id) lid: vec3<u32>) {{
+  let o = lid.x;
+  if (o >= 3u) {{ return; }}
+  var acc = 0.0;
+  for (var i = 0u; i < {c}u; i = i + 1u) {{ acc = fma(Z0[i], GZ[i * 3u + o], acc); }}
+  for (var j = 0u; j < 4u; j = j + 1u) {{ acc = fma(NL[j], GN[j * 3u + o], acc); }}
+  QC[o] = acc;
+}}
+"#
+    )
+}
+
+/// 変調器: 1 ワークグループが 64 本 (63 行 + 前の 1 行の重なり)。レーンは位相ごとにまとめる (表の同じ場所を引くので)。
+fn mod_src(k: &Consts, bd: &Bundle) -> Res<String> {
+    let (r, nt, nf, j) = (k.r as usize, k.nt as usize, k.nf as usize, k.j as usize);
+    let q0 = bd.f32("ref1.Q0")?;
+    let ec = bd.f32("ref1.ec")?;
+    let wf = bd.f32("ref1.WF")?; // (F, R)
+    let wlw = bd.f32("ref1.wl_w")?; // (タップ, F)
+    let taps = bd.u32("ref1.wl_taps")?;
+    let wlop = bd.f32("ref1.wl_op")?;
+    let mut s = String::new();
+    let _ = write!(
+        s,
+        r#"@group(0) @binding(0) var<storage, read> YA: array<f32>;
+@group(0) @binding(1) var<storage, read> BITS: array<u32>;
+@group(0) @binding(2) var<storage, read> COEF: array<vec4<f32>>;
+@group(0) @binding(3) var<storage, read_write> CE: array<f32>;
+@group(0) @binding(4) var<storage, read_write> KW: array<vec4<f32>>;
+const N: i32 = {n};
+const HY: i32 = {hy};
+const HB: i32 = {hb};
+const NS: i32 = {ns};
+const P: u32 = {p}u;
+const LO: f32 = {lo};
+const INV: f32 = {inv};
+var<workgroup> ZS: array<f32, 64>;
+{BSPLINE}
+fn sv(w: u32, m: i32) -> f32 {{ return YA[u32(HY + m) * 5u + w]; }}
+fn spf(a: f32, b: f32, c: f32) -> f32 {{ return b - (c - 2.0 * b + a) / 12.0; }}
+@compute @workgroup_size(64)
+fn main(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) wid: vec3<u32>) {{
+  let l = lid.x;
+  let pos = P * (l % (64u / P)) + l / (64u / P);
+  let k = i32(wid.x) * 63 - 1 + i32(pos);
+  let valid = k < N;
+"#,
+        n = k.n,
+        hy = k.hy,
+        hb = k.hb,
+        ns = k.ns,
+        p = k.p,
+        lo = lit(k.lo),
+        inv = lit(k.inv)
+    );
+    for t in 0..nt {
+        let _ = writeln!(s, "  var tot{t} = 0.0;");
+    }
+    let _ = writeln!(s, "  if (valid) {{");
+    let ns3 = j + 3; // s のサンプル k − 2 − J .. k
+    for w in 0..2 {
+        let _ = writeln!(s, "    {{");
+        for q in 0..ns3 {
+            let _ = writeln!(s, "      let a{q} = sv({w}u, k - {}{});", 2 + j, if q > 0 { format!(" + {q}") } else { String::new() });
+        }
+        // s' (k − 1 − J + q) = spf(a_q, a_{q+1}, a_{q+2})、q = 0..J
+        for q in 0..=j {
+            let _ = writeln!(s, "      let sp{q} = spf(a{q}, a{}, a{});", q + 1, q + 2);
+        }
+        // s0 = s'(k − 1) = sp_J、s1 = s'(k − 2) = sp_{J−1}、記憶 s'(k − 2 − jj) = sp_{J−1−jj}
+        let mut fac = vec!["1.0".to_string()];
+        for jj in 1..j {
+            fac.push(format!("sp{} - s1", j - 1 - jj));
+        }
+        while fac.len() < 4 {
+            fac.push("0.0".into());
+        }
+        let _ = writeln!(
+            s,
+            r#"      let s0 = sp{j};
+      let s1 = sp{jm};
+      let fac = vec4<f32>({f});
+      let ph = (u32(k + 1) + {ph0}u + {w2}u + P - 1u) % P;
+      let u0 = (s0 - LO) * INV;
+      let i0 = clamp(i32(floor(u0)), 1, NS - 3);
+      let wa = bw(clamp(u0 - f32(i0), 0.0, 1.0));
+      let u1 = (s1 - LO) * INV;
+      let i1 = clamp(i32(floor(u1)), 1, NS - 3);
+      let wb = bw(clamp(u1 - f32(i1), 0.0, 1.0));
+      for (var ia = 0; ia < 4; ia = ia + 1) {{
+        for (var ib = 0; ib < 4; ib = ib + 1) {{
+          let wab = wa[ia] * wb[ib];
+          let base = u32(((i32(ph) * NS + i0 - 1 + ia) * NS + i1 - 1 + ib) * {nt});"#,
+            jm = j - 1,
+            f = fac.join(", "),
+            ph0 = k.ph0,
+            w2 = 2 * w
+        );
+        for t in 0..nt {
+            let _ = writeln!(s, "          tot{t} = fma(wab, dot(COEF[base + {t}u], fac), tot{t});");
+        }
+        let _ = writeln!(s, "        }}\n      }}\n    }}");
+    }
+    let _ = writeln!(s, "  }}\n  ZS[pos] = tot{r};\n  workgroupBarrier();\n  if (valid && pos > 0u) {{\n    let zp = ZS[pos - 1u];\n    let row = u32(k);");
+    for t in 0..r {
+        let _ = writeln!(s, "    let ce{t} = tot{t} + zp * {} - {};", lit(q0[t]), lit(ec[t]));
+        let _ = writeln!(s, "    CE[row * {r}u + {t}u] = ce{t};");
+    }
+    // F 群への駆動: 論理入力の分 (ビット、サンプル K − 2 + k と前) + WF ce
+    let _ = writeln!(s, "    let bn = BITS[u32(HB + k - 2)];\n    let bp = BITS[u32(HB + k - 3)];");
+    let op: Vec<String> = (0..4).map(|d| if d < nf { lit(-wlop[d]) } else { "0.0".into() }).collect();
+    let _ = writeln!(s, "    var kw = vec4<f32>({});", op.join(", "));
+    for (ti, tp) in taps.chunks(2).enumerate() {
+        let row = &wlw[ti * nf..(ti + 1) * nf];
+        if row.iter().all(|v| *v == 0.0) {
+            continue;
+        }
+        let v: Vec<String> = (0..4).map(|d| if d < nf { lit(row[d]) } else { "0.0".into() }).collect();
+        let b = if tp[1] == 0 { "bn" } else { "bp" };
+        let _ = writeln!(s, "    kw = kw + f32(({b} >> {}u) & 1u) * vec4<f32>({});", tp[0], v.join(", "));
+    }
+    let cev = names("ce", r);
+    let wfv: Vec<String> = (0..4).map(|d| if d < nf { dot(&wf[d * r..(d + 1) * r], &cev) } else { "0.0".into() }).collect();
+    let _ = writeln!(s, "    kw = kw + vec4<f32>({});\n    KW[{}u + row] = kw;\n  }}\n}}", wfv.join(", "), k.warm);
+    Ok(s)
+}
+
+/// OUT の F 群 (区間ごとのウォームアップつきの漸化式、R3 の表)。入力の和 q = yA (2 サンプル遅れ) + yB + qN を中で作る。
+/// first: 最初のフレーム (前のフレームの行は先頭の行で代える)。later: 2 回目以降 (qN は行ごと。1 回目は一定の QC)。
+fn out_src(k: &Consts, bd: &Bundle, first: bool, later: bool, wg: u32) -> Res<String> {
+    let nf = k.nf as usize;
+    let g = |nm: &str| bd.f32(&format!("ref1.{nm}"));
+    let (ad, bn0, bn1, cv, dvn0, cy, dyn0, dyn1, xf0) =
+        (g("Ad")?, g("BN0")?, g("BN1")?, g("Cv")?, g("DvN0")?, g("Cy")?, g("DyN0")?, g("DyN1")?, g("xF0")?);
+    let xv = names("x", nf);
+    let xtv = names("xt", nf);
+    let nkv = comps("nk", 4);
+    let npv = comps("np", 4);
+    let accv = comps("acc", 4);
+    let mut s = String::new();
+    let _ = write!(
+        s,
+        r#"@group(0) @binding(0) var<storage, read> KW: array<vec4<f32>>;
+@group(0) @binding(1) var<storage, read> YA: array<f32>;
+@group(0) @binding(2) var<storage, read> YB: array<f32>;
+@group(0) @binding(3) var<storage, read> QN: array<f32>;
+@group(0) @binding(4) var<storage, read> QH: array<f32>;
+@group(0) @binding(5) var<storage, read> TAB: array<vec4<f32>>;
+@group(0) @binding(6) var<storage, read> NL: array<f32>;
+@group(0) @binding(7) var<storage, read_write> Y: array<f32>;
+@group(0) @binding(8) var<storage, read_write> NOUT: array<vec4<f32>>;
+@group(0) @binding(9) var<storage, read_write> QT: array<f32>;
+const N: i32 = {n};
+const WARM: i32 = {warm};
+const SEG: i32 = {seg};
+const HY: u32 = {hy}u;
+const N0S: i32 = {n0};
+const N1S: i32 = {n1};
+{BSPLINE}
+fn q_at(ii: u32) -> vec3<f32> {{
+  let ra = (HY + ii - 2u) * 5u;
+  let qn = {qn};
+  return vec3<f32>(YA[ra + 2u], YA[ra + 3u], YA[ra + 4u]) + vec3<f32>(YB[ii * 3u], YB[ii * 3u + 1u], YB[ii * 3u + 2u]) + qn;
+}}
+@compute @workgroup_size({wg})
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
+  let sg = gid.x;
+  if (sg >= {nseg}u) {{ return; }}
+"#,
+        n = k.n,
+        warm = k.warm,
+        seg = k.seg,
+        hy = k.hy,
+        n0 = k.n0,
+        n1 = k.n1,
+        nseg = k.n / k.seg,
+        qn = if later { "vec3<f32>(QN[ii * 3u], QN[ii * 3u + 1u], QN[ii * 3u + 2u])" } else { "vec3<f32>(QN[0], QN[1], QN[2])" },
+    );
+    for (r, v) in xf0.iter().enumerate().take(nf) {
+        let _ = writeln!(s, "  var x{r} = {};", lit(*v));
+    }
+    let _ = writeln!(
+        s,
+        r#"  var nk = vec4<f32>(NL[0], NL[1], NL[2], NL[3]);
+  var np = nk;
+  let base = i32(sg) * SEG - WARM;
+  for (var it = 0; it < WARM + SEG; it = it + 1) {{
+    let i = base + it;
+    var q: vec3<f32>;
+    var kw: vec4<f32>;"#
+    );
+    if first {
+        // 前のフレームの行は使わない (バインディングを揃えるために QH を使ったことにする)
+        let _ = writeln!(s, "    _ = &QH;\n    {{\n      let ii = u32(max(i, 0));\n      q = q_at(ii);\n      kw = KW[u32(WARM) + ii];\n    }}");
+    } else {
+        let _ = writeln!(
+            s,
+            "    if (i < 0) {{\n      let h = u32(WARM + i);\n      q = vec3<f32>(QH[h * 3u], QH[h * 3u + 1u], QH[h * 3u + 2u]);\n      kw = KW[h];\n    }} else {{\n      q = q_at(u32(i));\n      kw = KW[u32(WARM + i)];\n    }}"
+        );
+    }
+    let _ = writeln!(
+        s,
+        r#"    if (it >= WARM) {{
+      let row = u32(i);
+      Y[row] = {cy} + q.z + {yop} + ({dn1}) + ({dn0});
+      NOUT[row] = nk;
+      if (i >= N - WARM) {{
+        let h = u32(i - (N - WARM));
+        QT[h * 3u] = q.x;
+        QT[h * 3u + 1u] = q.y;
+        QT[h * 3u + 2u] = q.z;
+      }}
+    }}"#,
+        cy = dot(&cy, &xv),
+        yop = lit(k.y_op),
+        dn1 = dot(&dyn1, &nkv),
+        dn0 = dot(&dyn0, &npv)
+    );
+    for r in 0..nf {
+        let _ = writeln!(
+            s,
+            "    let xt{r} = {} + kw.{} + {};",
+            dot(&ad[r * nf..(r + 1) * nf], &xv),
+            V4[r],
+            dot(&bn0[r * 4..(r + 1) * 4], &nkv)
+        );
+    }
+    for v in 0..2 {
+        let _ = writeln!(
+            s,
+            "    let p{v} = {} + q.{} + {};",
+            dot(&cv[v * nf..(v + 1) * nf], &xtv),
+            V4[v],
+            dot(&dvn0[v * 4..(v + 1) * 4], &nkv)
+        );
+    }
+    let _ = writeln!(
+        s,
+        r#"    let u0 = (p0 - {lo0}) * {inv0};
+    let i0 = clamp(i32(floor(u0)), 1, N0S - 3);
+    let wa = bw(clamp(u0 - f32(i0), 0.0, 1.0));
+    let u1 = (p1 - {lo1}) * {inv1};
+    let i1 = clamp(i32(floor(u1)), 1, N1S - 3);
+    let wb = bw(clamp(u1 - f32(i1), 0.0, 1.0));
+    var acc = vec4<f32>(0.0);
+    for (var a = 0; a < 4; a = a + 1) {{
+      let t = u32((i0 - 1 + a) * N1S + i1 - 1);
+      acc = acc + wa[a] * (TAB[t] * wb.x + TAB[t + 1u] * wb.y + TAB[t + 2u] * wb.z + TAB[t + 3u] * wb.w);
+    }}"#,
+        lo0 = lit(k.lo0),
+        inv0 = lit(k.inv0),
+        lo1 = lit(k.lo1),
+        inv1 = lit(k.inv1)
+    );
+    for r in 0..nf {
+        let _ = writeln!(s, "    x{r} = xt{r} + {};", dot(&bn1[r * 4..(r + 1) * 4], &accv));
+    }
+    let _ = writeln!(s, "    np = nk;\n    nk = acc;\n  }}\n}}");
+    Ok(s)
+}

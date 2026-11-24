@@ -375,7 +375,7 @@ class Ref1Gpu:
         self.out_launch = (8, 1)  # OUT のカーネルの (レーン数, ワープ数)。占有率が上がり 16 レーンより 2 割速い
         self.logic_launch = (256, 4)
         dev = self.device = torch.device(device)
-        f32 = lambda a: torch.as_tensor(np.ascontiguousarray(a), dtype=torch.float32, device=dev)  # noqa: E731
+        f32 = lambda a: torch.as_tensor(np.ascontiguousarray(a), dtype=torch.float32, device=dev)
         self._f32 = f32
         gen = model.gen
         off, tau = gen.edge_offset(model.T)
@@ -430,6 +430,7 @@ class Ref1Gpu:
             [(s, 0) for s in sig_out] + [(s, 1) for s in sig_out],
         )  # fmt: skip
         sys_a = stack([sys_l1, sys_ol])
+        self.sys_a = sys_a  # 圧縮しない系 (本番のランタイムは論理出力のビットをそのまま入力にする)
         self.d_l1 = sys_l1.d
         self.taps_a = sys_a.taps
         self.QA, sys_ac = compress_taps(sys_a, tol)
@@ -627,6 +628,8 @@ class Ref1Gpu:
         # 最初のサンプルの前は、最初のサンプルと同じ値 (一定入力の定常状態から始める)
         b0 = int(self.tbits[0]) | (int(self.cbits[int(self.pix[0])]) if int(self.pix[0]) >= 0 else 0)
         self.prev_bits.fill_(b0)
+        # 本番のランタイムへの書き出し用 (`export.export_ref1`)
+        self.init_vals = {"v0": v0, "zN": z0, "N0": N0, "xF": x_all[self.F], "b0": b0}
 
     def _v_op_taps(self) -> np.ndarray:
         """タップの並び (taps_a) での OUT の動作点の入力 (F 群の駆動を偏差にするため)。"""
