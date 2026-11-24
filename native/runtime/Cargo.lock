@@ -114,10 +114,15 @@ name = "compositesim_rt"
 version = "0.1.0"
 dependencies = [
  "bytemuck",
+ "compositesim_slow",
  "pollster",
  "serde_json",
  "wgpu",
 ]
+
+[[package]]
+name = "compositesim_slow"
+version = "0.1.0"
 
 [[package]]
 name = "crunchy"

@@ -12,6 +12,7 @@ wgpu = { version = "30", default-features = false, features = ["wgsl", "vulkan",
 pollster = "0.4"
 bytemuck = { version = "1", features = ["derive"] }
 serde_json = "1"
+compositesim_slow = { path = "../slowpath" }
 
 [profile.release]
 opt-level = 3

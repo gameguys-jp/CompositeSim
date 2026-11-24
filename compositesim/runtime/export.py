@@ -198,7 +198,7 @@ def linear_block(bw: BundleWriter, name: str, sys: TapSystem, n: int, L: int, x0
     return out
 
 
-def export_ref1(g, path: str | Path, seg: int | None = None) -> dict:
+def export_ref1(g, path: str | Path | None, seg: int | None = None, bw: BundleWriter | None = None) -> dict:
     """Ref-1 の生成側 (`Ref1Gpu`、device="cpu" で作ったもの) を、本番のランタイムのバンドルに書く。
 
     `Ref1Gpu` と違い、論理出力のビット (u32) をそのまま線形ブロック a の入力にする (タップを縮めない)。
@@ -207,7 +207,8 @@ def export_ref1(g, path: str | Path, seg: int | None = None) -> dict:
     from ..circuit.ref1 import V_LOGIC
     from .ref1_gpu import LATENCY
 
-    bw = BundleWriter()
+    own = bw is None
+    bw = BundleWriter() if own else bw
     n, warm = g.n, g.warm
     seg = int(seg or g.seg)
     lo, inv, NS, P, J, NT = g.mod_par
@@ -278,8 +279,130 @@ def export_ref1(g, path: str | Path, seg: int | None = None) -> dict:
               "lo": lo, "inv": inv, "ph0": (g.k - 1) % P, "y_op": g.y_op, "lo0": lo0, "inv0": inv0, "n0": n0s, "lo1": lo1, "inv1": inv1, "n1": n1s}  # fmt: skip
     for nm, v in sc.items():
         bw.scalar(k(nm), v)
-    bw.save(path)
+    if own:
+        bw.save(path)
     return dict(
         sc,
         dims={nm: {a: b for a, b in d.items() if not isinstance(b, np.ndarray)} for nm, d in dims.items()},
     )
+
+
+def export_receiver(path: str | Path | None, fs: float, config, n: int, lag: int = 4 * 910, L: int = 35, max_lines: int = 1024,
+                    max_draw: int = 512, max_edges: int = 1 << 13, bw: BundleWriter | None = None) -> dict:  # fmt: skip
+    """受像機 (`ReceiverRuntime` と同じ分け方) を本番のランタイムのバンドルに書く。較正は NumPy 版の `Receiver` で済ませる。
+
+    線形ブロック r1 (段 1: [hp, vs, c])、r2 (段 2: [輝度, 色])、rd (検波: [U, V]) と、くし形・表示・同期分離の定数、
+    遅いパスのパラメータ (`slowpath.PARAMS` の順)、表の最初の行を書く。返り値は書いた次元。
+    """
+    from ..color import KB, KR, U_SCALE, V_SCALE
+    from ..receiver.filters import COMP_LATENCY, foh_compensator
+    from ..receiver.receiver import Receiver
+    from ..timing import VOLTS_PER_IRE
+    from .lti import fold_fir, foh_system, stack
+    from .receiver_rt import HOST_HIST, comb_taps
+    from .slowpath import params_from_receiver
+
+    rx = Receiver(fs, config)
+    cfg = rx.config
+    if n % L:
+        raise ValueError("n はチャンク長の倍数")
+    own = bw is None
+    bw = BundleWriter() if own else bw
+    h = foh_compensator()
+    dl = np.zeros(COMP_LATENCY + 1)
+    dl[-1] = 1.0
+    one = np.ones(1)
+    s1 = fold_fir(stack([foh_system(f.model, 0, 1) for f in (rx.f_hp, rx.f_sync, rx.f_chroma)]), {0: (0, h), 1: (0, dl)})
+    s2 = fold_fir(stack([foh_system(rx.f_luma.model, 0, 1), foh_system(rx.f_chroma2.model, 0, 1)]), {0: (0, h), 1: (0, dl)})
+    sd = fold_fir(stack([foh_system(rx.f_u.model, 0, 1), foh_system(rx.f_v.model, 2, 3)]), {0: (0, h), 1: (0, one), 2: (1, h), 3: (1, one)})
+    x0 = float(cfg.dc_init)
+    H = lambda s: max(lag for _, lag in s.taps)  # noqa: E731
+    dims = {
+        "r1": linear_block(bw, "r1", s1, n, L, s1.steady_state(np.full(len(s1.taps), x0)), np.full((H(s1), 1), x0)),
+        "r2": linear_block(bw, "r2", s2, n, L, np.zeros(s2.d), np.zeros((H(s2), 1))),
+        "rd": linear_block(bw, "rd", sd, n, L, np.zeros(sd.d), np.zeros((H(sd), 2))),
+    }
+    comb = cfg.yc == "comb"
+    off, f = comb_taps(cfg.comb_delay * fs) if comb else (0, np.zeros(1))
+    W = int(cfg.width)
+    xf = (np.arange(W) + 0.5) / W
+    ct = rx.carrier
+    k = lambda s: f"rx.{s}"  # noqa: E731
+    bw.array(k("comb_f"), f)
+    bw.array(k("th"), (rx.h_sample0 + xf * rx.h_span) / rx.P_nom, "f64")
+    bw.array(k("sp_params"), params_from_receiver(rx), "f64")
+    bw.array(k("ct0"), [ct.t[0], ct.phi[0], ct.omega[0], ct.gain[0], float(ct.on[0])], "f64")
+    bw.array(k("cl0"), [rx.clamp_t[0], rx.clamp_v[0]], "f64")
+    sc = {
+        "n": n, "lag": lag, "cap": 2 * n + 2 * lag, "host_hist": HOST_HIST, "comp_lat": COMP_LATENCY, "comb": int(comb), "comb_off": off,
+        "nf": len(f), "hc": off + len(f) - 1 if comb else 1, "comb_gain": rx.comb_gain, "sat2": 2.0 * cfg.saturation,
+        "s": cfg.contrast / VOLTS_PER_IRE, "br": cfg.brightness, "hue": np.radians(cfg.hue_deg), "clamp": int(cfg.clamp),
+        "inv_tau_clamp": 1.0 / rx.tau_clamp, "n_y": rx.n_y, "d_out": rx.d_out, "P_nom": rx.P_nom, "KR": KR, "KB": KB, "U_SCALE": U_SCALE,
+        "V_SCALE": V_SCALE, "W": W, "H2": 2 * int(cfg.height),
+        "lnr": -1.0 / (cfg.sync_tip_tau * fs), "slice": cfg.sync_slice, "hyst": cfg.sync_hyst, "ML": max_lines, "MD": max_draw,
+        "max_edges": max_edges,
+    }  # fmt: skip
+    for nm, v in sc.items():
+        bw.scalar(k(nm), v)
+    if own:
+        bw.save(path)
+    return dict(sc, dims={nm: {a: b for a, b in d.items() if not isinstance(b, np.ndarray)} for nm, d in dims.items()})
+
+
+def export_channel(path: str | Path | None, fs: float, config, n: int, digital=None, L: int = 35, bw: BundleWriter | None = None) -> dict:
+    """伝送路 (`ChannelGpu` と同じ式) を本番のランタイムのバンドルに書く。
+
+    FIR (ケーブルの反射、なければ利得 1 タップ) は 0 でないタップ (遅れ, 係数) だけを書く。クロストークの電源の回路は
+    ドットクロックのビットを入力にする線形ブロック chx (値は 5 V 倍)。ハムの位相は周期の単位 (1 サンプルあたり hum_f)。
+    """
+    from ..channel import Channel
+    from .lti import zoh_edge_system
+
+    ch = Channel(fs, config, digital)
+    cfg = ch.config
+    own = bw is None
+    bw = BundleWriter() if own else bw
+    k = lambda s: f"ch.{s}"  # noqa: E731
+    h = np.asarray(ch.fir.h, dtype=float) if ch.fir is not None else np.array([ch.gain])
+    nz = np.nonzero(h)[0]
+    if not len(nz):
+        nz = np.array([0])
+    bw.array(k("fir_lag"), nz, "u32")
+    bw.array(k("fir_h"), h[nz])
+    harm = np.asarray(cfg.hum_harmonics, dtype=float)
+    bw.array(k("hum_harm"), harm if len(harm) else np.zeros(1))
+    dg = ch.dig
+    d = dg.t_pd * fs
+    off = int(np.floor(d))
+    sc = {
+        "n": n, "H": int(nz.max()), "latency": ch.latency, "hum_v": cfg.hum_v, "hum_f": cfg.hum_freq / fs, "hum_ph0": cfg.hum_phase / (2 * np.pi),
+        "n_harm": len(harm), "noise_rms": cfg.noise_rms, "seed": cfg.seed, "crosstalk": cfg.crosstalk, "cpl": cfg.counts_per_line,
+        "pic_start": dg.pic_start, "dot_div": dg.dot_div, "dot_off": off,
+    }  # fmt: skip
+    if not 0 <= cfg.seed < 2**31:
+        raise ValueError("seed は 0 以上 2^31 未満 (Triton の Philox と同じ鍵にする)")
+    dims = {}
+    if cfg.crosstalk:
+        sys = zoh_edge_system(ch.pdn, d - off, [True], [0])
+        Hx = max(lag for _, lag in sys.taps)
+        dims["chx"] = linear_block(bw, "chx", sys, n, L, np.zeros(sys.d), np.zeros(Hx, dtype=np.uint32), bits=True, scale=5.0)
+    for nm, v in sc.items():
+        bw.scalar(k(nm), v)
+    if own:
+        bw.save(path)
+    return dict(sc, dims={nm: {a: b for a, b in dd.items() if not isinstance(b, np.ndarray)} for nm, dd in dims.items()})
+
+
+def export_chain(path: str | Path, fs: float, n: int, channel=None, receiver=None, ref1=None, lag: int = 4 * 910, **kw) -> dict:
+    """信号源 (ref1 = `Ref1Gpu` (device="cpu") なら Ref-1 の回路、None ならホストから渡す) → 伝送路 → 受像機を 1 つのバンドルに書く。"""
+    bw = BundleWriter()
+    out = {"source": "ref1" if ref1 is not None else "host"}
+    if ref1 is not None:
+        if ref1.n != n:
+            raise ValueError("Ref-1 のフレーム長が n と違います")
+        out["ref1"] = export_ref1(ref1, None, bw=bw)
+    out["ch"] = export_channel(None, fs, channel, n, bw=bw)
+    out["rx"] = export_receiver(None, fs, receiver, n, lag=lag, bw=bw, **kw)
+    bw.scalar("chain.ref1", float(ref1 is not None))
+    bw.save(path)
+    return out

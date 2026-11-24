@@ -44,6 +44,8 @@ pub struct GemmSpec {
     pub tn: u32,
     /// 後処理で局所のスキャンをする (C の代わりに w と E に書く)
     pub scan: Option<ScanEpi>,
+    /// ワークグループ (0, 0) が最初に次のフレームの z0 = w[M] · MM を書く (Wst があるとき)
+    pub z0: bool,
 }
 
 /// 1 回目の行列積の後処理: b を w に書き (走査の列は行 s + 1、写す列は行 s + h)、
@@ -109,6 +111,11 @@ pub fn gemm_src(g: &GemmSpec) -> String {
     if g.off_p > 0 {
         decl(&mut s, "var<storage, read> OFF: array<f32>;");
     }
+    if g.z0 {
+        assert!(g.kw > 0);
+        decl(&mut s, "var<storage, read> MM: array<f32>;");
+        decl(&mut s, "var<storage, read_write> Z0: array<f32>;");
+    }
     let _ = writeln!(
         s,
         "const M: u32 = {}u;\nconst N: u32 = {}u;\nconst KA: u32 = {}u;\nconst KW: u32 = {}u;\nconst BN: u32 = {bn}u;\nconst BK: u32 = {bk}u;",
@@ -120,6 +127,13 @@ pub fn gemm_src(g: &GemmSpec) -> String {
         "@compute @workgroup_size({txn}, {tym}, 1)\nfn main(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) wid: vec3<u32>) {{"
     );
     let _ = writeln!(s, "  let tx = lid.x;\n  let ty = lid.y;\n  let t = ty * {txn}u + tx;\n  let m0 = wid.y * {bm}u;\n  let n0 = wid.x * BN;");
+    if g.z0 {
+        // 次のフレームの z0 (w の最後の行 M は修正が済んでいる。このディスパッチで Z0 を読むものはない)
+        let _ = writeln!(
+            s,
+            "  if (wid.x == 0u && wid.y == 0u) {{\n    for (var col = t; col < KW; col = col + 256u) {{\n      var acc = 0.0;\n      for (var i = 0u; i < KW; i = i + 1u) {{ acc = fma(Wst[M * KW + i], MM[i * KW + col], acc); }}\n      Z0[col] = acc;\n    }}\n  }}"
+        );
+    }
     for i in 0..tm {
         for j in 0..tn {
             let _ = writeln!(s, "  var c{i}_{j} = 0.0;");
@@ -349,21 +363,15 @@ fn gemm_shape(var: &str, n: u32, scan: bool) -> (u32, u32, u32) {
 }
 
 /// 同じバッファの中で u32 の語を写す (重ならない範囲)。
-pub fn copy_src(src_off: u32, dst_off: u32, count: u32) -> String {
-    format!(
-        "@group(0) @binding(0) var<storage, read_write> X: array<u32>;\n@compute @workgroup_size(256)\nfn main(@builtin(global_invocation_id) g: vec3<u32>) {{\n  let i = g.x;\n  if (i < {count}u) {{ X[{dst_off}u + i] = X[{src_off}u + i]; }}\n}}\n"
-    )
-}
-
-pub fn copy_within(prog: &mut Program, gpu: &Gpu, pipes: &mut Pipelines, buf: &wgpu::Buffer, src_off: u32, dst_off: u32, count: u32) -> Res<()> {
+/// 同じバッファの中の履歴のコピー (u32 の語)。プログラムの最後にまとめて写す (`Program::finish`)。
+pub fn copy_within(prog: &mut Program, buf: &wgpu::Buffer, src_off: u32, dst_off: u32, count: u32) -> Res<()> {
     if count == 0 {
         return Ok(());
     }
     if src_off.max(dst_off) < src_off.min(dst_off) + count {
         return Err("copy_within: 範囲が重なっています".into());
     }
-    let p = pipes.get(gpu, "copy", &copy_src(src_off, dst_off, count))?;
-    prog.dispatch(gpu, "copy", &p, &[buf], [count.div_ceil(256), 1, 1]);
+    prog.defer(buf, src_off, buf, dst_off, count);
     Ok(())
 }
 
@@ -390,7 +398,6 @@ pub struct LinearBlock {
     mur: wgpu::Buffer,
     pub w: wgpu::Buffer,
     e: wgpu::Buffer,
-    cst: wgpu::Buffer,
 }
 
 impl LinearBlock {
@@ -456,7 +463,6 @@ impl LinearBlock {
             mur: gpu.upload(&k("mur"), &mur),
             w: gpu.storage(&k("w"), f * (s as u64 + 1) * c.max(1) as u64),
             e: gpu.storage(&k("e"), f * t as u64 * c.max(1) as u64),
-            cst: gpu.storage(&k("cst"), f * t as u64 * c.max(1) as u64),
         })
     }
 
@@ -507,25 +513,17 @@ impl LinearBlock {
                 tm: 0,
                 tn: 0,
                 scan: Some(ScanEpi { s, c, nu: self.n_scan, ncopy: self.n_units - self.n_scan, c_scan: self.c_scan, tiles: t }),
+                z0: false,
             };
             let mut g1 = g1;
             (g1.txn, g1.tm, g1.tn) = gemm_shape("CSRT_GEMM_K", c, true);
             let p1 = pipes.get(gpu, &format!("{nm}.gemm_k"), &gemm_src(&g1))?;
             prog.dispatch(gpu, &format!("{nm}.gemm_k"), &p1, &[input, &self.kc, &self.w, &self.e, &self.units, &self.mu],
                           gemm_groups(&g1));
-            // 2. 繰り上がり (モードごとに 1 ワークグループの並列スキャン)
-            if self.n_scan > 0 {
-                let pc = pipes.get(gpu, "scan_carry", &scan_carry_src(c, t))?;
-                prog.dispatch(gpu, &format!("{nm}.scan_carry"), &pc, &[&self.e, &self.cst, &self.z0, &self.units, &self.mur],
-                              [self.n_scan, 1, 1]);
-            }
-            // 3. 修正
-            let total = (s + 1) * self.n_units;
-            let pf = pipes.get(gpu, "scan_fix", &scan_fix_src(s, c, self.r, self.n_units))?;
-            let gx = total.div_ceil(256);
-            let (gx, gy) = if gx > 65535 { (65535, gx.div_ceil(65535)) } else { (gx, 1) };
-            prog.dispatch(gpu, &format!("{nm}.scan_fix"), &pf, &[&self.w, &self.cst, &self.z0, &self.units, &self.mu],
-                          [gx, gy, 1]);
+            // 2. 繰り上がりと修正 (タイルごとに 1 ワークグループ。タイルの先頭の状態を累乗の表で直接足す)
+            let pf = pipes.get(gpu, "scan_fix", &scan_fix_src(s, c, self.r, t, self.n_scan, self.n_units))?;
+            prog.dispatch(gpu, &format!("{nm}.scan_fix"), &pf, &[&self.w, &self.e, &self.z0, &self.units, &self.mu, &self.mur],
+                          [t, 1, 1]);
         }
         // 4. Y = 窓 · Tw + w · Pc
         let g2 = GemmSpec {
@@ -545,6 +543,7 @@ impl LinearBlock {
             tm: 0,
             tn: 0,
             scan: None,
+            z0: self.c > 0 && commit,
         };
         let mut g2 = g2;
         (g2.txn, g2.tm, g2.tn) = gemm_shape("CSRT_GEMM_Y", self.l * self.p, false);
@@ -557,149 +556,118 @@ impl LinearBlock {
         if let Some(o) = off {
             bufs.push(o);
         }
-        prog.dispatch(gpu, &format!("{nm}.gemm_y"), &p2, &bufs, gemm_groups(&g2));
-        // 5. 次のフレームの z0
-        if self.c > 0 && commit {
-            let pz = pipes.get(gpu, "z0_next", &z0_next_src(self.s, self.c))?;
-            prog.dispatch(gpu, &format!("{nm}.z0"), &pz, &[&self.w, &self.mm, &self.z0], [self.c.div_ceil(64), 1, 1]);
+        if g2.z0 {
+            bufs.push(&self.mm);
+            bufs.push(&self.z0);
         }
+        prog.dispatch(gpu, &format!("{nm}.gemm_y"), &p2, &bufs, gemm_groups(&g2));
         Ok(prog)
     }
 }
 
-/// 繰り上がり: Cst[t] = タイル t の先頭の状態 = μ^{Rt} z0 + Σ_{i<t} μ^{R(t−1−i)} E[i]。
-/// 1 ワークグループが 1 単位。スレッド i がタイル [i·TP, (i + 1)·TP) を受け持ち、区間の和を倍々の並列スキャンでつなぐ。
-/// 累乗は表 MUR[k] = μ^{R·k} (float64 で作ったもの) だけを使う (float32 で掛け重ねない)。
-fn scan_carry_src(c: u32, t: u32) -> String {
-    let tp = t.div_ceil(256);
-    format!(
-        r#"@group(0) @binding(0) var<storage, read> E: array<f32>;
-@group(0) @binding(1) var<storage, read_write> Cst: array<f32>;
-@group(0) @binding(2) var<storage, read> Z0: array<f32>;
-@group(0) @binding(3) var<storage, read> U: array<u32>;
-@group(0) @binding(4) var<storage, read> MUR: array<f32>;
-const C: u32 = {c}u;
-const T: u32 = {t}u;
-const TP: u32 = {tp}u;
-var<workgroup> Gr: array<f32, 256>;
-var<workgroup> Gi: array<f32, 256>;
-fn mur(k: u32, col: u32, cplx: bool) -> vec2<f32> {{
-  if (cplx) {{ return vec2<f32>(MUR[k * C + col], MUR[k * C + col + 1u]); }}
-  return vec2<f32>(MUR[k * C + col], 0.0);
-}}
-fn cmul(a: vec2<f32>, b: vec2<f32>) -> vec2<f32> {{
-  return vec2<f32>(a.x * b.x - a.y * b.y, a.x * b.y + a.y * b.x);
-}}
-fn ld(i: u32, col: u32, cplx: bool) -> vec2<f32> {{
-  if (cplx) {{ return vec2<f32>(E[i * C + col], E[i * C + col + 1u]); }}
-  return vec2<f32>(E[i * C + col], 0.0);
-}}
-@compute @workgroup_size(256)
-fn main(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) wid: vec3<u32>) {{
-  let i = lid.x;
-  let col = U[wid.x * 3u];
-  let cplx = U[wid.x * 3u + 1u] == 1u;
-  // 区間の和 (区間の終わりの値)
-  var g = vec2<f32>(0.0, 0.0);
-  for (var q = 0u; q < TP; q = q + 1u) {{
-    let ti = i * TP + q;
-    if (ti < T) {{ g = cmul(mur(1u, col, cplx), g) + ld(ti, col, cplx); }}
-  }}
-  Gr[i] = g.x;
-  Gi[i] = g.y;
-  workgroupBarrier();
-  // 包含的な並列スキャン: G[i] ← G[i] + μ^(R·TP·o) G[i − o]
-  for (var o = 1u; o < 256u; o = o * 2u) {{
-    var add = vec2<f32>(0.0, 0.0);
-    if (i >= o && TP * o <= T) {{ add = cmul(mur(TP * o, col, cplx), vec2<f32>(Gr[i - o], Gi[i - o])); }}
-    workgroupBarrier();
-    Gr[i] = Gr[i] + add.x;
-    Gi[i] = Gi[i] + add.y;
-    workgroupBarrier();
-  }}
-  // 各タイルの先頭: Cst[t] = μ^(Rt) z0 + (t の前までの和)
-  var q_acc = vec2<f32>(0.0, 0.0);
-  if (i > 0u) {{ q_acc = vec2<f32>(Gr[i - 1u], Gi[i - 1u]); }}
-  var z = vec2<f32>(Z0[col], 0.0);
-  if (cplx) {{ z.y = Z0[col + 1u]; }}
-  for (var q = 0u; q < TP; q = q + 1u) {{
-    let ti = i * TP + q;
-    if (ti < T) {{
-      let st = cmul(mur(ti, col, cplx), z) + q_acc;
-      Cst[ti * C + col] = st.x;
-      if (cplx) {{ Cst[ti * C + col + 1u] = st.y; }}
-      q_acc = cmul(mur(1u, col, cplx), q_acc) + ld(ti, col, cplx);
-    }}
-  }}
-}}
-"#
-    )
-}
-
-/// 修正: w[r] += μ^(r − t·R) Cst[t] (t = (r − 1) / R)、w[0] = z0。写す列は w[h − 1] = z0、それより前は 0 (後ろは済み)。
-fn scan_fix_src(s: u32, c: u32, r: u32, nu_all: u32) -> String {
+/// 繰り上がりと修正 (1 ワークグループ = 1 タイル)。
+/// 1. タイル t の先頭の状態 Cst = μ^{Rt} z0 + Σ_{q<t} μ^{R(t−1−q)} E[q] を、走査の単位ごとに 8 本のスレッドで足す
+///    (累乗は float64 で作った表 MUR[k] = μ^{R·k} だけを使う。float32 で掛け重ねない)。
+/// 2. タイルの行 r = tR + j (j = 1..R) を w[r] += μ^j Cst で直す。
+/// 3. タイル 0 は w[0] = z0 と、写す列の w[h − 1] = z0、それより前の 0 も書く (後ろは gemm_k が書いた)。
+fn scan_fix_src(s: u32, c: u32, r: u32, t: u32, n_scan: u32, n_units: u32) -> String {
     format!(
         r#"@group(0) @binding(0) var<storage, read_write> Wt: array<f32>;
-@group(0) @binding(1) var<storage, read> Cst: array<f32>;
+@group(0) @binding(1) var<storage, read> E: array<f32>;
 @group(0) @binding(2) var<storage, read> Z0: array<f32>;
 @group(0) @binding(3) var<storage, read> U: array<u32>;
 @group(0) @binding(4) var<storage, read> MU: array<f32>;
+@group(0) @binding(5) var<storage, read> MUR: array<f32>;
 const S: u32 = {s}u;
 const C: u32 = {c}u;
 const R: u32 = {r}u;
-const NA: u32 = {nu_all}u;
-@compute @workgroup_size(256)
-fn main(@builtin(global_invocation_id) g: vec3<u32>, @builtin(num_workgroups) nw: vec3<u32>) {{
-  let idx = g.x + g.y * nw.x * 256u;
-  let u = idx % NA;
-  let row = idx / NA;
-  if (row > S) {{ return; }}
-  let col = U[u * 3u];
-  let kind = U[u * 3u + 1u];
-  if (kind == 2u) {{
-    let h = U[u * 3u + 2u];
-    if (row + 1u == h) {{ Wt[row * C + col] = Z0[col]; }} else if (row < h) {{ Wt[row * C + col] = 0.0; }}
-    return;
-  }}
-  if (row == 0u) {{
-    Wt[col] = Z0[col];
-    if (kind == 1u) {{ Wt[col + 1u] = Z0[col + 1u]; }}
-    return;
-  }}
-  let tile = (row - 1u) / R;
-  let j = row - tile * R;
-  if (kind == 0u) {{
-    Wt[row * C + col] = fma(MU[j * C + col], Cst[tile * C + col], Wt[row * C + col]);
-  }} else {{
-    let pr = MU[j * C + col];
-    let pi = MU[j * C + col + 1u];
-    let cr = Cst[tile * C + col];
-    let ci = Cst[tile * C + col + 1u];
-    Wt[row * C + col] = Wt[row * C + col] + pr * cr - pi * ci;
-    Wt[row * C + col + 1u] = Wt[row * C + col + 1u] + pr * ci + pi * cr;
-  }}
+const T: u32 = {t}u;
+const NS: u32 = {n_scan}u;
+const NA: u32 = {n_units}u;
+var<workgroup> Cs: array<f32, {c}>;
+var<workgroup> Red: array<vec2<f32>, 256>;
+fn cmul(a: vec2<f32>, b: vec2<f32>) -> vec2<f32> {{
+  return vec2<f32>(a.x * b.x - a.y * b.y, a.x * b.y + a.y * b.x);
 }}
-"#
-    )
-}
-
-/// 次のフレームの z0 = w[S] · M。
-fn z0_next_src(s: u32, c: u32) -> String {
-    format!(
-        r#"@group(0) @binding(0) var<storage, read> Wt: array<f32>;
-@group(0) @binding(1) var<storage, read> MM: array<f32>;
-@group(0) @binding(2) var<storage, read_write> Z0: array<f32>;
-const S: u32 = {s}u;
-const C: u32 = {c}u;
-@compute @workgroup_size(64)
-fn main(@builtin(global_invocation_id) g: vec3<u32>) {{
-  let col = g.x;
-  if (col >= C) {{ return; }}
-  var acc = 0.0;
-  for (var i = 0u; i < C; i = i + 1u) {{
-    acc = fma(Wt[S * C + i], MM[i * C + col], acc);
+fn ld2(buf_e: bool, k: u32, col: u32, cplx: bool) -> vec2<f32> {{
+  if (buf_e) {{
+    if (cplx) {{ return vec2<f32>(E[k * C + col], E[k * C + col + 1u]); }}
+    return vec2<f32>(E[k * C + col], 0.0);
   }}
-  Z0[col] = acc;
+  if (cplx) {{ return vec2<f32>(MUR[k * C + col], MUR[k * C + col + 1u]); }}
+  return vec2<f32>(MUR[k * C + col], 0.0);
+}}
+@compute @workgroup_size(256)
+fn main(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) wid: vec3<u32>) {{
+  let tile = wid.x;
+  let i = lid.x;
+  let lane = i % 8u;
+  // 1. タイルの先頭の状態 (32 単位ずつ)
+  for (var u0 = 0u; u0 < NS; u0 = u0 + 32u) {{
+    let u = u0 + i / 8u;
+    var acc = vec2<f32>(0.0, 0.0);
+    var col = 0u;
+    var cplx = false;
+    if (u < NS) {{
+      col = U[u * 3u];
+      cplx = U[u * 3u + 1u] == 1u;
+      for (var q = lane; q < tile; q = q + 8u) {{ acc = acc + cmul(ld2(false, tile - 1u - q, col, cplx), ld2(true, q, col, cplx)); }}
+      if (lane == 0u) {{
+        var z = vec2<f32>(Z0[col], 0.0);
+        if (cplx) {{ z.y = Z0[col + 1u]; }}
+        acc = acc + cmul(ld2(false, tile, col, cplx), z);
+      }}
+    }}
+    Red[i] = acc;
+    workgroupBarrier();
+    if (lane < 4u) {{ Red[i] = Red[i] + Red[i + 4u]; }}
+    workgroupBarrier();
+    if (lane < 2u) {{ Red[i] = Red[i] + Red[i + 2u]; }}
+    workgroupBarrier();
+    if (lane == 0u && u < NS) {{
+      let v = Red[i] + Red[i + 1u];
+      Cs[col] = v.x;
+      if (cplx) {{ Cs[col + 1u] = v.y; }}
+    }}
+    workgroupBarrier();
+  }}
+  // 2. 修正
+  for (var e = i; e < R * NS; e = e + 256u) {{
+    let u = e % NS;
+    let j = e / NS + 1u;
+    let row = tile * R + j;
+    if (row <= S) {{
+      let col = U[u * 3u];
+      if (U[u * 3u + 1u] == 0u) {{
+        Wt[row * C + col] = fma(MU[j * C + col], Cs[col], Wt[row * C + col]);
+      }} else {{
+        let pr = MU[j * C + col];
+        let pi = MU[j * C + col + 1u];
+        let cr = Cs[col];
+        let ci = Cs[col + 1u];
+        Wt[row * C + col] = Wt[row * C + col] + pr * cr - pi * ci;
+        Wt[row * C + col + 1u] = Wt[row * C + col + 1u] + pr * ci + pi * cr;
+      }}
+    }}
+  }}
+  // 3. 先頭の行と写す列の頭
+  if (tile == 0u) {{
+    for (var u = i; u < NA; u = u + 256u) {{
+      let col = U[u * 3u];
+      let kind = U[u * 3u + 1u];
+      if (kind == 2u) {{
+        let h = U[u * 3u + 2u];
+        for (var row = 0u; row < h; row = row + 1u) {{
+          var v = 0.0;
+          if (row + 1u == h) {{ v = Z0[col]; }}
+          Wt[row * C + col] = v;
+        }}
+      }} else {{
+        Wt[col] = Z0[col];
+        if (kind == 1u) {{ Wt[col + 1u] = Z0[col + 1u]; }}
+      }}
+    }}
+  }}
 }}
 "#
     )

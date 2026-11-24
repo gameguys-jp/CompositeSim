@@ -384,8 +384,8 @@ def cmd_runtime(args: argparse.Namespace) -> None:
     from .runtime.chain import ChainRuntime, HostSource, Ref1Source, summarize
     from .scenario import l0_frames
 
-    if not torch.cuda.is_available():
-        raise SystemExit("CUDA が必要です")
+    if not args.native and not torch.cuda.is_available():
+        raise SystemExit("CUDA が必要です (本番のランタイムは --native)")
     timing = TIMINGS[args.timing]()
     ch_kw = _parse_overrides(args.ch, ChannelConfig)
     rx_kw = _parse_overrides(args.rx, ReceiverConfig)
@@ -406,18 +406,25 @@ def cmd_runtime(args: argparse.Namespace) -> None:
         if passes == 0:
             passes, est = Ref1Gpu.choose_passes(model, n, codes, budget=args.budget, start=vt.frame_offset(0) + LATENCY)
             print("固定点の回数の自動選択: " + ", ".join(f"{i + 1} 回 {e:.1e}" for i, e in enumerate(est)) + f" → {passes} 回")
-        source = Ref1Source(Ref1Gpu(model, n, codes, start=vt.frame_offset(0) + LATENCY, passes=passes))
         fs = 1.0 / T
+        if args.native:
+            source = Ref1Gpu(model, n, codes, start=vt.frame_offset(0) + LATENCY, passes=passes, device="cpu")
+        else:
+            source = Ref1Source(Ref1Gpu(model, n, codes, start=vt.frame_offset(0) + LATENCY, passes=passes))
         cfg = ReceiverConfig.for_timing(vt, width=args.out_width, picture=model.gen.picture_window(fsc), **rx_kw)
         print(f"信号源: Ref-1 GPU (格子 {args.grid}、固定点 {passes} 回)")
     else:
         img = _make_input(args, timing.height, IdealEncoder(timing).picture_width)
         n = timing.samples_per_frame
         print("L0 のフレームを用意中…")
-        source = HostSource(list(l0_frames(timing, img, args.frames)), n)
+        frames = list(l0_frames(timing, img, args.frames))
+        source = np.stack(frames).astype(np.float32) if args.native else HostSource(frames, n)
         fs = timing.fs
         cfg = ReceiverConfig.for_timing(timing, width=args.out_width, **rx_kw)
         print("信号源: L0 (CPU で作って転送)")
+    if args.native:
+        _runtime_native(args, source, fs, n, ChannelConfig(**ch_kw), cfg, timing.lines_per_frame % 2 == 1, t0)
+        return
     rt = ChainRuntime(source, fs, n, ChannelConfig(**ch_kw), cfg)
     print(f"準備 {time.perf_counter() - t0:.1f} s。{args.frames} フレームを回します (CUDA Graph: {'なし' if args.no_graph else 'あり'})")
     for i in range(args.frames):
@@ -437,6 +444,54 @@ def cmd_runtime(args: argparse.Namespace) -> None:
     rgb = rt.rgb().clamp(0, 1).cpu().numpy()
     save_image(rgb[0::2], outdir / "display_even.png", scale=args.scale)
     if timing.lines_per_frame % 2:
+        save_image(rgb, outdir / "display.png", scale=args.scale)
+    print(f"出力: {outdir.resolve()}")
+
+
+def _runtime_native(args, source, fs: float, n: int, channel, cfg, interlaced: bool, t0: float) -> None:
+    """本番のランタイム (Rust + wgpu、`native/runtime`) で鎖を回す。source は `Ref1Gpu` (device="cpu") か L0 のフレーム (frames, n)。"""
+    from .runtime import native_rt
+    from .runtime.export import export_chain
+
+    outdir = Path(args.out)
+    bundle = outdir / "bundle"
+    host = isinstance(source, np.ndarray)
+    d = export_chain(bundle, fs, n, channel=channel, receiver=cfg, ref1=None if host else source)
+    shape = (d["rx"]["H2"], d["rx"]["W"])
+    print(f"バンドル {bundle.resolve()} (準備 {time.perf_counter() - t0:.1f} s)")
+    # カーネルごとの時間 (同期で回し、最後のフレームを測る)
+    _, info, _, _ = native_rt.chain_run(bundle, min(args.frames, 8), shape, source[:8] if host else None, backend=args.backend)
+    g1, g2 = sum(info["g1"]["us"]), sum(info["g2"]["us"])
+    print(f"GPU: {info['gpu']}")
+    print(f"  G1 (信号源 + 伝送路 + 受像機の段 1): {g1 / 1e3:.2f} ms ({len(info['g1']['us'])} 起動)")
+    print(f"  G2 (受像機の段 2 + 表示):            {g2 / 1e3:.2f} ms ({len(info['g2']['us'])} 起動)")
+    w = dict(zip(info["wall_labels"], info["wall_us"]))
+    print(f"同期 (step) の 1 フレーム: 計 {w['total'] / 1e3:.2f} ms (CPU: 記録 {(w['encode1'] + w['encode2']) / 1e3:.2f} ms、"
+          f"遅いパス {w['slowpath'] / 1e3:.2f} ms、表 {w['tables'] / 1e3:.2f} ms)")  # fmt: skip
+    # パイプライン (submit): エミュレータの 1 フレームの間に GPU が進む。CPU が止まる時間を測る
+    nc = native_rt.NativeChain(bundle, backend=args.backend)
+    block, parts = [], []
+    keys = ("wait1_us", "slow_us", "tables_us", "encode1_us", "total_us")
+    for i in range(args.frames):
+        time.sleep(args.emu_ms / 1e3)
+        tc = time.perf_counter()
+        nc.submit(source[i] if host else None)
+        block.append(time.perf_counter() - tc)
+        inf = nc.info()
+        parts.append([inf[k] for k in keys])
+    nc.flush()
+    inf = nc.info()
+    med = float(np.median(block[2:] or block)) * 1e3
+    pm = np.median(parts[2:] or parts, axis=0) / 1e3
+    print(f"パイプライン (submit、エミュレータの時間 {args.emu_ms:.0f} ms) の 1 フレームで CPU が止まる時間: {med:.2f} ms (中央値)")
+    print(f"  内訳: 読み戻しの待ち {pm[0]:.2f} ms、遅いパス {pm[1]:.2f} ms、表 {pm[2]:.2f} ms、記録 + 送信 {pm[3]:.2f} ms (Rust の内側の計 {pm[4]:.2f} ms)")
+    if inf["late"]:
+        print(f"  注意: 段 2 が遅いパスより先を読んだブロックが {inf['late']} 回 (lag を増やす)")
+    outdir.mkdir(parents=True, exist_ok=True)
+    rgb = nc.rgba()[..., :3].astype(np.float64) / 255.0
+    nc.close()
+    save_image(rgb[0::2], outdir / "display_even.png", scale=args.scale)
+    if interlaced:
         save_image(rgb, outdir / "display.png", scale=args.scale)
     print(f"出力: {outdir.resolve()}")
 
@@ -537,6 +592,9 @@ def main() -> None:
     ru.add_argument("--ch", action="append", metavar="KEY=VALUE", help="伝送路の設定 (ChannelConfig)")
     ru.add_argument("--rx", action="append", metavar="KEY=VALUE", help="受像機の設定 (ReceiverConfig)")
     ru.add_argument("--no-graph", action="store_true", help="CUDA Graph を使わない")
+    ru.add_argument("--native", action="store_true", help="本番のランタイム (Rust + wgpu、native/runtime) で回す")
+    ru.add_argument("--backend", default="", help="--native の GPU の API (vulkan | dx12 | 空なら既定)")
+    ru.add_argument("--emu-ms", type=float, default=8.0, help="--native のパイプラインの計測で、エミュレータが 1 フレームに使う時間 (ms)")
     ru.add_argument("--scale", type=int, default=1)
     ru.add_argument("--out", default="out/runtime")
     ru.set_defaults(func=cmd_runtime)

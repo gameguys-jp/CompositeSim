@@ -116,6 +116,32 @@ impl Gpu {
         Ok(out)
     }
 
+    /// CPU に読み戻す用のバッファ (MAP_READ)。`Program::copy` で書いて `map_into` で読む。
+    pub fn readback(&self, label: &str, bytes: u64) -> wgpu::Buffer {
+        self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(label),
+            size: bytes.max(4).next_multiple_of(4),
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        })
+    }
+
+    /// 読み戻し用のバッファ (複数可) を写像する (GPU の完了を待つ)。読んだら `unmap` すること。
+    pub fn map_wait(&self, bufs: &[&wgpu::Buffer]) -> Res<()> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        for buf in bufs {
+            let tx = tx.clone();
+            buf.map_async(wgpu::MapMode::Read, .., move |r| {
+                let _ = tx.send(r);
+            });
+        }
+        self.wait()?;
+        for _ in 0..bufs.len() {
+            rx.recv().map_err(|e| e.to_string())?.map_err(|e| format!("map: {e}"))?;
+        }
+        Ok(())
+    }
+
     pub fn wait(&self) -> Res<()> {
         self.device
             .poll(wgpu::PollType::Wait { submission_index: None, timeout: None })
@@ -169,10 +195,21 @@ pub enum Op {
     Copy { src: wgpu::Buffer, src_off: u64, dst: wgpu::Buffer, dst_off: u64, bytes: u64 },
 }
 
+/// 後回しにするコピー (u32 の語単位)。フレームの終わりに履歴を前へ写すもの。
+pub struct Deferred {
+    pub src: wgpu::Buffer,
+    pub src_off: u32,
+    pub dst: wgpu::Buffer,
+    pub dst_off: u32,
+    pub count: u32,
+}
+
 /// 操作の並び。`encode` で 1 つのコマンドバッファに書く。
+/// 履歴のコピーは `defer` でためておき、`finish` で最後に 1 本のカーネルにまとめる (読むものが全部済んだ後に写す)。
 #[derive(Default)]
 pub struct Program {
     pub ops: Vec<Op>,
+    pub deferred: Vec<Deferred>,
 }
 
 impl Program {
@@ -191,10 +228,59 @@ impl Program {
 
     pub fn append(&mut self, other: Program) {
         self.ops.extend(other.ops);
+        self.deferred.extend(other.deferred);
+    }
+
+    /// 最後に写す (src と dst の範囲は重ならないこと。同じバッファでもよい)。
+    pub fn defer(&mut self, src: &wgpu::Buffer, src_off: u32, dst: &wgpu::Buffer, dst_off: u32, count: u32) {
+        if count > 0 {
+            self.deferred.push(Deferred { src: src.clone(), src_off, dst: dst.clone(), dst_off, count });
+        }
+    }
+
+    /// ためたコピーを 1 本のカーネルにして最後に足す。
+    pub fn finish(&mut self, gpu: &Gpu, pipes: &mut Pipelines) -> Res<()> {
+        if self.deferred.is_empty() {
+            return Ok(());
+        }
+        let d = std::mem::take(&mut self.deferred);
+        let mut bufs: Vec<wgpu::Buffer> = Vec::new();
+        let mut idx = |b: &wgpu::Buffer| match bufs.iter().position(|x| x == b) {
+            Some(i) => i,
+            None => {
+                bufs.push(b.clone());
+                bufs.len() - 1
+            }
+        };
+        let mut body = String::new();
+        let mut start = 0u32;
+        for (q, c) in d.iter().enumerate() {
+            let (si, di) = (idx(&c.src), idx(&c.dst));
+            let end = start + c.count;
+            body += &format!(
+                "  {}if (g < {end}u) {{ X{di}[{}u + (g - {start}u)] = X{si}[{}u + (g - {start}u)]; }}\n",
+                if q > 0 { "else " } else { "" },
+                c.dst_off,
+                c.src_off
+            );
+            start = end;
+        }
+        let mut src = String::new();
+        for i in 0..bufs.len() {
+            src += &format!("@group(0) @binding({i}) var<storage, read_write> X{i}: array<u32>;\n");
+        }
+        src += &format!(
+            "@compute @workgroup_size(256)\nfn main(@builtin(global_invocation_id) gid: vec3<u32>) {{\n  let g = gid.x;\n  if (g >= {start}u) {{ return; }}\n{body}}}\n"
+        );
+        let p = pipes.get(gpu, "history", &src)?;
+        let refs: Vec<&wgpu::Buffer> = bufs.iter().collect();
+        self.dispatch(gpu, "history", &p, &refs, [start.div_ceil(256), 1, 1]);
+        Ok(())
     }
 
     /// 起動を 1 つの計算パスにまとめて書く (コピーの前後でパスを分ける)。
     pub fn encode(&self, enc: &mut wgpu::CommandEncoder) {
+        assert!(self.deferred.is_empty(), "Program::finish を呼んでいません");
         let mut i = 0;
         while i < self.ops.len() {
             match &self.ops[i] {

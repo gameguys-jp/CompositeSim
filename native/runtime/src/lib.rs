@@ -8,8 +8,11 @@
 //! C ABI (`csrt_*`) は Python (ctypes) の試験と、エミュレータへの組み込みに使う。
 
 pub mod bundle;
+pub mod chain;
+pub mod channel;
 pub mod gpu;
 pub mod linear;
+pub mod receiver;
 pub mod ref1;
 
 use std::ffi::{c_char, CStr};
@@ -78,7 +81,8 @@ fn linear_run(dir: &str, name: &str, backend: &str, checked: bool, frames: usize
     let outbuf = gpu.storage("out", 4 * (n * p) as u64);
     let mut pipes = Pipelines::default();
     let mut prog = blk.program(&gpu, &mut pipes, &inbuf, hin, &outbuf, 0, None)?;
-    copy_within(&mut prog, &gpu, &mut pipes, &inbuf, (n * ns) as u32, 0, hin * ns as u32)?;
+    copy_within(&mut prog, &inbuf, (n * ns) as u32, 0, hin * ns as u32)?;
+    prog.finish(&gpu, &mut pipes)?;
     let prof = Profiler::new(&gpu, 64).ok();
     let mut times = Vec::new();
     for f in 0..frames {
@@ -124,8 +128,10 @@ fn ref1_run(dir: &str, backend: &str, checked: bool, frames: usize, output: &mut
         return Err("出力の大きさが違います".into());
     }
     let mut pipes = Pipelines::default();
-    let p_first = r.program(&gpu, &mut pipes, true)?;
-    let p_next = r.program(&gpu, &mut pipes, false)?;
+    let mut p_first = r.program(&gpu, &mut pipes, true)?;
+    let mut p_next = r.program(&gpu, &mut pipes, false)?;
+    p_first.finish(&gpu, &mut pipes)?;
+    p_next.finish(&gpu, &mut pipes)?;
     let prof = Profiler::new(&gpu, 256).ok();
     let mut times = Vec::new();
     let mut wall = Vec::new();
@@ -165,4 +171,228 @@ pub unsafe extern "C" fn csrt_ref1_run(dir: *const c_char, backend: *const c_cha
             1
         }
     }
+}
+
+/// 鎖 (`export.export_chain` / `export.export_receiver` のバンドル) を frames ブロック回す (検証とベンチマーク用)。
+/// input: ホストの信号源なら (frames, n)。disp: 最後の表示 (2H, W, 3)。
+/// rows / idx があれば、描いた行を描いた順に (max_rows, W, 3) / (max_rows,) で返す。
+#[allow(clippy::too_many_arguments)]
+fn chain_run(dir: &str, backend: &str, checked: bool, frames: usize, input: Option<&[f32]>, disp: &mut [f32], mut rows: Option<&mut [f32]>,
+             mut idx: Option<&mut [i32]>) -> Res<String> {
+    let mut c = chain::Chain::load(Path::new(dir), backend, checked)?;
+    let n = c.n() as usize;
+    let (h2, w) = c.rx.shape();
+    let nd = (h2 * w * 3) as usize;
+    let nr = (w * 3) as usize;
+    if input.is_some_and(|x| x.len() != frames * n) || input.is_some() != c.host_source() || disp.len() != nd {
+        return Err("入出力の大きさが違います".into());
+    }
+    let collect = rows.is_some();
+    let frame = |f: usize| input.map(|x| &x[f * n..(f + 1) * n]);
+    let mut tm: Vec<chain::StepTiming> = Vec::new();
+    let (mut t1, mut t2) = (Vec::new(), Vec::new());
+    let mut n_rows = 0usize;
+    for f in 0..frames {
+        if f + 1 == frames && f > 0 && !collect {
+            (t1, t2) = c.profile(frame(f))?;
+        } else {
+            c.step(frame(f), true, collect)?;
+            if f > 0 {
+                tm.push(c.timing);
+            }
+        }
+        if let (Some(r), Some(ix)) = (rows.as_deref_mut(), idx.as_deref_mut()) {
+            let m = c.rx.n_draw as usize;
+            if (n_rows + m) * nr > r.len() || n_rows + m > ix.len() {
+                return Err("描いた行が出力に入りません".into());
+            }
+            if m > 0 {
+                let d: Vec<f32> = c.gpu.read(&c.rx.rows, 0, m * nr)?;
+                r[n_rows * nr..(n_rows + m) * nr].copy_from_slice(&d);
+            }
+            for (q, &v) in c.rx.draw_rows.iter().enumerate() {
+                ix[n_rows + q] = v as i32;
+            }
+            n_rows += m;
+        }
+    }
+    c.read_yuv(disp)?;
+    let med = |g: fn(&chain::StepTiming) -> f64| {
+        let mut v: Vec<f64> = tm.iter().map(g).collect();
+        v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        if v.is_empty() { 0.0 } else { v[v.len() / 2] }
+    };
+    let wall = [
+        med(|t| t.encode1),
+        med(|t| t.wait1),
+        med(|t| t.slow),
+        med(|t| t.tables),
+        med(|t| t.encode2),
+        med(|t| t.total),
+    ];
+    let ws: Vec<String> = wall.iter().map(|v| format!("{v:.1}")).collect();
+    let labels = "[\"encode1\", \"wait1\", \"slowpath\", \"tables\", \"encode2\", \"total\"]";
+    Ok(format!(
+        "{{\"gpu\": \"{}\", \"late\": {}, \"lines\": {}, \"n_rows\": {n_rows}, \"g1\": {}, \"g2\": {}, \"wall_us\": [{}], \"wall_labels\": {labels}}}",
+        c.gpu.info.replace('"', "'"),
+        c.rx.late,
+        c.rx.lines,
+        json_times(&t1),
+        json_times(&t2),
+        ws.join(", ")
+    ))
+}
+
+/// # Safety
+/// ポインタは Python 側が確保した十分な大きさの配列。input (ホストの信号源でなければ) と rows / idx は null でもよい。
+#[no_mangle]
+pub unsafe extern "C" fn csrt_chain_run(dir: *const c_char, backend: *const c_char, checked: i32, frames: usize, input: *const f32,
+                                        n_in: usize, disp: *mut f32, n_disp: usize, rows: *mut f32, idx: *mut i32, max_rows: usize,
+                                        row_len: usize, info: *mut c_char, info_len: usize) -> i32 {
+    let inp = if input.is_null() { None } else { Some(std::slice::from_raw_parts(input, n_in)) };
+    let d = std::slice::from_raw_parts_mut(disp, n_disp);
+    let (r, ix) = if rows.is_null() || idx.is_null() {
+        (None, None)
+    } else {
+        (Some(std::slice::from_raw_parts_mut(rows, max_rows * row_len)), Some(std::slice::from_raw_parts_mut(idx, max_rows)))
+    };
+    match guard(|| chain_run(&cstr(dir), &cstr(backend), checked != 0, frames, inp, d, r, ix)) {
+        Ok(s) => {
+            put(info, info_len, &s);
+            0
+        }
+        Err(e) => {
+            put(info, info_len, &e);
+            1
+        }
+    }
+}
+
+// ---- エミュレータ向けの C ABI (鎖を作って、1 フレームずつ回す) ----
+
+fn status(r: Res<()>, err: *mut c_char, err_len: usize) -> i32 {
+    match r {
+        Ok(()) => 0,
+        Err(e) => {
+            put(err, err_len, &e);
+            1
+        }
+    }
+}
+
+/// 鎖をバンドル (`export.export_chain`) から作る。失敗したら null を返し、err にわけを書く。
+///
+/// # Safety
+/// dir / backend は NUL 終端の文字列、err は err_len バイトの領域。
+#[no_mangle]
+pub unsafe extern "C" fn csrt_chain_new(dir: *const c_char, backend: *const c_char, err: *mut c_char, err_len: usize) -> *mut chain::Chain {
+    match guard(|| chain::Chain::load(Path::new(&cstr(dir)), &cstr(backend), false)) {
+        Ok(c) => Box::into_raw(Box::new(c)),
+        Err(e) => {
+            put(err, err_len, &e);
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// # Safety
+/// c は `csrt_chain_new` が返したもの (null でもよい)。
+#[no_mangle]
+pub unsafe extern "C" fn csrt_chain_free(c: *mut chain::Chain) {
+    if !c.is_null() {
+        drop(Box::from_raw(c));
+    }
+}
+
+/// 大きさ: out[0..4] = [ブロック長 n (サンプル), 表示の行 2H, 表示の幅 W, ホストの信号源なら 1]。
+///
+/// # Safety
+/// c は有効な鎖、out は 4 個の u32。
+#[no_mangle]
+pub unsafe extern "C" fn csrt_chain_size(c: *const chain::Chain, out: *mut u32) {
+    let c = &*c;
+    let (h2, w) = c.rx.shape();
+    std::slice::from_raw_parts_mut(out, 4).copy_from_slice(&[c.n(), h2, w, c.host_source() as u32]);
+}
+
+/// 1 フレーム進める (G2 は待たずに戻る)。input はホストの信号源のときだけ (n 個、それ以外は null)。
+///
+/// # Safety
+/// c は有効な鎖、input は n_in 個の f32 (または null)、err は err_len バイト。
+#[no_mangle]
+pub unsafe extern "C" fn csrt_chain_step(c: *mut chain::Chain, input: *const f32, n_in: usize, err: *mut c_char, err_len: usize) -> i32 {
+    let c = &mut *c;
+    let inp = if input.is_null() { None } else { Some(std::slice::from_raw_parts(input, n_in)) };
+    status(guard(|| c.step(inp, false, false)), err, err_len)
+}
+
+/// パイプライン化した 1 フレーム (前のフレームの遅いパスと G2、このフレームの G1 を 1 回で送り、待たずに戻る)。
+/// 表示は 1 フレーム遅れる。input は `csrt_chain_step` と同じ。
+///
+/// # Safety
+/// c は有効な鎖、input は n_in 個の f32 (または null)、err は err_len バイト。
+#[no_mangle]
+pub unsafe extern "C" fn csrt_chain_submit(c: *mut chain::Chain, input: *const f32, n_in: usize, err: *mut c_char, err_len: usize) -> i32 {
+    let c = &mut *c;
+    let inp = if input.is_null() { None } else { Some(std::slice::from_raw_parts(input, n_in)) };
+    status(guard(|| c.submit(inp)), err, err_len)
+}
+
+/// パイプラインに残ったフレームを済ませる (表示が最後に渡したフレームまで進む)。
+///
+/// # Safety
+/// c は有効な鎖、err は err_len バイト。
+#[no_mangle]
+pub unsafe extern "C" fn csrt_chain_flush(c: *mut chain::Chain, err: *mut c_char, err_len: usize) -> i32 {
+    let c = &mut *c;
+    status(guard(|| c.flush()), err, err_len)
+}
+
+/// 表示を RGBA8 で読む (2H·W 個の u32、R が下位のバイト)。GPU の完了を待つ。
+///
+/// # Safety
+/// c は有効な鎖、out は n_out 個の u32。
+#[no_mangle]
+pub unsafe extern "C" fn csrt_chain_read_rgba(c: *const chain::Chain, out: *mut u32, n_out: usize, err: *mut c_char, err_len: usize) -> i32 {
+    let c = &*c;
+    let o = std::slice::from_raw_parts_mut(out, n_out);
+    status(guard(|| if o.len() == (c.rx.shape().0 * c.rx.shape().1) as usize { c.read_rgba(o) } else { Err("出力の大きさが違います".into()) }), err, err_len)
+}
+
+/// 表示を YUV (IRE、(2H, W, 3) の f32) で読む。GPU の完了を待つ。
+///
+/// # Safety
+/// c は有効な鎖、out は n_out 個の f32。
+#[no_mangle]
+pub unsafe extern "C" fn csrt_chain_read_yuv(c: *const chain::Chain, out: *mut f32, n_out: usize, err: *mut c_char, err_len: usize) -> i32 {
+    let c = &*c;
+    let o = std::slice::from_raw_parts_mut(out, n_out);
+    status(guard(|| if o.len() == (c.rx.shape().0 * c.rx.shape().1 * 3) as usize { c.read_yuv(o) } else { Err("出力の大きさが違います".into()) }), err, err_len)
+}
+
+/// 状態と最後のフレームの時間 (JSON)。
+///
+/// # Safety
+/// c は有効な鎖、info は info_len バイト。
+#[no_mangle]
+pub unsafe extern "C" fn csrt_chain_info(c: *const chain::Chain, info: *mut c_char, info_len: usize) {
+    let c = &*c;
+    let t = c.timing;
+    put(
+        info,
+        info_len,
+        &format!(
+            "{{\"gpu\": \"{}\", \"frames\": {}, \"late\": {}, \"lines\": {}, \"encode1_us\": {:.1}, \"wait1_us\": {:.1}, \"slow_us\": {:.1}, \"tables_us\": {:.1}, \"encode2_us\": {:.1}, \"total_us\": {:.1}}}",
+            c.gpu.info.replace('"', "'"),
+            c.frames,
+            c.rx.late,
+            c.rx.lines,
+            t.encode1,
+            t.wait1,
+            t.slow,
+            t.tables,
+            t.encode2,
+            t.total,
+        ),
+    );
 }

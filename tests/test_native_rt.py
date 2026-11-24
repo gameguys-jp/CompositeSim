@@ -168,3 +168,127 @@ def test_ref1_native_matches_cuda(ref1_bundle):
     g = Ref1Gpu(model, n, codes, start=start, passes=2)
     yc = np.stack([g.step().double().cpu().numpy() for _ in range(3)])
     assert np.abs(y - yc).max() / np.ptp(y_ref) < 3e-6
+
+
+# ---- 受像機・伝送路・鎖 ----
+
+
+def _bars_l0(frames: int):
+    from compositesim.encoder_ideal import IdealEncoder
+    from compositesim.patterns import color_bars
+    from compositesim.timing import ntsc_240p
+
+    tm = ntsc_240p()
+    enc = IdealEncoder(tm)
+    img = color_bars(640, tm.height)
+    return tm, np.stack([enc.encode(img, frame_index=f) for f in range(frames)]).astype(np.float32)
+
+
+def _fields_rows(fields):
+    return np.concatenate([f.rows for f in fields]), np.concatenate([f.yuv.transpose(1, 2, 0) for f in fields])
+
+
+def _check_rows(rows, idx, r_rows, r_yuv, tol=(1e-3, 2e-4, 2e-4), slope_px: float = 0.0):
+    """描いた順の行 (本番) と、参照のフィールドの行を、共通の長さで比べる (IRE)。
+
+    slope_px: 横の傾き (IRE/画素) に比例して許す量 (画素)。float32 の時刻・フィルタの誤差は急な段差で傾き倍に見える。
+    """
+    k = min(len(r_rows), len(idx))
+    assert k >= 400
+    assert np.array_equal(r_rows[:k], idx[:k])
+    ref = r_yuv[:k]
+    lim = np.asarray(tol)[None, None, :] + slope_px * np.abs(np.gradient(ref, axis=1))
+    over = np.abs(rows[:k] - ref) / lim
+    assert over.max() < 1.0, (np.abs(rows[:k] - ref).max(axis=(0, 1)), over.max(axis=(0, 1)))
+
+
+@pytest.mark.parametrize("yc", ["comb", "trap"])
+def test_receiver_native_matches_numpy(tmp_path, yc):
+    """受像機 (段 1、Rust の遅いパス、段 2、表示) を NumPy 版の Receiver と描いた行で比べる。"""
+    from compositesim.receiver import Receiver, ReceiverConfig
+    from compositesim.runtime.export import export_receiver
+
+    tm, xs = _bars_l0(3)
+    cfg = ReceiverConfig.for_timing(tm, width=640, yc=yc)
+    d = export_receiver(tmp_path, tm.fs, cfg, xs.shape[1])
+    _, info, rows, idx = native_rt.chain_run(tmp_path, len(xs), (d["H2"], d["W"]), xs, max_rows=2000)
+    assert info["late"] == 0
+    ref = Receiver(tm.fs, cfg)
+    _check_rows(rows, idx, *_fields_rows([f for x in xs for f in ref.feed(x.astype(np.float64))]))
+
+
+def test_channel_native_matches_numpy(tmp_path):
+    """伝送路 (ケーブルの反射、クロストーク、ハム) → 受像機を、NumPy 版の Channel + Receiver と比べる。"""
+    from compositesim.channel import Channel, ChannelConfig
+    from compositesim.receiver import Receiver, ReceiverConfig
+    from compositesim.runtime.export import export_chain
+
+    tm, xs = _bars_l0(3)
+    ccfg = ChannelConfig(length=150, r_source=37.5, r_load=150, crosstalk=0.5, hum_v=0.03, hum_freq=50, hum_harmonics=(0.3,), hum_phase=0.7)
+    rcfg = ReceiverConfig.for_timing(tm, width=640, yc="comb")
+    d = export_chain(tmp_path, tm.fs, xs.shape[1], channel=ccfg, receiver=rcfg)
+    _, info, rows, idx = native_rt.chain_run(tmp_path, len(xs), (d["rx"]["H2"], d["rx"]["W"]), xs, max_rows=2000)
+    assert info["late"] == 0
+    ch, ref = Channel(tm.fs, ccfg), Receiver(tm.fs, rcfg)
+    # 反射で段差が急になる (画面の右端で 70 IRE/画素)。CUDA 版も NumPy 版から同じ程度ずれる
+    _check_rows(rows, idx, *_fields_rows([f for x in xs for f in ref.feed(ch.process(x.astype(np.float64)))]), slope_px=2e-5)
+
+
+@pytest.mark.skipif(not torch_cuda(), reason="CUDA がない")
+def test_channel_noise_matches_cuda(tmp_path):
+    """雑音は Triton の tl.randn と同じ Philox の列にしてあるので、CUDA 版の鎖とそのまま一致する。"""
+    from compositesim.channel import ChannelConfig
+    from compositesim.receiver import ReceiverConfig
+    from compositesim.runtime.chain import ChainRuntime, HostSource
+    from compositesim.runtime.export import export_chain
+
+    tm, xs = _bars_l0(3)
+    ccfg = ChannelConfig(noise_rms=0.01, seed=3)
+    rcfg = ReceiverConfig.for_timing(tm, width=640, yc="comb")
+    n = xs.shape[1]
+    d = export_chain(tmp_path, tm.fs, n, channel=ccfg, receiver=rcfg)
+    _, info, rows, idx = native_rt.chain_run(tmp_path, len(xs), (d["rx"]["H2"], d["rx"]["W"]), xs, max_rows=2000)
+    rt = ChainRuntime(HostSource(list(xs), n), tm.fs, n, channel=ccfg, receiver=rcfg, collect=True)
+    _check_rows(rows, idx, *_fields_rows([f for _ in xs for f in rt.step()]))
+
+
+@pytest.mark.skipif(not torch_cuda(), reason="CUDA がない")
+def test_ref1_chain_native_matches_cuda(ref1_bundle, tmp_path):
+    """Ref-1 の回路 → 伝送路 → 受像機の鎖全体を、CUDA 版の ChainRuntime (Ref1Source) と比べる。"""
+    from compositesim.receiver import ReceiverConfig
+    from compositesim.runtime.chain import ChainRuntime, Ref1Source
+    from compositesim.runtime.export import export_chain
+    from compositesim.runtime.ref1_gpu import LATENCY, Ref1Gpu
+
+    model, codes = ref1_bundle[:2]
+    fsc = 1.0 / (8 * model.T)
+    vt = model.gen.video_timing(fsc)
+    n, start, fs = vt.samples_per_frame, vt.frame_offset(0) + LATENCY, 1.0 / model.T
+    rcfg = ReceiverConfig.for_timing(vt, width=640, picture=model.gen.picture_window(fsc), yc="comb")
+    d = export_chain(tmp_path, fs, n, receiver=rcfg, ref1=Ref1Gpu(model, n, codes, start=start, passes=2, device="cpu"))
+    _, info, rows, idx = native_rt.chain_run(tmp_path, 3, (d["rx"]["H2"], d["rx"]["W"]), max_rows=2000)
+    assert info["late"] == 0
+    rt = ChainRuntime(Ref1Source(Ref1Gpu(model, n, codes, start=start, passes=2)), fs, n, receiver=rcfg, collect=True)
+    _check_rows(rows, idx, *_fields_rows([f for _ in range(3) for f in rt.step()]))
+
+
+def test_native_chain_api(tmp_path):
+    """エミュレータ向けの C ABI: パイプライン (submit + flush) の表示が、同期 (step) と同じになる。"""
+    from compositesim.receiver import ReceiverConfig
+    from compositesim.runtime.export import export_receiver
+
+    tm, xs = _bars_l0(3)
+    export_receiver(tmp_path, tm.fs, ReceiverConfig.for_timing(tm, width=640, yc="comb"), xs.shape[1])
+    a, b = native_rt.NativeChain(tmp_path), native_rt.NativeChain(tmp_path)
+    assert (a.n, a.H2, a.W, a.host_source) == (xs.shape[1], 2 * tm.height, 640, True)
+    for x in xs:
+        a.step(x)
+        b.submit(x)
+    b.flush()
+    ya, yb = a.yuv(), b.yuv()
+    assert np.abs(ya).max() > 50 and np.array_equal(ya, yb)
+    rgba = a.rgba()
+    assert rgba.shape == (2 * tm.height, 640, 4) and (rgba[..., 3] == 255).all()
+    assert a.info()["late"] == 0
+    a.close()
+    b.close()

@@ -10,8 +10,9 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 コンポジットビデオ信号 (NTSC-J) を生成するゲーム機風の映像回路をシミュレーションする。色副搬送波の発振、タイミング生成、色差変調、Y/C/Sync の合成、出力段まで、すべてを **回路として定義** する。最終用途はエミュレータに組み込む実時間処理で、アナログビデオのグリッチ表現まで再現するのが理想。
 
-- 現状 (2026-11-24): Phase 6 (実時間ランタイム) まで実装し、高速化した。GPU 時間は受像側 0.8 ms、Ref-1 の生成側を含めて
-  2.2 ms / フィールドで、目標 (1〜2 ms) の上端 (`docs/PLAN.md` §4.2・§9)。次は Phase 7 (エミュレータ組み込み API、本番は Rust + wgpu)。
+- 現状 (2026-11-24): Phase 6 (実時間ランタイム、PyTorch / Triton のプロトタイプ) の後、本番のランタイム (Rust + wgpu、`native/runtime`) で
+  鎖全体を動かした。GPU は Ref-1 込みで 1.5 ms / フィールド、パイプライン化した C ABI で CPU が止まるのは 0.8 ms (`docs/PLAN.md` §4.2・§4.3・§9)。
+  次は Phase 7 の残り (エミュレータ側の組み込み、Ref-2 / Ref-3 など)。
 - 決定事項、根拠、ロードマップ、進捗は `docs/PLAN.md` にある。設計判断を変えたときは `docs/PLAN.md` も更新する。
 
 ## コマンド
@@ -23,6 +24,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   - Ref-1 のテスト (`test_ref1.py`) は変調器の表を `out/cache` に保存して使い回す。表がなければ作成に 5 分ほどかかる。
   - ngspice との比較を除く: `python -m pytest -q -m "not ngspice"` (ngspice が見つからなければ自動でスキップ)
   - GPU のテストは CUDA がなければスキップ
+  - 本番のランタイムのテスト (`test_native_rt.py`) は 25 秒ほど (cargo がなく DLL もなければスキップ。CUDA 版との比較は CUDA がなければスキップ)。
   - ランタイムのテスト (`test_runtime.py`) は 15 秒ほど。受像機のテストは Rust の遅いパスを使う (cargo がなく DLL もなければスキップ)。
     Ref-1 のテストは表の参照の 1 フィールドを `out/cache` に保存して使い回す。
 - 1 件だけ: `python -m pytest -q "tests/test_roundtrip.py::test_bar_vectors"`
@@ -54,6 +56,9 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   - 1 フレームあたりの時間 (GPU 段 1、CPU、GPU 段 2、計) を表示し、表示を `--out` (既定 `out/runtime`) に出す。
   - `--passes 0`: OUT の固定点の回数を誤差の予算 (`--budget`、既定 1e-5) で自動選択する。
   - Rust の遅いパス (`native/slowpath`) は、初回 (またはソースが新しいとき) に cargo で自動ビルドされる。
+  - `--native`: 本番のランタイム (Rust + wgpu) で回す。バンドルを `--out`/bundle に書き、GPU の時間 (G1 / G2)、同期の 1 フレーム、
+    パイプライン (`--emu-ms`、既定 8 ms のエミュレータの時間をはさむ) で CPU が止まる時間を表示する。`--backend vulkan|dx12`。
+  - `native/runtime` も初回 (またはソースが新しいとき) に cargo で自動ビルドされる。動いている Python が DLL を読み込んでいるとビルドに失敗する。
 
 ## コードの規約 (全モジュール共通)
 
@@ -157,6 +162,24 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   lti_a の |λ| = 0.645 の縮退に近い極の組は、チャンク 35 では中間のモード (J = 2) として扱う。
 - 雑音の乱数は Triton の Philox (絶対サンプル番号とシード)。NumPy 版とは乱数列が違う (統計は同じ)。
 - 本番の実装は Rust + wgpu (WGSL)。float64 を使わない形 (ライン基準の相対時刻) に直して移す (PLAN §4.3)。
+
+## 本番ランタイムの規約 (`native/runtime/`、`runtime/export.py`、`runtime/native_rt.py`)
+
+- Python がオフラインの係数・表・初期状態をバンドル (`manifest.json` + `data.bin`) に書き、Rust が読む (`export_chain`)。
+  受像機・伝送路・Ref-1 の式や較正を変えたら、書き出し (`export_*`) と WGSL の生成 (`receiver.rs`、`channel.rs`、`ref1.rs`) の両方を直す。
+- WGSL は Rust の文字列で定数を焼き込んで生成する。シェーダの中では float64 を使わない:
+  - 段 2 の表の時刻は S2 (段 2 の先頭) からの相対値 (整数部 + f32 の小数部)。位相は u32 の固定小数点の周期 (wrap で足す)。
+- 起動の列は `Program` (計算パスは 1 つ)。毎フレーム記録し直して送る (CUDA Graph はない)。
+  - 同じバッファの中の履歴の写しは `copy_within` / `prog.defer` で集め、最後に `prog.finish(gpu, pipes)` で 1 起動にまとめる
+    (`finish` を呼ばずに `encode` すると assert で止まる)。
+  - 自動レイアウトはシェーダで使わない束縛を落とす。条件で使わない束縛は `_ = &X;` で残す。1 次元の起動は 65535 グループまで。
+  - フレームをまたぐ小さな状態 (同期分離など) は、フレームの偶奇で二重にする (読む側と書く側を分ける)。
+- 起動の数を増やさない: CPU の記録は 1 起動 4〜5 µs、送信は 1 回 40〜50 µs。新しい処理は前後のカーネルに融合する。
+- 雑音は WGSL の Philox4x32-10 で、Triton の `tl.randn` と同じ列 (CUDA 版と一致する。シードは [0, 2^31))。
+- エミュレータ向けは `csrt_chain_*` の C ABI。`submit` (パイプライン、表示は 1 フレーム遅れる) の後で `step` を使うときは `flush` する。
+- 検証: `tests/test_native_rt.py` で NumPy 版 (受像機・伝送路) と CUDA 版 (雑音、Ref-1 の鎖) と描いた行で比べる。
+  許容は Y 1e-3 IRE、U / V 2e-4 IRE (伝送路は、横の傾きに比例する分を足す)。
+- DX12 は FXC では行列積のシェーダのコンパイルに 14 分以上かかる。既定は Vulkan。DX12 で使うなら DXC (`dxcompiler.dll`) にする (未検証)。
 
 ## 最優先の制約
 

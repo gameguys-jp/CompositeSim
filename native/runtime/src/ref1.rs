@@ -220,11 +220,11 @@ impl Ref1 {
             prog.append(self.nb.program_opt(gpu, pipes, &self.nout, 0, &self.qn, 0, None, it + 1 == k.passes)?);
         }
         // 6. 履歴
-        copy_within(&mut prog, gpu, pipes, &self.bits, n, 0, k.hb)?;
-        copy_within(&mut prog, gpu, pipes, &self.ya, 5 * n, 0, 5 * k.hy)?;
-        copy_within(&mut prog, gpu, pipes, &self.kw, 4 * n, 0, 4 * k.warm)?;
-        prog.copy(&self.qt, 0, &self.qh, 0, 12 * k.warm as u64);
-        prog.copy(&self.nout, 16 * (n as u64 - 1), &self.nl, 0, 16);
+        copy_within(&mut prog, &self.bits, n, 0, k.hb)?;
+        copy_within(&mut prog, &self.ya, 5 * n, 0, 5 * k.hy)?;
+        copy_within(&mut prog, &self.kw, 4 * n, 0, 4 * k.warm)?;
+        prog.defer(&self.qt, 0, &self.qh, 0, 3 * k.warm);
+        prog.defer(&self.nout, 4 * (n - 1), &self.nl, 0, 4);
         Ok(prog)
     }
 }
