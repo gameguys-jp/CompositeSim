@@ -228,7 +228,7 @@ class ReceiverRuntime(Receiver):
         y, c = y2[:, 0], y2[:, 1]
         if cfg.yc == "comb":
             c = 0.5 * (c - self.comb2(c))
-            y = y - c
+            y = y - self.comb_gain * c
         cg = (2.0 * cfg.saturation) * gon * c
         pu, pv = cg * torch.sin(ph), cg * torch.cos(ph)
         d = self.demod.step(torch.stack([self.fir_u(pu), pu, self.fir_v(pv), pv], dim=1))

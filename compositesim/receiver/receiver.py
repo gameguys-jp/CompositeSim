@@ -148,6 +148,34 @@ def _scaled(ss: StateSpace, k: float) -> StateSpace:
     return StateSpace(ss.A, ss.B, k * ss.C, k * ss.D, list(ss.input_names), list(ss.output_names), ss.u_dc)
 
 
+def _line_ss(delay: float, sections: int) -> StateSpace:
+    """輝度遅延線 (両終端で半分になる分を 2 倍して、低域の利得 1)。"""
+    return _scaled(compile_circuit(y_delay_line(delay, sections, 1e3)), 2.0)
+
+
+def _match_line_phase(d0: float, sections: int, ss_ref: StateSpace, f: float) -> float:
+    """遅延線の長さ (段の L・C を決める設計の遅延) を、周波数 f での位相が ss_ref とそろうように選ぶ (d0 にいちばん近い根)。
+
+    位相の差 φ(d) は d に対しほぼ傾き −2πf で減るので、d0 + φ(d0)/2πf から割線法で解く。
+    """
+    h_ref = complex(ss_ref.freq_response(np.array([f]))[0, 0, 0])
+
+    def phi(d):
+        return float(np.angle(complex(_line_ss(d, sections).freq_response(np.array([f]))[0, 0, 0]) / h_ref))
+
+    d_a, p_a = d0, phi(d0)
+    d_b = d0 + p_a / (2 * np.pi * f)
+    p_b = phi(d_b)
+    for _ in range(30):
+        if abs(p_b) < 1e-12 or p_b == p_a:
+            break
+        d_a, d_b, p_a = d_b, d_b - p_b * (d_b - d_a) / (p_b - p_a), p_b
+        p_b = phi(d_b)
+    if abs(p_b) > 1e-9 or abs(d_b - d0) > 0.75 / f:
+        raise RuntimeError(f"遅延線の位相を合わせられません (d = {d_b * 1e9:.1f} ns、残り {p_b:.2e} rad)")
+    return d_b
+
+
 def _cubic_weights(t: np.ndarray) -> np.ndarray:
     """3 次畳み込み補間 (Keys、a = −0.5) の重み。点 i−1, i, i+1, i+2。"""
     a = -0.5
@@ -278,14 +306,22 @@ class Receiver:
             d_line = d_c1 + d_lpf - d_trap
             luma_ss = ss_trap
         elif cfg.yc == "comb":
-            d_line = d_c1  # 輝度 = 遅延 − 色 (BPF の遅延にそろえる)
+            d_line = d_c1  # 輝度 = 遅延 − 色 (BPF の遅延の近く。下で fsc の位相に合わせ直す)
             luma_ss = None
         else:
             raise ValueError(f"未知の Y/C 分離: {cfg.yc}")
         sections = max(8, int(np.ceil(d_line / 60e-9)))  # 1 段 60 ns 以下 (帯域 5 MHz 程度、テレビの遅延線と同じくらい)
-        ss_line = _scaled(compile_circuit(y_delay_line(d_line, sections, 1e3)), 2.0)
-        luma_ss = ss_line if luma_ss is None else luma_ss.then(ss_line)
+        self.comb_gain = 1.0
+        if cfg.yc == "comb":
+            # 輝度 = 遅延 − 色 で色を打ち消すには、fsc での輝度の路 (遅延線) と色の路 (BPF) の応答が、位相も振幅もそろう必要がある。
+            # 遅延線は遮断の近くで群遅延が伸びる (fsc で BPF より 50 ns 長い) ので、群遅延ではなく fsc の位相で長さを合わせ、
+            # 引く色の利得を |L / B| にする (工場での調整に当たる)。群遅延で合わせると、平坦な色に色の 24 % が輝度として残る。
+            d_line = _match_line_phase(d_line, sections, ss_bpf, cfg.f_sc)
+        luma_ss = _line_ss(d_line, sections) if luma_ss is None else luma_ss.then(_line_ss(d_line, sections))
         self.f_luma = FohFilter(luma_ss, T)
+        if cfg.yc == "comb":
+            r = self.f_luma.gain(cfg.f_sc) / self.f_chroma2.gain(cfg.f_sc)
+            self.comb_gain = float(r.real)  # 位相は合わせたので実数 (虚部は 1e-9 以下)
         d_y = self.f_luma.group_delay(0.1e6)
         self.d_c1 = d_c1 * sec  # 速いパス 1 の色の路の遅延 [サンプル]
         # 速いパス 2 の出力 (内部の番号 k) は、内部の時刻 k − d_out の信号に当たる
@@ -500,7 +536,7 @@ class Receiver:
         c = self.f_chroma2.process(ac, ad)
         if cfg.yc == "comb":
             c = 0.5 * (c - self.comb2.process(c))
-            y = y - c
+            y = y - self.comb_gain * c
         # c[k] は速いパス 1 の色 (バーストを比べた路) の c1[k − COMP_LATENCY] に当たる (補償の FIR の遅れ)。
         # VCXO の位相はその番号で引く
         phi, g, on = self.carrier.lookup(k - COMP_LATENCY)

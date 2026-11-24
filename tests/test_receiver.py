@@ -104,6 +104,24 @@ def test_color_bars_240p(bars_240p, yc):
     assert ln.chroma.burst_amp == pytest.approx(20.0 * rx.burst_gain, rel=1e-3) and ln.chroma.gain == pytest.approx(1.0, abs=1e-3)
 
 
+def test_comb_cancels_chroma_in_flat_colors(bars_240p):
+    """くし形: 平坦な色の帯の中で、輝度に副搬送波が残らない (輝度の遅延線を fsc の位相で色の BPF に合わせてある)。
+
+    遅延線を群遅延で合わせると、fsc で位相が 14° ずれて色の 24 % が残り、ラインごとに反転する模様になる (± 数 IRE)。
+    """
+    tm, xs = bars_240p
+    rx = Receiver(tm.fs, ReceiverConfig.for_timing(tm, width=W, yc="comb"))
+    f_sc = rx.config.f_sc
+    assert abs(rx.f_luma.gain(f_sc) / rx.f_chroma2.gain(f_sc) - rx.comb_gain) < 1e-9
+    fields = [f for x in xs for f in rx.feed(x)]
+    Y = fields[-1].plane(0, tm.height)[tm.height // 4 : 3 * tm.height // 4]
+    edges = np.linspace(0, W, 9)
+    for b in range(8):
+        blk = Y[:, int(edges[b] + 0.3 * W / 8) : int(edges[b] + 0.7 * W / 8)]
+        alt = 0.5 * (blk[0::2] - blk[1::2])  # ラインごとに反転する成分 (トラップ分離では片振幅 1〜4 IRE)
+        assert np.abs(alt).max() < 0.1, (b, np.abs(alt).max())  # IRE
+
+
 def test_streaming_is_independent_of_chunking(bars_240p):
     """入力の区切り方によらず同じ表示になる (遅いパスの順序と、速いパスのストリーム処理が正しい)。"""
     tm, xs = bars_240p

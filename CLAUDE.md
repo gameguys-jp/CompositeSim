@@ -129,6 +129,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   - 遅いパスはライン単位の値 (時刻、位相、利得) だけを作る。速いパス 2 はそれを引くだけ (`CarrierTrack`、`_clamp_at`)。
 - H-AFC は、窓の中に通常でない幅のパルス (等化パルス、垂直同期) があるラインで比較を止める (`afc_vgate`)。
 - 調整値 (同期の路の遅延、表示の窓、輝度の遅延線、ACC の目標) は、受像機を作るときに標準の信号で較正する (工場での調整に当たる)。
+  - くし形の輝度の遅延線は、群遅延ではなく fsc の位相を色の BPF にそろえる (群遅延で合わせると平坦な色に色の 24 % が残る)。
 - グリッチの評価: L0 を `scenario.run_chain` で流し、物理の予測 (反射係数、RC の時定数、ループの静的誤差など) と比べる (`test_glitches.py`)。
 - 伝送路の入力は生成側の 75 Ω 終端の電圧。ケーブルは反射の和を小数遅延の FIR で実装し、遅れは `Channel.latency` サンプル。
 
