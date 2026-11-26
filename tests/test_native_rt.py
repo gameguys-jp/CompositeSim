@@ -125,6 +125,42 @@ def test_linear_block_bits(tmp_path, hold, L, H):
     assert err < 5e-6, err
 
 
+@pytest.mark.parametrize("H", [1, 2])
+def test_linear_block_typed(tmp_path, H):
+    """窓を画素の種類ごとのスロットにし、論理信号を窓の模様の表にする (`window_plan`、`linear_block(typed=…)`)。
+
+    画素は 6 サンプル幅で、ラインの長さ (182) は 6 の倍数でない (チャンクの種類が 3 つ)。画素の値はフレームごとに変える。
+    最初のフレームの前の履歴は、論理信号が周期の値 (フレームの終わり) と違う (チャンク 0 の履歴の行は語から足す)。
+    """
+    from compositesim.runtime.export import TYPED_R
+
+    rng = np.random.default_rng(7)
+    sh, nw, n_sig = 2, 3, 6
+    taps = [(s, lag) for lag in range(H + 1) for s in range(n_sig)]
+    A, B, C, D = _test_system(rng, m=len(taps))
+    sys = TapSystem(A, B, C, D, taps)
+    line, L, frames, scale = 182, 20, 2, 5.0
+    n = line * 30
+    i, ln = np.arange(n) % line, np.arange(n) // line
+    act = (i >= 60) & (i < 60 + 6 * 16)
+    pix = np.where(act, ln * 16 + (i - 60) // 6, -1)
+    tb = (1 * (i < 8) | 2 * ((i >= 10) & (i < 20)) | (1 << 5)).astype(np.int64)
+    codes = rng.integers(0, 1 << nw, size=(frames, pix.max() + 1))
+    words = np.stack([tb | (np.where(pix >= 0, codes[f][np.maximum(pix, 0)], 0) << sh) for f in range(frames)])
+    hist = np.full(H, 1 | 2, dtype=np.int64)  # 周期の終わり (1 << 5) と違う論理信号、画素なし
+    x0 = rng.standard_normal(A.shape[0])
+    bw = BundleWriter()
+    dims = linear_block(bw, "blk", sys, n, L, x0, hist.astype(np.uint32), bits=True, scale=scale, typed=(pix, tb, sh, nw))
+    assert dims["types"] == 3 and dims["R"] == TYPED_R, dims
+    path = bw.save(tmp_path / "b")
+    y, _ = native_rt.linear_run(path, "blk", words.astype(np.uint32), dims["p"], checked=True)
+    ext = np.concatenate([hist, words.reshape(-1)])
+    bits = ((ext[:, None] >> np.arange(n_sig)) & 1).astype(float) * scale
+    y_ref, _ = _sequential(A, B, C, D, _taps_values(sys, bits[H:], bits[:H]), x0)
+    err = np.abs(y.reshape(-1, dims["p"]) - y_ref).max() / np.abs(y_ref).max()
+    assert err < 5e-6, err
+
+
 # ---- Ref-1 の生成側 ------------------------------------------------------------------------------------------------
 
 

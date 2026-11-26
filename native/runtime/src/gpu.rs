@@ -77,7 +77,25 @@ impl Gpu {
         }))
     }
 
+    /// 計測用: 環境変数 CSRT_PAD = "ラベル=バイト数,…" なら、そのラベルのバッファの前に使わないバッファを確保する
+    /// (GPU の時間はバッファの配置で揺れるので、カーネルの変更の効果を配置を変えた何通りかで比べる。PLAN §9)。
+    fn pad_before(&self, label: &str) {
+        let Ok(v) = std::env::var("CSRT_PAD") else { return };
+        for (l, b) in v.split(',').filter_map(|it| it.split_once('=')) {
+            if let (true, Ok(bytes)) = (l == label, b.parse::<u64>()) {
+                // 確保したままにする (フレームの間ずっと配置を変えておく)
+                std::mem::forget(self.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("pad"),
+                    size: bytes.max(4).next_multiple_of(4),
+                    usage: wgpu::BufferUsages::STORAGE,
+                    mapped_at_creation: false,
+                }));
+            }
+        }
+    }
+
     pub fn storage(&self, label: &str, bytes: u64) -> wgpu::Buffer {
+        self.pad_before(label);
         self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some(label),
             size: bytes.max(4).next_multiple_of(4),
@@ -91,6 +109,7 @@ impl Gpu {
         if bytes.is_empty() {
             return self.storage(label, 4);
         }
+        self.pad_before(label);
         self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some(label),
             contents: bytes,

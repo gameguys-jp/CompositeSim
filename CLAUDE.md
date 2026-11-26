@@ -16,8 +16,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   低性能なエミュレータ機向けに、画素だけを TCP で送って PC 側で鎖全体を回す「リンク」のモード (`native/link` → `native/tv`) を作った
   (PLAN §4.3 の動作モード)。忠実さを保った縮約 (モード C、`--reduce`) は線形ブロックと変調器の表まで済み
   (GPU 1.48 → 1.13 ms、`--reduce 3e-6` で 1.07 ms)。出力段の F 群のカーネルの読み書きの並びを直し、縮めた線形ブロック n を
-  F 群のカーネルに融合して 0.95 ms (0.91 ms)。線形ブロック a の窓を 2 サンプルのスロットにまとめて 0.86 ms (0.84 ms、
-  モード A は 1.22 ms)。次は Phase 7 の残り (Ref-2 / Ref-3 など)。
+  F 群のカーネルに融合して 0.95 ms (0.91 ms)。線形ブロック a の窓を画素の種類ごとのスロットにし、論理信号を窓の模様の表にして
+  0.83 ms (`--reduce 3e-6` で 0.77 ms、モード A は 1.20 ms)。次は Phase 7 の残り (Ref-2 / Ref-3 など)。
 - 決定事項、根拠、ロードマップ、進捗は `docs/PLAN.md` にある。設計判断を変えたときは `docs/PLAN.md` も更新する。
 
 ## コマンド
@@ -205,9 +205,15 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   - 送り手の RGBA8 → DAC のコードは、GPU の `ref1.bits` と同じ式 ((v·2top + 255) / 510)。
   - 画素の形式の定数 (`CSRT_PIX_*`) は 2 つのヘッダで共通 (`CSRT_PIX_DEFINED` で 1 回だけ定義する)。
   - 切れ目は映像チップの出力 (画素)。波形を送る形にはしない (帯域と、生成回路の重さがエミュ機に残るため。PLAN §4.3)。
-- 線形ブロック a の入力 (論理出力のビット) は 2 サンプルの組の中で一定なので、チャンク長を偶数 (`export.NATIVE_CHUNK_A` = 20) にして
-  窓の 2 行を 1 つのスロットにまとめる (`linear_block(hold=(P, φ))`、`{blk}.hold_p`・`hold_c0`、`GemmSpec::hold`)。
-  書き出しが `tbits` と `pix` で組を確かめる。
+- 線形ブロック a の窓は画素の種類ごとのスロット (`export.window_plan`、`linear_block(typed=…)`、`TypedSpec`、PLAN §4.3):
+  - 窓に通すのは画素のビットだけ。チャンクの種類 (窓の中で画素の番号が変わりうる行の組) ごとにスロットを作る。
+  - 論理信号は窓の模様ごとの表 YT・BT で足す。チャンク 0 の履歴の行だけは語から足す (HYT・HBT。最初のフレームの b0 は周期の値と違う)。
+  - gemm_k はタイル 60 チャンク (`export.TYPED_R`) の中で 4 行の組ごとに種類をそろえる。局所のスキャンはワークグループのメモリで行う。
+  - gemm_y は行を種類ごとに並べる。行・種類・模様の表は 1 本の u32 のバッファ (TQ) にまとめる。
+  - 組めなければ、2 サンプルの組のスロット (`hold=(P, φ)`、`{blk}.hold_p`・`hold_c0`、`GemmSpec::hold`) を使う。
+    チャンク長は偶数 (`export.NATIVE_CHUNK_A` = 20)。
+- GPU の時間はバッファの配置で揺れる (出力段の F 群が ±10 %)。カーネルの変更の効果は、使わないバッファを足して配置を変えた
+  何通りかで比べる (環境変数 `CSRT_PAD=ラベル=バイト数,…` で、そのラベルのバッファの前に足す。PLAN §9)。
 - 線形ブロックは 2 通り (`export.linear_block` が選ぶ。`linear.rs`):
   - 行列積 (gemm_k → scan_fix → gemm_y): 窓 · Kc、テプリッツ Tw。
   - 漸化式 (rec_k → scan_fix → rec_free): 状態 ≤ `REC_MAX_D` (8) のとき。係数 (rA・rB・rC・rD・rX0) をシェーダに焼き込み、

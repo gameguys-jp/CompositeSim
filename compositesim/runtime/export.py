@@ -17,6 +17,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+from dataclasses import dataclass
+
 import numpy as np
 
 from ..backend.chunked import _modal_coords
@@ -98,17 +100,125 @@ def chunk_matrices(sys: TapSystem, L: int) -> dict:
 
 
 REC_MAX_D = 8  # 状態がこれ以下のブロックは、チャンクの中を漸化式で回す (`linear_block` の rec)
+TYPED_R = 60  # 画素の種類ごとのスロットのとき、繰り上がりのタイル (チャンク数。gemm_k の 1 ワークグループ)
+TYPED_G = 4  # 種類をそろえる行の組 (gemm_k の 1 スレッドの行)。3 種類が 20 行ずつでも 15 組に入る
+
+
+@dataclass
+class WindowPlan:
+    """ビット入力の線形ブロックの窓の組み方 (`window_plan`、`linear_block(typed=…)`)。
+
+    窓に通すのは画素のビット [sh, sh + nw) だけ。チャンクの種類 = 窓の中で画素の番号が変わりうる行の組
+    (スロット = 番号が変わらない窓の行の並び)。窓に画素がないチャンクは種類 ntp (窓の分は 0)。
+    それ以外のビット (論理信号) はフレームごとに同じなので、チャンクの窓の模様ごとの応答の表にする。ただしチャンク 0 の
+    履歴の行 (前のフレームの終わり。最初のフレームでは行 0 の語 b0 で、周期の値と違う) は模様に入れず、実行時に語から足す。
+    """
+
+    sh: int
+    nw: int
+    slots: list  # 種類 t → スロット q → 窓の行の list
+    ttype: np.ndarray  # (S,) 種類 (ntp: 窓に画素がない)
+    tpat: np.ndarray  # (S,) 論理信号の模様の番号
+    pats: np.ndarray  # (NP, L + H) 窓の行ごとの論理信号の語
+    R: int
+    G: int
+    krows: np.ndarray  # (T·R,) gemm_k の行の枠 → チャンク (0xffffffff: なし)
+    kgrp: np.ndarray  # (T·R/G,) 組の種類
+
+
+def typed_groups(ttype: np.ndarray, ntp: int, R: int, G: int) -> tuple[np.ndarray, np.ndarray] | None:
+    """タイル (R チャンク) ごとに、行を G 行の組 (R / G 個) に分け、組の中の種類をそろえる (窓に画素がない行はどの組にも入れる)。
+
+    返り値: (行の枠 → チャンク (T·R,)、無い枠は 0xffffffff、組の種類 (T·R/G,))。組めなければ None。
+    """
+    S = len(ttype)
+    T = -(-S // R)
+    rows = np.full(T * R, 0xFFFFFFFF, dtype=np.int64)
+    grp = np.zeros(T * (R // G), dtype=np.int64)
+    for t in range(T):
+        idx = np.arange(t * R, min(S, (t + 1) * R))
+        ty = ttype[idx]
+        wild = [int(i) for i in idx[ty == ntp]] + [0xFFFFFFFF] * (t * R + R - min(S, (t + 1) * R))
+        groups = []
+        for k in range(ntp):
+            rk = [int(i) for i in idx[ty == k]]
+            for i in range(0, len(rk), G):
+                gr = rk[i : i + G]
+                while len(gr) < G:
+                    if not wild:
+                        return None
+                    gr.append(wild.pop())
+                groups.append((k, gr))
+        while wild:
+            groups.append((0, [wild.pop() for _ in range(G)]))
+        for gi, (k, gr) in enumerate(groups):
+            grp[t * (R // G) + gi] = k
+            rows[t * R + gi * G : t * R + (gi + 1) * G] = gr
+    return rows, grp
+
+
+def window_plan(pix: np.ndarray, tbits: np.ndarray, L: int, H: int, sh: int, nw: int, hist: np.ndarray, R: int = TYPED_R,
+                G: int = TYPED_G, max_types: int = 8, max_pats: int = 4096) -> WindowPlan | None:  # fmt: skip
+    """フレームの画素の番号 pix (n,、-1 は画素なし) と論理信号の語 tbits (n,) から、チャンク長 L・履歴 H の窓の組み方を作る。
+
+    画素のビットは画素の番号で決まり (番号が同じなら同じ値、-1 なら 0)、論理信号はフレームごとに同じことを前提にする
+    (実行時に変わるのは画素の値だけ)。チャンク 0 の履歴の行 (前のフレームの終わり) と行 0 は画素がなく、最初のフレームの前の
+    履歴 hist (H,) にも画素のビットがないこと。種類や模様が多すぎるか、gemm_k の組が作れなければ None。
+    """
+    pix, tbits = np.asarray(pix, dtype=np.int64), np.asarray(tbits, dtype=np.int64)
+    n = len(pix)
+    pmask = ((1 << nw) - 1) << sh
+    if n % L or len(tbits) != n or np.any(tbits & pmask) or R % G:
+        return None
+    # 窓はフレームで折り返す (チャンク 0 の履歴 = 前のフレームの終わり)。そこと行 0 には画素がないこと
+    if H and (np.any(pix[n - H :] >= 0) or pix[0] >= 0 or np.any(np.asarray(hist, dtype=np.int64) & pmask)):
+        return None
+    S = n // L
+    rows = (np.arange(S)[:, None] * L - H + np.arange(L + H)[None, :]) % n
+    pw = pix[rows]
+    blank = (pw < 0).all(axis=1)
+    ch = pw[:, 1:] != pw[:, :-1]
+    sets: dict = {}
+    for si in np.nonzero(~blank)[0]:
+        sets.setdefault(tuple((np.nonzero(ch[si])[0] + 1).tolist()), []).append(int(si))
+    types: list = []  # 変わる行の組の極大なもの (包含で束ねる)
+    for key in sorted(sets, key=len, reverse=True):
+        if not any(set(key) <= set(t) for t in types):
+            types.append(key)
+    if len(types) > max_types:
+        return None
+    ntp = len(types)
+    ttype = np.full(S, ntp, dtype=np.int64)
+    for key, ss in sets.items():
+        ttype[ss] = next(i for i, t in enumerate(types) if set(key) <= set(t))
+    slots = []
+    for t in types:
+        b = [0, *t, L + H]
+        slots.append([list(range(b[q], b[q + 1])) for q in range(len(b) - 1)])
+    words = tbits[rows]
+    words[0, :H] = 0  # チャンク 0 の履歴の行の論理信号は実行時に語から (`linear_block` の HYT・HBT)
+    pats, tpat = np.unique(words, axis=0, return_inverse=True)
+    if len(pats) > max_pats:
+        return None
+    gr = typed_groups(ttype, ntp, R, G)
+    if gr is None:
+        return None
+    return WindowPlan(sh, nw, slots, ttype, tpat.reshape(-1), pats, R, G, *gr)
 
 
 def linear_block(bw: BundleWriter, name: str, sys: TapSystem, n: int, L: int, x0: np.ndarray, hist: np.ndarray,
                  bits: bool = False, scale: float = 1.0, R: int = 64, max_cond: float = 100.0, max_terms: int = 3,
-                 rec: bool | None = None, hold: tuple[int, int] | None = None) -> dict:  # fmt: skip
+                 rec: bool | None = None, hold: tuple[int, int] | None = None,
+                 typed: tuple[np.ndarray, np.ndarray, int, int] | None = None) -> dict:  # fmt: skip
     """線形ブロックを書く。x0: 先頭の状態 (実数形)、hist: 前の H サンプルの信号 (H, n_sig) (bits なら u32 の語 (H,))。
 
     bits: 入力は u32 のビット (信号 i = ビット i) で、値は scale 倍 (論理の電圧) として係数に掛けておく。
     hold: (P, φ) なら、入力はサンプル [P·c + φ, P·c + φ + P) の中で一定 (論理出力がクロックのエッジでだけ変わる)。
     窓の行をこの組 (スロット) にまとめ、窓 · Tw・窓 · Kc の K を減らす (厳密)。スロット q の先頭の行は
     max(q·P − c0, 0) (c0 = `{name}.hold_c0`)。チャンク長は P の倍数。
+    typed: (画素の番号 pix、論理信号の語 tbits、画素のビットの先頭 sh、数 nw)。窓には画素のビットだけを画素の種類ごとの
+    スロットで通し (`window_plan`)、論理信号は窓の模様ごとの表 (出力への分 YT、b への分 BT) にする (厳密)。
+    組めれば hold より優先し、繰り上がりのタイルは TYPED_R チャンク。行列積のブロック (rec でない) だけ。
     rec: チャンクの中の応答を、テプリッツの行列積の代わりに漸化式 (ゼロ状態から、係数はシェーダに焼き込む) で求める。
     チャンクの先頭の状態による分 (自由応答) は w · Pc で足す (`native/runtime/src/linear.rs` の rec)。
     None なら状態が REC_MAX_D 以下のとき。返り値は書いた次元 (L, S, n_sig, H, p, c, terms, rec)。
@@ -121,6 +231,32 @@ def linear_block(bw: BundleWriter, name: str, sys: TapSystem, n: int, L: int, x0
     n_sig, H = cm["n_sig"], cm["H"]
     Tw, K, P = cm["Tw"] * scale, cm["K"] * scale, cm["P"]
     S = n // L
+    plan = None
+    if typed is not None and bits and not (rec if rec is not None else 0 < d <= REC_MAX_D):
+        plan = window_plan(typed[0], typed[1], L, H, typed[2], typed[3], hist)
+    if plan is not None:
+        hold = None
+        R = plan.R
+        sh, nw, ntp = plan.sh, plan.nw, len(plan.slots)
+        nq = max(len(sl) for sl in plan.slots)
+        Tw3, K3 = Tw.reshape(L + H, n_sig, -1), K.reshape(L + H, n_sig, -1)
+        Twt = np.zeros((ntp, nq, nw, Tw3.shape[2]))
+        Kt = np.zeros((ntp, nq, nw, K3.shape[2]))
+        tfirst = np.full((ntp, nq), L + H - 1, dtype=np.int64)  # 足りないスロットは最後の行 (係数は 0)
+        for t, sl in enumerate(plan.slots):
+            for q, ws in enumerate(sl):
+                Twt[t, q] = Tw3[ws, sh : sh + nw].sum(axis=0)
+                Kt[t, q] = K3[ws, sh : sh + nw].sum(axis=0)
+                tfirst[t, q] = ws[0]
+        # 論理信号の模様 (画素のビットは 0) の窓の値 → 出力への分 YT と状態への分 KT
+        vp = ((plan.pats[:, :, None] >> np.arange(n_sig)) & 1).astype(float)  # (NP, L + H, n_sig)
+        YT = np.einsum("pws,wsk->pk", vp, Tw3)
+        KT = np.einsum("pws,wsd->pd", vp, K3)
+        # チャンク 0 の履歴の行 w < H の論理信号のビット (語から読む) → 出力・状態への分
+        tbl = [b for b in range(n_sig) if not sh <= b < sh + nw]
+        HYT = Tw3[:H][:, tbl].reshape(H * len(tbl), -1)
+        HKT = K3[:H][:, tbl].reshape(H * len(tbl), -1)
+        Tw, K = Twt.reshape(-1, Tw3.shape[2]), Kt.reshape(-1, K3.shape[2])
     if hold is not None:
         Ph, ph = hold
         if L % Ph:
@@ -185,6 +321,19 @@ def linear_block(bw: BundleWriter, name: str, sys: TapSystem, n: int, L: int, x0
     if c:
         X0m, Xem = np.hstack(X0), np.vstack(Xe)
         bw.array(k("Kc"), np.hstack(Kc))
+        if plan is not None:
+            bw.array(k("YT"), YT)
+            bw.array(k("BT"), KT @ X0m)  # b への分 (Kc = K X0 と同じ座標)
+            bw.array(k("HYT"), HYT)
+            bw.array(k("HBT"), HKT @ X0m)
+            bw.array(k("tbl"), np.array(tbl, dtype=np.int64), "u32")
+            bw.array(k("tfirst"), tfirst, "u32")
+            bw.array(k("ttype"), plan.ttype, "u32")
+            bw.array(k("tpat"), plan.tpat, "u32")
+            bw.array(k("krows"), plan.krows, "u32")
+            bw.array(k("kgrp"), plan.kgrp, "u32")
+            for nm, v in {"win_sh": sh, "win_n": nw, "ntp": ntp, "nq": nq, "kg": plan.G}.items():
+                bw.scalar(k(nm), v)
         bw.array(k("Pc"), np.vstack(Pc))
         bw.array(k("z0"), np.asarray(x0, dtype=float) @ X0m)
         bw.array(k("M"), Xem @ X0m)
@@ -232,7 +381,8 @@ def linear_block(bw: BundleWriter, name: str, sys: TapSystem, n: int, L: int, x0
         bw.array(k("rtaps"), np.array(sys.taps, dtype=np.int64).reshape(-1, 2), "u32")
         bw.array(k("rX0"), X0m)
     out = {"L": L, "S": S, "n_sig": n_sig, "H": H, "p": p, "c": c, "terms": terms, "rec": int(rec),
-           "slots": Tw.shape[0] // n_sig}
+           "slots": Tw.shape[0] // n_sig if plan is None else nq, "types": 0 if plan is None else ntp,
+           "patterns": 0 if plan is None else len(plan.pats), "R": R}
     if c:
         out.update(X0=X0m, Xe=Xem)  # 実の状態 x ↔ 列の座標 z: z = x X0、x = z Xe
     return out
@@ -408,7 +558,7 @@ def mod_terms(g, tol: float | None) -> tuple[list[tuple[int, int]], float]:
 
 
 def export_ref1(g, path: str | Path | None, seg: int | None = None, bw: BundleWriter | None = None,
-                reduce: float | None = None, chunks: dict[str, int] | None = None) -> dict:  # fmt: skip
+                reduce: float | None = None, chunks: dict[str, int] | None = None, typed_a: bool = True) -> dict:  # fmt: skip
     """Ref-1 の生成側 (`Ref1Gpu`、device="cpu" で作ったもの) を、本番のランタイムのバンドルに書く。
 
     `Ref1Gpu` と違い、論理出力のビット (u32) をそのまま線形ブロック a の入力にする (タップを縮めない)。
@@ -419,6 +569,7 @@ def export_ref1(g, path: str | Path | None, seg: int | None = None, bw: BundleWr
     seg: 出力段の F 群の区間長。既定は `NATIVE_OUT_SEG`。
     chunks: 線形ブロックごとのチャンク長 (名前 → L、n の約数)。既定は `Ref1Gpu` と同じ。a は `NATIVE_CHUNK_A` に近い
     偶数の約数 (論理出力が変わらない 2 サンプルの組を 1 つのスロットにまとめ、テプリッツの分が軽くなる短いチャンクが速い)。
+    typed_a: a の窓を画素の種類ごとのスロットにする (`window_plan`。組めないか False なら 2 サンプルの組のスロット)。
     """
     from ..circuit.ref1 import V_LOGIC
     from .ref1_gpu import LATENCY
@@ -464,8 +615,11 @@ def export_ref1(g, path: str | Path | None, seg: int | None = None, bw: BundleWr
                  and np.array_equal(np.roll(px, -ph)[0::2], np.roll(px, -ph)[1::2])), None)  # fmt: skip
     if hold is not None and hold[1] == 1 and int(iv["b0"]) != (int(tb[0]) | (int(g.cbits[int(px[0])]) if px[0] >= 0 else 0)):
         raise ValueError("最初のフレームの前の履歴 (b0) が行 0 と組になりません")
+    # 画素のビットは 1 画素の間変わらない: 窓を画素の種類ごとのスロットにし、論理信号は窓の模様の表にする (組めなければ hold)
+    nb_pix = 3 * int(g.digital.cfg.dac_bits)
     dims = {"a": linear_block(bw, "a", sa, n, Lb["a"], xa, np.full(1, iv["b0"], np.uint32), bits=True, scale=V_LOGIC,
-                              max_terms=_terms(Lb["a"]), hold=hold)}  # fmt: skip
+                              max_terms=_terms(Lb["a"]), hold=hold,
+                              typed=(px, tb, g.sig_names.index("r0"), nb_pix) if typed_a else None)}  # fmt: skip
     dims["b"] = linear_block(bw, "b", sb, n, Lb["b"], xb, np.zeros((0, 1 + max(s for s, _ in sb.taps))), max_terms=_terms(Lb["b"]))
     dims["n"] = linear_block(bw, "n", sn, n, Lb["n"], xn, np.zeros((0, NN)), max_terms=_terms(Lb["n"]))
     full = {"a": g.sys_a.d, "b": g.lti_b.sys.d, "n": g.lti_n.sys.d}
