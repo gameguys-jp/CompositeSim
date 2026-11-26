@@ -305,6 +305,73 @@ def test_mod_q16_pack(ref1_bundle):
         assert len(seen) == d["terms"] and all((t, 0) in seen for t in range(g.r_ext + 1))
 
 
+def _f_group_run(g, kw, kp, ky, NL, seg_ids, seg, warm):
+    """出力段の F 群 (`Ref1Gpu._out_kernel` と同じ漸化式) を float64 で、区間ごとに warm 行のウォームアップから流す。
+    kw・kp・ky は `Ref1Gpu._kernel` への入力 (行 = サンプル + g.warm)。返り値は区間の行の出力 (区間, seg)。"""
+    Ad, BN0, BN1, Cv, DvN0, Cy, DyN0, DyN1 = (m.double().cpu().numpy() for m in g.kmats)
+    D, NN = Ad.shape[0], BN0.shape[1]
+    lo0, inv0, n0s, lo1, inv1, n1s = g.tab_par
+    c3 = g.tab_coef.double().cpu().numpy().reshape(n0s, n1s, -1)
+
+    def bw(t):
+        u = 1.0 - t
+        return np.stack([u**3 / 6, (3 * t**3 - 6 * t**2 + 4) / 6, (-3 * t**3 + 3 * t**2 + 3 * t + 1) / 6, t**3 / 6], axis=-1)
+
+    m = len(seg_ids)
+    x = np.broadcast_to(g.xF0.double().cpu().numpy()[:D], (m, D)).copy()
+    Nk = np.broadcast_to(np.pad(NL, (0, NN - len(NL))), (m, NN)).copy()
+    Np = Nk.copy()
+    ys = []
+    for i in range(warm + seg):
+        r = seg_ids * seg - warm + i + g.warm
+        if i >= warm:
+            ys.append((x @ Cy.T + ky[r, : Cy.shape[0]] + Nk @ DyN1.T + Np @ DyN0.T)[:, 0])
+        xt = x @ Ad.T + kw[r, :D] + Nk @ BN0.T
+        p = xt @ Cv.T + kp[r, : Cv.shape[0]] + Nk @ DvN0.T
+        acc = np.zeros((m, c3.shape[2]))
+        u0, u1 = (p[:, 0] - lo0) * inv0, (p[:, 1] - lo1) * inv1
+        i0, i1 = np.clip(np.floor(u0).astype(int), 1, n0s - 3), np.clip(np.floor(u1).astype(int), 1, n1s - 3)
+        wa, wb = bw(np.clip(u0 - i0, 0, 1)), bw(np.clip(u1 - i1, 0, 1))
+        for a in range(4):
+            for b in range(4):
+                acc += (wa[:, a] * wb[:, b])[:, None] * c3[i0 - 1 + a, i1 - 1 + b]
+        x = xt + np.pad(acc, ((0, 0), (0, NN - acc.shape[1]))) @ BN1.T
+        Np, Nk = Nk, np.pad(acc, ((0, 0), (0, NN - acc.shape[1])))
+    return np.stack(ys, 1)
+
+
+@pytest.mark.skipif(not torch_cuda(), reason="CUDA がない")
+def test_out_warmup_converges(ref1_bundle):
+    """本番の出力段の F 群のウォームアップ (`export.NATIVE_OUT_WARM` 行) の誤差を float64 で押さえる。
+
+    CUDA 版の 2 フレーム目・固定点 2 回目の F 群への入力で、全区間を実装と同じ初期値 (xF0、前のフレームの最後の N) から
+    流した出力と、ウォームアップ 64 行の出力の差が 1e-9 V 以下 (100 % のカラーバー (出力段の振れが最大) と画素ごとの乱数)。
+    """
+    from compositesim.patterns import color_bars
+    from compositesim.runtime.export import NATIVE_OUT_SEG, NATIVE_OUT_WARM
+    from compositesim.runtime.ref1_gpu import Ref1Gpu
+
+    model, _, n, start = ref1_bundle[:4]
+    H, W = model.gen.timing.height, model.gen.cfg.width_px
+    rng = np.random.default_rng(3)
+    for img in (color_bars(W, H, 1.0), rng.random((H, W, 3))):
+        g = Ref1Gpu(model, n, model.gen.quantize(img), start=start, passes=2, seg=NATIVE_OUT_SEG)
+        cap = []
+        kern = g._kernel
+
+        def k2(kw, kp, ky, g=g, cap=cap, kern=kern):
+            cap.append([v.double().cpu().numpy().copy() for v in (kw, kp, ky, g.N_last)])
+            return kern(kw, kp, ky)
+
+        g._kernel = k2
+        for _ in range(2):
+            g.step()
+        seg_ids = np.arange(1, n // NATIVE_OUT_SEG)  # 区間 0 は前のフレームの履歴 (g.warm 行) までしか戻れない
+        y = _f_group_run(g, *cap[-1], seg_ids, NATIVE_OUT_SEG, NATIVE_OUT_WARM)
+        y_ref = _f_group_run(g, *cap[-1], seg_ids, NATIVE_OUT_SEG, 64)
+        assert np.abs(y - y_ref).max() < 1e-9
+
+
 @pytest.mark.skipif(not torch_cuda(), reason="CUDA がない")
 def test_ref1_reduced_matches_cuda(ref1_bundle, ref1_reduced):
     """縮めた Ref-1 の 3 フレームを、縮めない PyTorch 版 (`Ref1Gpu`) と比べる (状態の持ち越しと固定点の 2 回目を含む)。"""

@@ -18,7 +18,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   (GPU 1.48 → 1.13 ms、`--reduce 3e-6` で 1.07 ms)。出力段の F 群のカーネルの読み書きの並びを直し、縮めた線形ブロック n を
   F 群のカーネルに融合して 0.95 ms (0.91 ms)。線形ブロック a の窓を画素の種類ごとのスロットにし、論理信号を窓の模様の表にして
   0.83 ms (`--reduce 3e-6` で 0.77 ms、モード A は 1.20 ms)。出力段の F 群の区間を 28 にして 0.80 ms (0.74 ms、1.19 ms)。
-  変調器の表の弱い項を 16 ビットにして 0.76 ms (3e-6 とモード A は変わらない)。次は Phase 7 の残り (Ref-2 / Ref-3 など)。
+  変調器の表の弱い項を 16 ビットにして 0.76 ms (3e-6 とモード A は変わらない)。出力段の F 群のウォームアップを 4 行にして
+  0.74 ms (0.73 ms、1.16 ms)。次は Phase 7 の残り (Ref-2 / Ref-3 など)。
 - 決定事項、根拠、ロードマップ、進捗は `docs/PLAN.md` にある。設計判断を変えたときは `docs/PLAN.md` も更新する。
 
 ## コマンド
@@ -231,6 +232,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 - 出力段の F 群 (`ref1.out`、1 スレッド = 1 区間) は、ワークグループの区間の次の B 行の入出力をワークグループのメモリにまとめて
   読み書きする (スレッドごとに離れた行を読むと遅い)。本番の区間は 28 (`export.NATIVE_OUT_SEG`)、W は n を融合するとき 32・
   しないとき 16、B 8 (`CSRT_OUT_WG`・`CSRT_OUT_B`)。ワークグループのメモリは 16 KB 以内 (wgpu の既定の下限)。
+- 本番の F 群のウォームアップは 4 行 (`export.NATIVE_OUT_WARM`。CUDA 版の 8 行によらない)。誤差は 1 行で 1/300 以下に縮み、
+  `test_out_warmup_converges` が全区間の先頭を float64 で流して押さえる。出力段の回路や表を変えたらこの試験で確かめる。
 - 線形ブロック n の直達項は、書き出しで F 群の DvN0・DyN1 に畳み込む (n の出力は C x だけ)。n が漸化式のブロックで、チャンクが
   区間と同じなら (モード C の既定)、n を F 群のカーネルに融合する (`LinearBlock::rec_fuse`・`program_scan`、`Ref1::fused`)。
   N と qN の行は読み書きせず、F 群が区間の終端の値を書き、2 回目は qN = w[s] · Pc[j] + C x_j をその場で作る。固定点は 2 回のまま

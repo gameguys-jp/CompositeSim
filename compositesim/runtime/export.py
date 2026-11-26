@@ -390,6 +390,10 @@ def linear_block(bw: BundleWriter, name: str, sys: TapSystem, n: int, L: int, x0
 
 NATIVE_CHUNK_A = 20  # 線形ブロック a のチャンク長の目安 (偶数で窓の 2 行をまとめられる。RTX 3090 Ti でモード A・C とも最速の近く)
 NATIVE_OUT_SEG = 28  # 出力段の F 群の区間長 (n の融合後、RTX 3090 Ti で 20〜28 が速く 35 は遅い。n の約数でなければ `Ref1Gpu` の値)
+# 出力段の F 群のウォームアップの行数。誤差は 1 行で 1/300 以下に縮み (前の行の N を通る帰還だけ。線形部の固有値は 1e-15)、
+# float64 で全区間の先頭を流すと 4 行で最悪 1.2e-10 V (100 % のカラーバー。PLAN §9、`test_out_warmup_converges`)。
+# 区間 28 + 4 = 32 行がカーネルの読み書きの組 (B = 8 行) に割り切れる
+NATIVE_OUT_WARM = 4
 
 
 def divisor_near(n: int, target: int, lo: int = 8, hi: int = 64, even: bool = False) -> int:
@@ -644,7 +648,7 @@ def export_ref1(g, path: str | Path | None, seg: int | None = None, bw: BundleWr
 
     reduce: 線形ブロック a・b・n の状態を平衡化で減らし (`ref1_reduced`)、変調器の表の弱い項を 16 ビットにするか落とす (`mod_terms`)。
     モード C。値は誤差の上限 [V] (ブロックごと)。
-    seg: 出力段の F 群の区間長。既定は `NATIVE_OUT_SEG`。
+    seg: 出力段の F 群の区間長。既定は `NATIVE_OUT_SEG`。ウォームアップは `NATIVE_OUT_WARM` 行 (`Ref1Gpu` の warm によらない)。
     chunks: 線形ブロックごとのチャンク長 (名前 → L、n の約数)。既定は `Ref1Gpu` と同じ。a は `NATIVE_CHUNK_A` に近い
     偶数の約数 (論理出力が変わらない 2 サンプルの組を 1 つのスロットにまとめ、テプリッツの分が軽くなる短いチャンクが速い)。
     typed_a: a の窓を画素の種類ごとのスロットにする (`window_plan`。組めないか False なら 2 サンプルの組のスロット)。
@@ -654,12 +658,14 @@ def export_ref1(g, path: str | Path | None, seg: int | None = None, bw: BundleWr
 
     own = bw is None
     bw = BundleWriter() if own else bw
-    n, warm = g.n, g.warm
+    n, warm = g.n, NATIVE_OUT_WARM
     seg = int(seg or (NATIVE_OUT_SEG if n % NATIVE_OUT_SEG == 0 else g.seg))
     lo, inv, NS, P, J, NT = g.mod_par
     R, nF = g.r_ext, len(g.F)
     dk = g.model.out_dk
     NN = dk.BN0.shape[1]
+    if np.any(dk.state_rates()[g.F] ** warm >= 1e-7):  # `Ref1Gpu` が F 群を選ぶ基準 (線形部) をウォームアップの行数で
+        raise ValueError("出力段の F 群の状態がウォームアップの行数に対して遅すぎます")
     if n % P or n % seg or J > 4 or nF > 4 or NN != 4 or len(g.sig_names) > 32:
         raise NotImplementedError("n は位相の数と区間長の倍数、表の記憶 J ≤ 4、|F| ≤ 4、NN = 4、信号 ≤ 32 本")
     iv = g.init_vals
