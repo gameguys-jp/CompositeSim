@@ -398,6 +398,22 @@ pub struct LinearBlock {
     mur: wgpu::Buffer,
     pub w: wgpu::Buffer,
     e: wgpu::Buffer,
+    /// チャンクの中を漸化式で回す (状態の少ないブロック)。None ならテプリッツの行列積
+    rec: Option<RecCoef>,
+}
+
+/// 漸化式の係数 (実の状態、f32 でシェーダに焼き込む)。x_{k+1} = A x_k + B v_k、y_k = C x_k + D v_k (v はタップの値)、
+/// チャンクの終端の状態 → 列の座標 b = x X0。
+pub struct RecCoef {
+    d: usize,
+    m: usize,
+    a: Vec<f32>,
+    b: Vec<f32>,
+    cm: Vec<f32>,
+    dm: Vec<f32>,
+    /// タップ (信号、遅れ) の組を並べたもの
+    taps: Vec<u32>,
+    x0: Vec<f32>,
 }
 
 impl LinearBlock {
@@ -418,7 +434,9 @@ impl LinearBlock {
         if tw.len() != (ka * l * p) as usize {
             return Err(format!("{name}.Tw の大きさ"));
         }
-        let mut tp = tw;
+        let rec_on = bd.scalar(&k("rec")).unwrap_or(0.0) != 0.0;
+        // rec では Tw (チャンクの中の応答) は使わない
+        let mut tp = if rec_on { Vec::new() } else { tw };
         let units = bd.u32(&k("units"))?;
         let n_units = (units.len() / 3) as u32;
         let n_scan = units.chunks(3).filter(|u| u[1] != 2).count() as u32;
@@ -439,6 +457,26 @@ impl LinearBlock {
         if t > 256 * 16 {
             return Err(format!("{name}: タイルが多すぎます ({t})"));
         }
+        let rec = if rec_on {
+            let a = bd.f32(&k("rA"))?;
+            let d = (a.len() as f64).sqrt().round() as usize;
+            let taps = bd.u32(&k("rtaps"))?;
+            let m = taps.len() / 2;
+            let rc = RecCoef { d, m, a, b: bd.f32(&k("rB"))?, cm: bd.f32(&k("rC"))?, dm: bd.f32(&k("rD"))?, taps, x0: bd.f32(&k("rX0"))? };
+            let pu = p as usize;
+            if d == 0 || rc.a.len() != d * d || rc.b.len() != d * m || rc.cm.len() != pu * d || rc.dm.len() != pu * m || rc.x0.len() != d * c as usize {
+                return Err(format!("{name}: 漸化式の係数の大きさ"));
+            }
+            if c == 0 || c_scan * 64 * 4 > 12 * 1024 {
+                return Err(format!("{name}: 漸化式のブロックは状態があり、走査の列が 48 以下 (c_scan = {c_scan})"));
+            }
+            if rc.taps.chunks(2).any(|t| t[1] > h || (bits && t[0] >= 32) || (!bits && t[0] >= n_sig)) {
+                return Err(format!("{name}: 漸化式のタップが範囲外"));
+            }
+            Some(rc)
+        } else {
+            None
+        };
         let f = 4u64;
         Ok(LinearBlock {
             name: name.to_string(),
@@ -463,6 +501,7 @@ impl LinearBlock {
             mur: gpu.upload(&k("mur"), &mur),
             w: gpu.storage(&k("w"), f * (s as u64 + 1) * c.max(1) as u64),
             e: gpu.storage(&k("e"), f * t as u64 * c.max(1) as u64),
+            rec,
         })
     }
 
@@ -493,6 +532,30 @@ impl LinearBlock {
             ((in_row0 - self.h) * self.n_sig, self.l * self.n_sig)
         };
         let nm = &self.name;
+        if let Some(rc) = &self.rec {
+            // 1. チャンクごとにゼロ状態から漸化式: 強制応答を出力に書き、終端の状態 → b (局所のスキャンまで)
+            let ks = rec_k_src(self, rc, in_row0, out_row0 * self.p, off.is_some());
+            let p1 = pipes.get(gpu, &format!("{nm}.rec_k"), &ks)?;
+            let mut bufs: Vec<&wgpu::Buffer> = vec![input, &self.w, &self.e, &self.units, &self.mu, out];
+            if let Some(o) = off {
+                bufs.push(o);
+            }
+            prog.dispatch(gpu, &format!("{nm}.rec_k"), &p1, &bufs, [self.t, 1, 1]);
+            // 2. 繰り上がりと修正 (行列積のときと同じ)
+            let pf = pipes.get(gpu, "scan_fix", &scan_fix_src(self.s, self.c, self.r, self.t, self.n_scan, self.n_units))?;
+            prog.dispatch(gpu, &format!("{nm}.scan_fix"), &pf, &[&self.w, &self.e, &self.z0, &self.units, &self.mu, &self.mur],
+                          [self.t, 1, 1]);
+            // 3. 自由応答 w[s] · Pc を足す (と次のフレームの z0)
+            let fs = rec_free_src(self, out_row0 * self.p, commit);
+            let p2 = pipes.get(gpu, &format!("{nm}.rec_free"), &fs)?;
+            let mut bufs: Vec<&wgpu::Buffer> = vec![&self.w, &self.tp, out];
+            if commit {
+                bufs.push(&self.mm);
+                bufs.push(&self.z0);
+            }
+            prog.dispatch(gpu, &format!("{nm}.rec_free"), &p2, &bufs, [(self.s * self.l).div_ceil(256), 1, 1]);
+            return Ok(prog);
+        }
         if self.c > 0 {
             // 1. b = 窓 · Kc と、その後処理で局所のスキャン (w、E)
             let (s, c, t) = (self.s, self.c, self.t);
@@ -671,4 +734,230 @@ fn main(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) wid
 }}
 "#
     )
+}
+
+/// f32 の定数をシェーダの式に (最短で戻せる 10 進の指数表記、負は括弧)。
+fn lit(v: f32) -> String {
+    if v < 0.0 { format!("({v:e})") } else { format!("{v:e}") }
+}
+
+/// Σ k_i · x_i (0 の係数は飛ばす)。fma の入れ子。
+fn lin(terms: &[(f32, String)]) -> String {
+    let mut e = String::from("0.0");
+    for (k, x) in terms.iter().filter(|(k, _)| *k != 0.0) {
+        e = format!("fma({}, {x}, {e})", lit(*k));
+    }
+    e
+}
+
+/// 漸化式の 1 回目: 1 スレッド = 1 チャンク、1 ワークグループ = 1 タイル (64 チャンク)。
+/// ゼロ状態から L サンプル回し、強制応答 C x + D v (+ OFF) を出力に書く。終端の状態 x から b = x X0 を作り、
+/// 走査の列はワークグループのメモリで局所のスキャンをして w と E に (行列積の後処理と同じ値)、写す列は w[s + h] に書く。
+///
+/// 出力は U サンプルずつワークグループのメモリを通して書く (チャンクの中は連続なので、隣のスレッドが隣の語に書く。
+/// 直接書くより 3090 Ti で 1.5〜2 倍速い)。入力も通せる (CSRT_REC_STAGE) が、L1 に乗るので通さない方が速い。
+/// 遅れたタップは、信号ごとに前の値をレジスタで持ち回す (チャンクの頭で前の行から読む)。
+fn rec_k_src(lb: &LinearBlock, rc: &RecCoef, row0: u32, c_base: u32, off: bool) -> String {
+    let (d, m, p, c, cs) = (rc.d, rc.m, lb.p as usize, lb.c as usize, lb.c_scan as usize);
+    let l = lb.l as usize;
+    // 1 行の語数 (bits は 1 語)
+    let nw = if lb.bits { 1 } else { lb.n_sig as usize };
+    let pad = |x: usize| if x % 2 == 0 { x + 1 } else { x };
+    // U: L の約数で、入出力の段のメモリが 12 KB に入る最大
+    // 段を通すか (調整用に CSRT_REC_STAGE = 0: なし、1: 出力、2: 入力、3: 両方)
+    let st: u32 = std::env::var("CSRT_REC_STAGE").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
+    let (stage_out, stage_in) = (st & 1 != 0, st & 2 != 0);
+    let need = |u: usize| 64 * (if stage_in { pad(u * nw) } else { 0 } + if stage_out { pad(u * p) } else { 0 }) * 4;
+    let u = (1..=l).rev().filter(|u| l % u == 0).find(|&u| need(u) <= 12 * 1024).unwrap_or(1);
+    let (is, os) = (if stage_in { pad(u * nw) } else { 0 }, if stage_out { pad(u * p) } else { 0 });
+    let a_ty = if lb.bits { "u32" } else { "f32" };
+    let zero = if lb.bits { "0u" } else { "0.0" };
+    // 信号 (bits は語 0) ごとの最大の遅れ
+    let sig_of = |q: usize| if lb.bits { 0 } else { rc.taps[2 * q] as usize };
+    let mut maxlag = vec![0usize; nw];
+    let mut used = vec![false; nw];
+    for q in 0..m {
+        let g = sig_of(q);
+        used[g] = true;
+        maxlag[g] = maxlag[g].max(rc.taps[2 * q + 1] as usize);
+    }
+    let mut s = String::new();
+    let _ = writeln!(
+        s,
+        "@group(0) @binding(0) var<storage, read> A: array<{a_ty}>;\n@group(0) @binding(1) var<storage, read_write> Wt: array<f32>;\n@group(0) @binding(2) var<storage, read_write> E: array<f32>;\n@group(0) @binding(3) var<storage, read> U: array<u32>;\n@group(0) @binding(4) var<storage, read> MU: array<f32>;\n@group(0) @binding(5) var<storage, read_write> Y: array<f32>;"
+    );
+    if off {
+        let _ = writeln!(s, "@group(0) @binding(6) var<storage, read> OFF: array<f32>;");
+    }
+    let _ = writeln!(
+        s,
+        "const S: u32 = {}u;\nconst L: u32 = {l}u;\nconst C: u32 = {c}u;\nconst CS: u32 = {}u;\nconst NU: u32 = {}u;\nconst NW: u32 = {nw}u;\nconst UB: u32 = {u}u;\nvar<workgroup> Bw: array<f32, {}>;",
+        lb.s,
+        cs.max(1),
+        lb.n_scan,
+        64 * cs.max(1),
+    );
+    if stage_in {
+        let _ = writeln!(s, "var<workgroup> Inb: array<{a_ty}, {}>;", 64 * is);
+    }
+    if stage_out {
+        let _ = writeln!(s, "var<workgroup> Outb: array<f32, {}>;", 64 * os);
+    }
+    let _ = writeln!(
+        s,
+        "@compute @workgroup_size(64)\nfn main(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) wid: vec3<u32>) {{\n  let t = lid.x;\n  let s0 = wid.x * 64u;\n  let s = s0 + t;\n  let live = s < S;\n  let rb = {row0}u + s * L;"
+    );
+    for i in 0..d {
+        let _ = writeln!(s, "  var x{i} = 0.0;");
+    }
+    for g in 0..nw {
+        for k in 1..=maxlag[g] {
+            let _ = writeln!(s, "  var h{g}_{k} = {zero};\n  if (live) {{ h{g}_{k} = A[(rb - {k}u) * NW + {g}u]; }}");
+        }
+    }
+    let _ = writeln!(s, "  for (var jb = 0u; jb < L; jb = jb + UB) {{");
+    if stage_in {
+        let _ = writeln!(
+            s,
+            "    for (var e = t; e < 64u * UB * NW; e = e + 64u) {{\n      let ch = e / (UB * NW);\n      let o = e % (UB * NW);\n      var v = {zero};\n      if (s0 + ch < S) {{ v = A[({row0}u + (s0 + ch) * L + jb) * NW + o]; }}\n      Inb[ch * {is}u + o] = v;\n    }}\n    workgroupBarrier();"
+        );
+    }
+    let _ = writeln!(s, "    if (live) {{\n      for (var jj = 0u; jj < UB; jj = jj + 1u) {{");
+    for g in 0..nw {
+        if used[g] {
+            if stage_in {
+                let _ = writeln!(s, "        let c{g} = Inb[t * {is}u + jj * NW + {g}u];");
+            } else {
+                let _ = writeln!(s, "        let c{g} = A[(rb + jb + jj) * NW + {g}u];");
+            }
+        }
+    }
+    for q in 0..m {
+        let (sig, lag) = (rc.taps[2 * q] as usize, rc.taps[2 * q + 1] as usize);
+        let g = sig_of(q);
+        let src = if lag == 0 { format!("c{g}") } else { format!("h{g}_{lag}") };
+        if lb.bits {
+            let _ = writeln!(s, "        let v{q} = f32(({src} >> {sig}u) & 1u);");
+        } else {
+            let _ = writeln!(s, "        let v{q} = {src};");
+        }
+    }
+    for q in 0..p {
+        let mut tm: Vec<(f32, String)> = (0..d).map(|i| (rc.cm[q * d + i], format!("x{i}"))).collect();
+        tm.extend((0..m).map(|t| (rc.dm[q * m + t], format!("v{t}"))));
+        let o = if off { format!(" + OFF[{q}u]") } else { String::new() };
+        if stage_out {
+            let _ = writeln!(s, "        Outb[t * {os}u + jj * {p}u + {q}u] = {}{o};", lin(&tm));
+        } else {
+            let _ = writeln!(s, "        Y[{c_base}u + (s * L + jb + jj) * {p}u + {q}u] = {}{o};", lin(&tm));
+        }
+    }
+    for i in 0..d {
+        let mut tm: Vec<(f32, String)> = (0..d).map(|k| (rc.a[i * d + k], format!("x{k}"))).collect();
+        tm.extend((0..m).map(|t| (rc.b[i * m + t], format!("v{t}"))));
+        let _ = writeln!(s, "        let n{i} = {};", lin(&tm));
+    }
+    for i in 0..d {
+        let _ = writeln!(s, "        x{i} = n{i};");
+    }
+    for g in 0..nw {
+        for k in (1..=maxlag[g]).rev() {
+            let prev = if k == 1 { format!("c{g}") } else { format!("h{g}_{}", k - 1) };
+            let _ = writeln!(s, "        h{g}_{k} = {prev};");
+        }
+    }
+    let _ = writeln!(s, "      }}\n    }}");
+    if stage_out {
+        let _ = writeln!(
+            s,
+            "    workgroupBarrier();\n    for (var e = t; e < 64u * UB * {p}u; e = e + 64u) {{\n      let ch = e / (UB * {p}u);\n      let o = e % (UB * {p}u);\n      if (s0 + ch < S) {{ Y[{c_base}u + ((s0 + ch) * L + jb) * {p}u + o] = Outb[ch * {os}u + o]; }}\n    }}"
+        );
+    }
+    if stage_in || stage_out {
+        let _ = writeln!(s, "    workgroupBarrier();");
+    }
+    let _ = writeln!(s, "  }}\n  if (live) {{");
+    for col in 0..c {
+        let tm: Vec<(f32, String)> = (0..d).map(|i| (rc.x0[i * c + col], format!("x{i}"))).collect();
+        if col < cs {
+            let _ = writeln!(s, "    Bw[t * CS + {col}u] = {};", lin(&tm));
+        } else {
+            let _ = writeln!(
+                s,
+                "    {{\n      let h = U[(NU + {}u) * 3u + 2u];\n      if (s + h <= S) {{ Wt[(s + h) * C + {col}u] = {}; }}\n    }}",
+                col - cs,
+                lin(&tm)
+            );
+        }
+    }
+    s.push_str(
+        r#"  }
+  workgroupBarrier();
+  let tile = wid.x;
+  for (var u = t; u < NU; u = u + 64u) {
+    let col = U[u * 3u];
+    let r0 = tile * 64u;
+    if (U[u * 3u + 1u] == 0u) {
+      let mu = MU[C + col];
+      var v = 0.0;
+      for (var j = 0u; j < 64u; j = j + 1u) {
+        let sj = r0 + j;
+        if (sj >= S) { break; }
+        v = fma(mu, v, Bw[j * CS + col]);
+        Wt[(sj + 1u) * C + col] = v;
+      }
+      E[tile * C + col] = v;
+    } else {
+      let mr = MU[C + col];
+      let mi = MU[C + col + 1u];
+      var vr = 0.0;
+      var vi = 0.0;
+      for (var j = 0u; j < 64u; j = j + 1u) {
+        let sj = r0 + j;
+        if (sj >= S) { break; }
+        let nr = fma(mr, vr, fma(-mi, vi, Bw[j * CS + col]));
+        let ni = fma(mr, vi, fma(mi, vr, Bw[j * CS + col + 1u]));
+        vr = nr;
+        vi = ni;
+        Wt[(sj + 1u) * C + col] = vr;
+        Wt[(sj + 1u) * C + col + 1u] = vi;
+      }
+      E[tile * C + col] = vr;
+      E[tile * C + col + 1u] = vi;
+    }
+  }
+}
+"#,
+    );
+    s
+}
+
+/// 漸化式の 2 回目: 1 スレッド = 1 サンプル。自由応答 w[s] · Pc[:, j·p + q] を出力に足す。
+/// z0 なら、ワークグループ 0 が次のフレームの z0 = w[S] · MM を書く (このディスパッチで Z0 を読むものはない)。
+fn rec_free_src(lb: &LinearBlock, c_base: u32, z0: bool) -> String {
+    let (c, l, p) = (lb.c, lb.l, lb.p);
+    let mut s = String::from(
+        "@group(0) @binding(0) var<storage, read> Wst: array<f32>;\n@group(0) @binding(1) var<storage, read> PC: array<f32>;\n@group(0) @binding(2) var<storage, read_write> Y: array<f32>;\n",
+    );
+    if z0 {
+        s.push_str("@group(0) @binding(3) var<storage, read> MM: array<f32>;\n@group(0) @binding(4) var<storage, read_write> Z0: array<f32>;\n");
+    }
+    let _ = writeln!(
+        s,
+        "const S: u32 = {}u;\nconst L: u32 = {l}u;\nconst C: u32 = {c}u;\n@compute @workgroup_size(256)\nfn main(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) wid: vec3<u32>) {{",
+        lb.s
+    );
+    if z0 {
+        s.push_str("  if (wid.x == 0u) {\n    for (var col = lid.x; col < C; col = col + 256u) {\n      var acc = 0.0;\n      for (var i = 0u; i < C; i = i + 1u) { acc = fma(Wst[S * C + i], MM[i * C + col], acc); }\n      Z0[col] = acc;\n    }\n  }\n");
+    }
+    s.push_str("  let i = wid.x * 256u + lid.x;\n  if (i < S * L) {\n    let s = i / L;\n    let j = i % L;\n");
+    for q in 0..p {
+        let _ = writeln!(
+            s,
+            "    {{\n      var acc = 0.0;\n      for (var col = 0u; col < C; col = col + 1u) {{ acc = fma(Wst[s * C + col], PC[col * {}u + j * {p}u + {q}u], acc); }}\n      let o = {c_base}u + i * {p}u + {q}u;\n      Y[o] = Y[o] + acc;\n    }}",
+            l * p
+        );
+    }
+    s.push_str("  }\n}\n");
+    s
 }

@@ -20,7 +20,7 @@ from pathlib import Path
 import numpy as np
 
 from ..backend.chunked import _modal_coords
-from .lti import TapSystem
+from .lti import TapSystem, reduce_balanced
 
 _DT = {"f32": np.float32, "f64": np.float64, "i32": np.int32, "u32": np.uint32}
 
@@ -97,12 +97,18 @@ def chunk_matrices(sys: TapSystem, L: int) -> dict:
     }
 
 
+REC_MAX_D = 8  # 状態がこれ以下のブロックは、チャンクの中を漸化式で回す (`linear_block` の rec)
+
+
 def linear_block(bw: BundleWriter, name: str, sys: TapSystem, n: int, L: int, x0: np.ndarray, hist: np.ndarray,
-                 bits: bool = False, scale: float = 1.0, R: int = 64, max_cond: float = 100.0, max_terms: int = 3) -> dict:  # fmt: skip
+                 bits: bool = False, scale: float = 1.0, R: int = 64, max_cond: float = 100.0, max_terms: int = 3,
+                 rec: bool | None = None) -> dict:  # fmt: skip
     """線形ブロックを書く。x0: 先頭の状態 (実数形)、hist: 前の H サンプルの信号 (H, n_sig) (bits なら u32 の語 (H,))。
 
     bits: 入力は u32 のビット (信号 i = ビット i) で、値は scale 倍 (論理の電圧) として係数に掛けておく。
-    返り値は書いた次元 (L, S, n_sig, H, p, c, terms)。
+    rec: チャンクの中の応答を、テプリッツの行列積の代わりに漸化式 (ゼロ状態から、係数はシェーダに焼き込む) で求める。
+    チャンクの先頭の状態による分 (自由応答) は w · Pc で足す (`native/runtime/src/linear.rs` の rec)。
+    None なら状態が REC_MAX_D 以下のとき。返り値は書いた次元 (L, S, n_sig, H, p, c, terms, rec)。
     """
     if n % L:
         raise ValueError(f"n = {n} がチャンク長 {L} で割り切れません")
@@ -192,17 +198,77 @@ def linear_block(bw: BundleWriter, name: str, sys: TapSystem, n: int, L: int, x0
         "terms": terms,
     }.items():
         bw.scalar(k(nm), v)
-    out = {"L": L, "S": S, "n_sig": n_sig, "H": H, "p": p, "c": c, "terms": terms}
+    if rec is None:
+        rec = 0 < d <= REC_MAX_D
+    rec = bool(rec and c)
+    bw.scalar(k("rec"), int(rec))
+    if rec:
+        # 漸化式の係数 (実の状態、タップの並び)。b = x_end X0 (チャンクの中のゼロ状態からの終端 → 列の座標)
+        bw.array(k("rA"), A)
+        bw.array(k("rB"), np.asarray(sys.B, dtype=float) * scale)
+        bw.array(k("rC"), np.asarray(sys.C, dtype=float))
+        bw.array(k("rD"), np.asarray(sys.D, dtype=float) * scale)
+        bw.array(k("rtaps"), np.array(sys.taps, dtype=np.int64).reshape(-1, 2), "u32")
+        bw.array(k("rX0"), X0m)
+    out = {"L": L, "S": S, "n_sig": n_sig, "H": H, "p": p, "c": c, "terms": terms, "rec": int(rec)}
     if c:
         out.update(X0=X0m, Xe=Xem)  # 実の状態 x ↔ 列の座標 z: z = x X0、x = z Xe
     return out
 
 
-def export_ref1(g, path: str | Path | None, seg: int | None = None, bw: BundleWriter | None = None) -> dict:
+REDUCED_CHUNK_A = 20  # モード C の線形ブロック a のチャンク長の目安 (RTX 3090 Ti で 35 より 12 % 速い)
+
+
+def divisor_near(n: int, target: int, lo: int = 8, hi: int = 64) -> int:
+    """n の約数で [lo, hi] にあり、target に最も近いもの (同じ近さなら大きい方)。"""
+    cand = [L for L in range(lo, hi + 1) if n % L == 0]
+    if not cand:
+        raise ValueError(f"n = {n} に [{lo}, {hi}] の約数がありません")
+    return min(cand, key=lambda L: (abs(L - target), -L))
+
+
+def _terms(L: int) -> int:
+    """チャンク長 L で写す列に回すチャンクの数の上限 (L = 35 で 3。|λ| ≈ 0.645 の縮退に近い組が L·J ≈ 70 で消える)。"""
+    return max(3, -(-105 // L))
+
+
+def ref1_reduced(g, tol: float = 1e-7) -> dict[str, tuple[TapSystem, np.ndarray]]:
+    """モード C: Ref-1 の線形ブロック a・b・n を平衡化と特異摂動で縮める (`lti.reduce_balanced`)。
+
+    入力の振れ幅は実行時に取りうる範囲の上限で重みをかける (誤差の上限 2 Σσ ≤ tol [V] は入力の全範囲で成り立つ):
+    - a: 論理出力のビット (0 か V_LOGIC)。
+    - b: 変調器 (U と V) の細かい点の値を表の係数の範囲 (B スプラインは係数の凸結合) で押さえ、縮めたタップ QE で写す。
+    - n: 出力段の表の係数の範囲 (N は表の係数の凸結合) と動作点の差。
+    返り値: 名前 → (縮めた系、先頭の状態)。a は定常 (直流は特異摂動で元と同じ)、n は元の状態を写す。
+    """
+    from ..circuit.ref1 import V_LOGIC
+
+    iv = g.init_vals
+    out = {}
+    ra = reduce_balanced(g.sys_a, V_LOGIC, tol)
+    out["a"] = (ra.sys, ra.sys.steady_state(np.asarray(iv["v0"], dtype=float)))
+    u_op = g.model.fd_u.u_op
+    rng = max(np.abs(tb.coef_f - u_op).max() for tb in g.model.mod.fine)
+    rb = reduce_balanced(g.lti_b.sys, 2.0 * np.abs(g.QE).sum(axis=0) * rng, tol)
+    out["b"] = (rb.sys, np.zeros(rb.sys.d))
+    NN = g.model.out_dk.BN0.shape[1]
+    N0 = np.asarray(iv["N0"], dtype=float)
+    tab = g.tab_coef.double().cpu().numpy()[..., :NN]
+    rn = reduce_balanced(g.lti_n.sys, np.abs(tab - N0).max(axis=tuple(range(tab.ndim - 1))), tol)
+    out["n"] = (rn.sys, rn.Ti @ np.asarray(iv["zN"], dtype=float))
+    return out
+
+
+def export_ref1(g, path: str | Path | None, seg: int | None = None, bw: BundleWriter | None = None,
+                reduce: float | None = None, chunks: dict[str, int] | None = None) -> dict:  # fmt: skip
     """Ref-1 の生成側 (`Ref1Gpu`、device="cpu" で作ったもの) を、本番のランタイムのバンドルに書く。
 
     `Ref1Gpu` と違い、論理出力のビット (u32) をそのまま線形ブロック a の入力にする (タップを縮めない)。
     F 群への論理入力の駆動は変調器のカーネルでビットから作る。返り値は書いた次元。
+
+    reduce: 線形ブロック a・b・n の状態を平衡化で減らす (モード C、`ref1_reduced`)。値は誤差の上限 [V]。
+    chunks: 線形ブロックごとのチャンク長 (名前 → L、n の約数)。既定は `Ref1Gpu` と同じ (縮めたときの a は
+    `REDUCED_CHUNK_A` に近い n の約数: 状態が減ると、テプリッツの分が軽くなる短いチャンクが速い)。
     """
     from ..circuit.ref1 import V_LOGIC
     from .ref1_gpu import LATENCY
@@ -221,27 +287,24 @@ def export_ref1(g, path: str | Path | None, seg: int | None = None, bw: BundleWr
     L = g.lti_a.chunk
     HB, HY = 4, max(J + 3, LATENCY)
     # ---- 線形ブロック ----
-    sa = g.sys_a
     v0 = np.asarray(iv["v0"], dtype=float)
-    xA = sa.steady_state(v0)
-    yA0 = sa.C @ xA + sa.D @ v0 + g.off_a
-    dims = {
-        "a": linear_block(
-            bw,
-            "a",
-            sa,
-            n,
-            L,
-            xA,
-            np.full(1, iv["b0"], np.uint32),
-            bits=True,
-            scale=V_LOGIC,
-        )
-    }
-    sb = g.lti_b.sys
-    dims["b"] = linear_block(bw, "b", sb, n, L, np.zeros(sb.d), np.zeros((0, 1 + max(s for s, _ in sb.taps))))
-    sn = g.lti_n.sys
-    dims["n"] = linear_block(bw, "n", sn, n, L, np.asarray(iv["zN"], dtype=float), np.zeros((0, NN)))
+    xA = g.sys_a.steady_state(v0)
+    yA0 = g.sys_a.C @ xA + g.sys_a.D @ v0 + g.off_a
+    if reduce:
+        blocks = ref1_reduced(g, reduce)
+    else:
+        blocks = {"a": (g.sys_a, xA), "b": (g.lti_b.sys, np.zeros(g.lti_b.sys.d)), "n": (g.lti_n.sys, np.asarray(iv["zN"], dtype=float))}
+    (sa, xa), (sb, xb), (sn, xn) = blocks["a"], blocks["b"], blocks["n"]
+    ch = {"a": divisor_near(n, REDUCED_CHUNK_A)} if reduce else {}
+    ch.update(chunks or {})
+    Lb = {nm: int(ch.get(nm, L)) for nm in ("a", "b", "n")}
+    dims = {"a": linear_block(bw, "a", sa, n, Lb["a"], xa, np.full(1, iv["b0"], np.uint32), bits=True, scale=V_LOGIC, max_terms=_terms(Lb["a"]))}
+    dims["b"] = linear_block(bw, "b", sb, n, Lb["b"], xb, np.zeros((0, 1 + max(s for s, _ in sb.taps))), max_terms=_terms(Lb["b"]))
+    dims["n"] = linear_block(bw, "n", sn, n, Lb["n"], xn, np.zeros((0, NN)), max_terms=_terms(Lb["n"]))
+    full = {"a": g.sys_a.d, "b": g.lti_b.sys.d, "n": g.lti_n.sys.d}
+    for nm in dims:
+        dims[nm]["d"] = blocks[nm][0].d
+        dims[nm]["d_full"] = full[nm]
     # ---- 変調器 ----
     coef = g.mod_coef.double().numpy()
     coef = np.concatenate([coef, np.zeros(coef.shape[:-1] + (4 - J,))], axis=-1)
@@ -262,13 +325,13 @@ def export_ref1(g, path: str | Path | None, seg: int | None = None, bw: BundleWr
     bw.array(k("tab"), g.tab_coef.double().numpy())  # (n0, n1, 4)
     lo0, inv0, n0s, lo1, inv1, n1s = g.tab_par
     # ---- 1 回目の N の分 (一定): q = z0 Gz + N_last Gn (z0 は線形ブロック n の列の座標) ----
-    CvL, CyL, AdL, BN0L, BN1L = g.CvL, g.CyL, g.AdL, g.BN0L, g.BN1L
+    # 線形ブロック n の出力は [Cv (Ad x + BN0 N), Cy x] (x = z + BN1 N) なので、区間の先頭の値は C z0 + D N_last
     Xe_n = dims["n"]["Xe"]
-    x_chk = np.asarray(iv["zN"]) @ dims["n"]["X0"] @ Xe_n
-    if np.abs(x_chk - iv["zN"]).max() > 1e-9 * max(np.abs(iv["zN"]).max(), 1.0):
+    x_chk = xn @ dims["n"]["X0"] @ Xe_n
+    if np.abs(x_chk - xn).max() > 1e-9 * max(np.abs(xn).max(), 1.0):
         raise ValueError("線形ブロック n の列の座標から実の状態に戻せません")
-    bw.array(k("Gz"), Xe_n @ np.vstack([CvL @ AdL, CyL]).T)
-    bw.array(k("Gn"), np.vstack([CvL @ (AdL @ BN1L + BN0L), CyL @ BN1L]).T)
+    bw.array(k("Gz"), Xe_n @ sn.C.T)
+    bw.array(k("Gn"), sn.D.T)
     # ---- デジタル部と履歴 ----
     bw.array(k("tbits"), g.tbits.numpy().astype(np.int64), "u32")
     bw.array(k("pix"), g.pix.numpy(), "i32")
@@ -406,14 +469,18 @@ def export_channel(path: str | Path | None, fs: float, config, n: int, digital=N
     return dict(sc, dims={nm: {a: b for a, b in dd.items() if not isinstance(b, np.ndarray)} for nm, dd in dims.items()})
 
 
-def export_chain(path: str | Path, fs: float, n: int, channel=None, receiver=None, ref1=None, lag: int = 4 * 910, **kw) -> dict:
-    """信号源 (ref1 = `Ref1Gpu` (device="cpu") なら Ref-1 の回路、None ならホストから渡す) → 伝送路 → 受像機を 1 つのバンドルに書く。"""
+def export_chain(path: str | Path, fs: float, n: int, channel=None, receiver=None, ref1=None, lag: int = 4 * 910,
+                 reduce: float | None = None, ref1_chunks: dict[str, int] | None = None, **kw) -> dict:  # fmt: skip
+    """信号源 (ref1 = `Ref1Gpu` (device="cpu") なら Ref-1 の回路、None ならホストから渡す) → 伝送路 → 受像機を 1 つのバンドルに書く。
+
+    reduce: Ref-1 の線形ブロックを縮める (モード C、`export_ref1`)。
+    """
     bw = BundleWriter()
     out = {"source": "ref1" if ref1 is not None else "host"}
     if ref1 is not None:
         if ref1.n != n:
             raise ValueError("Ref-1 のフレーム長が n と違います")
-        out["ref1"] = export_ref1(ref1, None, bw=bw)
+        out["ref1"] = export_ref1(ref1, None, bw=bw, reduce=reduce, chunks=ref1_chunks)
     out["ch"] = export_channel(None, fs, channel, n, bw=bw)
     out["rx"] = export_receiver(None, fs, receiver, n, lag=lag, bw=bw, **kw)
     bw.scalar("chain.ref1", float(ref1 is not None))

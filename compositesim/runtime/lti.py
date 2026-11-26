@@ -139,6 +139,112 @@ def stack(systems: list[TapSystem]) -> TapSystem:
     return TapSystem(A, B, C, D, taps)
 
 
+@dataclass
+class Reduced:
+    """`reduce_balanced` の結果。sys は縮めた系、Ti は元の状態 → 縮めた状態の写像 (定常でない初期状態用)。"""
+
+    sys: TapSystem
+    Ti: np.ndarray
+    hsv: list[np.ndarray]  # 部分 (遅いモード、速いモード) ごとの、入力に重みをかけたハンケル特異値 (降順)
+    bound: float  # 誤差の上限 2 Σ (捨てた σ) (重みをかけた入力の 2 ノルムに対する出力の 2 ノルム、出力の単位)
+
+
+def _psd_factor(W: np.ndarray) -> np.ndarray:
+    """半正定値の W = F Fᵀ となる F (固有値分解、負の丸めは 0 に)。"""
+    lam, U = np.linalg.eigh(0.5 * (W + W.T))
+    return U * np.sqrt(np.clip(lam, 0.0, None))
+
+
+def _balance(A: np.ndarray, Bw: np.ndarray, C: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """平方根法の平衡化。返り値 (σ, T, Ti) は σ > 0 の分だけ (T の列 / Ti の行は σ の降順)。"""
+    Wc = scipy.linalg.solve_discrete_lyapunov(A, Bw @ Bw.T)
+    Wo = scipy.linalg.solve_discrete_lyapunov(A.T, C.T @ C)
+    Lc, Lo = _psd_factor(Wc), _psd_factor(Wo)
+    U, s, Vt = np.linalg.svd(Lo.T @ Lc)
+    kn = int(np.sum(s > 0))
+    si = 1.0 / np.sqrt(s[:kn])
+    return s[:kn], Lc @ Vt[:kn].T * si, (si[:, None] * U[:, :kn].T) @ Lo.T
+
+
+def _residualize(Ab: np.ndarray, Bb: np.ndarray, Cb: np.ndarray, k: int):
+    """平衡化した実現の後ろの状態を定常とみなして消す (特異摂動)。返り値 (A, B, C, ΔD)。"""
+    kn = Ab.shape[0]
+    if kn == k:
+        return Ab, Bb, Cb, np.zeros((Cb.shape[0], Bb.shape[1]))
+    A11, A12, A21, A22 = Ab[:k, :k], Ab[:k, k:], Ab[k:, :k], Ab[k:, k:]
+    M = np.linalg.solve(np.eye(kn - k) - A22, np.hstack([A21, Bb[k:]]))
+    MA, MB = M[:, :k], M[:, k:]
+    return A11 + A12 @ MA, Bb[:k] + A12 @ MB, Cb[:, :k] + Cb[:, k:] @ MA, Cb[:, k:] @ MB
+
+
+def reduce_balanced(sys: TapSystem, u_scale: np.ndarray | float, tol: float, order: int | None = None,
+                    slow: float = 0.99, zero: float = 1e-13) -> Reduced:  # fmt: skip
+    """平衡化と特異摂動で状態を減らす (直流の利得はそのまま)。
+
+    u_scale: タップ入力ごとの振れ幅の上限 (同じ信号の遅れたタップも同じ値)。入力を u_scale 倍した系で
+    ハンケル特異値 σ を求め、捨てた σ の和の 2 倍 (H∞ の誤差の上限) が tol 以下になるだけ捨てる
+    (order を与えれば、残す状態の数)。
+
+    1. 遅いモード (|λ| > slow) と速いモードを順序つきの実シュール形とシルベスタ方程式で分け、別々に平衡化する
+       (|λ| ≈ 1 のモードとまとめるとグラミアンの桁が開き、上限より大きな数値の誤差が出る)。
+    2. それぞれ平方根法で平衡化し、数値的に 0 の σ (全体の最大の zero 倍以下) の状態は除く (誤差は丸めの程度)。
+    3. 両方の σ を合わせて小さい順に捨て、捨てる状態を定常とみなして消す (特異摂動)。離散時間の特異摂動は
+       z = 1 (直流) で元の系と一致する。
+    """
+    A, B, C, D = (np.asarray(m, dtype=float) for m in (sys.A, sys.B, sys.C, sys.D))
+    d, m = B.shape
+    w = np.broadcast_to(np.asarray(u_scale, dtype=float), (m,))
+    if d == 0:
+        return Reduced(sys, np.zeros((0, 0)), [], 0.0)
+    # 1. 遅いモードを前に集めて分ける: P = Z [[I, X], [0, I]] で A をブロック対角に
+    Ts, Z, k1 = scipy.linalg.schur(A, output="real", sort=lambda x, y: np.hypot(x, y) > slow)
+    if 0 < k1 < d:
+        X = scipy.linalg.solve_sylvester(Ts[:k1, :k1], -Ts[k1:, k1:], -Ts[:k1, k1:])
+    else:
+        X = np.zeros((k1, d - k1))
+    P = Z.copy()
+    P[:, k1:] += Z[:, :k1] @ X
+    Pi = Z.T.copy()
+    Pi[:k1] -= X @ Z.T[k1:]
+    parts = []
+    for sl in (slice(0, k1), slice(k1, d)):
+        if sl.start == sl.stop:
+            continue
+        Ap, Bp, Cp = Pi[sl] @ A @ P[:, sl], Pi[sl] @ B, C @ P[:, sl]
+        s, T, Ti = _balance(Ap, Bp * w, Cp)
+        parts.append((s, Ti @ Ap @ T, Ti @ Bp, Cp @ T, Ti @ Pi[sl]))
+    smax = max((p[0][0] for p in parts if len(p[0])), default=0.0)
+    if not smax > 0:
+        raise ValueError("可制御・可観測な状態がありません")
+    # 2-3. 小さい σ から捨てる (数値的に 0 のものは数えずに除く)
+    sv = sorted((v, j) for j, p in enumerate(parts) for v in p[0] if v > zero * smax)
+    limit = len(sv) if order is None else max(len(sv) - int(order), 0)
+    acc, n_drop = 0.0, 0
+    for v, _ in sv[:limit]:
+        if order is None and acc + 2.0 * v > tol:
+            break
+        acc += 2.0 * v
+        n_drop += 1
+    kept = sv[n_drop:]
+    As, Bs, Cs, Tis = [], [], [], []
+    Dr = D.copy()
+    for j, (s, Ab, Bb, Cb, Tib) in enumerate(parts):
+        kn = int(np.sum(s > zero * smax))
+        k = sum(1 for _, jj in kept if jj == j)  # σ は降順なので、残すのは前の k 個
+        Ar, Br, Cr, dD = _residualize(Ab[:kn, :kn], Bb[:kn], Cb[:, :kn], k)
+        As.append(Ar)
+        Bs.append(Br)
+        Cs.append(Cr)
+        Tis.append(Tib[:k])
+        Dr = Dr + dD
+    Ar = scipy.linalg.block_diag(*As)
+    rho0 = np.abs(np.linalg.eigvals(A)).max()
+    if Ar.shape[0] and np.abs(np.linalg.eigvals(Ar)).max() > rho0 * (1 + 1e-9) + 1e-12:
+        raise ValueError("縮めた系が元の系より不安定になりました (σ の近い組を分けた可能性)")
+    sysr = TapSystem(Ar, np.vstack(Bs), np.hstack(Cs), Dr, list(sys.taps))
+    return Reduced(sysr, np.vstack(Tis), [p[0] for p in parts], acc)
+
+
 class StreamLti:
     """`TapSystem` のストリーム評価 (GPU)。`step(signals (n, n_sig))` → y (n, p)。1 回の長さ n は固定 (チャンク長の倍数)。
 

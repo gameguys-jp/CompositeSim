@@ -171,6 +171,45 @@ def test_ref1_native_matches_cuda(ref1_bundle):
     assert np.abs(y - yc).max() / np.ptp(y_ref) < 3e-6
 
 
+@pytest.fixture(scope="module")
+def ref1_reduced(ref1_bundle, tmp_path_factory):
+    """モード C: 線形ブロック a・b・n を平衡化で縮めたバンドル (b と n は漸化式のカーネル)。"""
+    from compositesim.runtime.export import export_ref1
+    from compositesim.runtime.ref1_gpu import Ref1Gpu
+
+    model, codes, n, start = ref1_bundle[:4]
+    path = tmp_path_factory.mktemp("ref1_red")
+    d = export_ref1(Ref1Gpu(model, n, codes, start=start, passes=2, device="cpu"), path, reduce=1e-7)
+    return path, d
+
+
+def test_ref1_reduced_matches_table(ref1_bundle, ref1_reduced):
+    """縮めた Ref-1 も、表の参照との差は縮めないものと同じ基準 (float32 の丸めの程度) に入る。"""
+    from compositesim.runtime.ref1_gpu import LATENCY
+
+    _, _, n, start, y_ref, _ = ref1_bundle
+    path, d = ref1_reduced
+    dims = d["dims"]
+    assert dims["a"]["d"] < 0.6 * dims["a"]["d_full"] and dims["b"]["d"] <= 8 and dims["n"]["d"] <= 8
+    assert dims["b"]["rec"] and dims["n"]["rec"] and not dims["a"]["rec"]
+    y, _ = native_rt.ref1_run(path, 1, n, checked=True)
+    k = np.arange(start, start + n - LATENCY)
+    err = np.abs(y[0][k - start + LATENCY] - y_ref[k - start])[2000:]
+    assert err.max() / np.ptp(y_ref) < 2e-6
+
+
+@pytest.mark.skipif(not torch_cuda(), reason="CUDA がない")
+def test_ref1_reduced_matches_cuda(ref1_bundle, ref1_reduced):
+    """縮めた Ref-1 の 3 フレームを、縮めない PyTorch 版 (`Ref1Gpu`) と比べる (状態の持ち越しと固定点の 2 回目を含む)。"""
+    from compositesim.runtime.ref1_gpu import Ref1Gpu
+
+    model, codes, n, start, y_ref, _ = ref1_bundle
+    y, _ = native_rt.ref1_run(ref1_reduced[0], 3, n)
+    g = Ref1Gpu(model, n, codes, start=start, passes=2)
+    yc = np.stack([g.step().double().cpu().numpy() for _ in range(3)])
+    assert np.abs(y - yc).max() / np.ptp(y_ref) < 3e-6
+
+
 # ---- 受像機・伝送路・鎖 ----
 
 
@@ -253,7 +292,7 @@ def test_channel_noise_matches_cuda(tmp_path):
     _check_rows(rows, idx, *_fields_rows([f for _ in xs for f in rt.step()]))
 
 
-def _ref1_chain(model, codes, path):
+def _ref1_chain(model, codes, path, reduce=None):
     """Ref-1 の回路 → 受像機 (くし形) の鎖のバンドルを書く。返り値: (n, start, fs, 受像機の設定, export_chain の返り値)。"""
     from compositesim.receiver import ReceiverConfig
     from compositesim.runtime.export import export_chain
@@ -263,18 +302,19 @@ def _ref1_chain(model, codes, path):
     vt = model.gen.video_timing(fsc)
     n, start, fs = vt.samples_per_frame, vt.frame_offset(0) + LATENCY, 1.0 / model.T
     rcfg = ReceiverConfig.for_timing(vt, width=640, picture=model.gen.picture_window(fsc), yc="comb")
-    d = export_chain(path, fs, n, receiver=rcfg, ref1=Ref1Gpu(model, n, codes, start=start, passes=2, device="cpu"))
+    d = export_chain(path, fs, n, receiver=rcfg, ref1=Ref1Gpu(model, n, codes, start=start, passes=2, device="cpu"), reduce=reduce)
     return n, start, fs, rcfg, d
 
 
 @pytest.mark.skipif(not torch_cuda(), reason="CUDA がない")
-def test_ref1_chain_native_matches_cuda(ref1_bundle, tmp_path):
-    """Ref-1 の回路 → 伝送路 → 受像機の鎖全体を、CUDA 版の ChainRuntime (Ref1Source) と比べる。"""
+@pytest.mark.parametrize("reduce", [None, 1e-7], ids=["full", "reduced"])
+def test_ref1_chain_native_matches_cuda(ref1_bundle, tmp_path, reduce):
+    """Ref-1 の回路 → 伝送路 → 受像機の鎖全体を、CUDA 版の ChainRuntime (Ref1Source、縮めない) と比べる。"""
     from compositesim.runtime.chain import ChainRuntime, Ref1Source
     from compositesim.runtime.ref1_gpu import Ref1Gpu
 
     model, codes = ref1_bundle[:2]
-    n, start, fs, rcfg, d = _ref1_chain(model, codes, tmp_path)
+    n, start, fs, rcfg, d = _ref1_chain(model, codes, tmp_path, reduce=reduce)
     _, info, rows, idx = native_rt.chain_run(tmp_path, 3, (d["rx"]["H2"], d["rx"]["W"]), max_rows=2000)
     assert info["late"] == 0
     rt = ChainRuntime(Ref1Source(Ref1Gpu(model, n, codes, start=start, passes=2)), fs, n, receiver=rcfg, collect=True)
