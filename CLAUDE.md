@@ -19,7 +19,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   F 群のカーネルに融合して 0.95 ms (0.91 ms)。線形ブロック a の窓を画素の種類ごとのスロットにし、論理信号を窓の模様の表にして
   0.83 ms (`--reduce 3e-6` で 0.77 ms、モード A は 1.20 ms)。出力段の F 群の区間を 28 にして 0.80 ms (0.74 ms、1.19 ms)。
   変調器の表の弱い項を 16 ビットにして 0.76 ms (3e-6 とモード A は変わらない)。出力段の F 群のウォームアップを 4 行にして
-  0.74 ms (0.73 ms、1.16 ms)。次は Phase 7 の残り (Ref-2 / Ref-3 など)。
+  0.74 ms (0.73 ms、1.16 ms)。漸化式の線形ブロックの入力を vec4 で読んで 0.72 ms (0.70 ms、1.14 ms)。
+  次は Phase 7 の残り (Ref-2 / Ref-3 など)。
 - 決定事項、根拠、ロードマップ、進捗は `docs/PLAN.md` にある。設計判断を変えたときは `docs/PLAN.md` も更新する。
 
 ## コマンド
@@ -220,6 +221,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   - 行列積 (gemm_k → scan_fix → gemm_y): 窓 · Kc、テプリッツ Tw。
   - 漸化式 (rec_k → scan_fix → rec_free): 状態 ≤ `REC_MAX_D` (8) のとき。係数 (rA・rB・rC・rD・rX0) をシェーダに焼き込み、
     チャンクの中はゼロ状態から回す。チャンクの先頭の状態による分は w · Pc (float64 で作った表) で足す (大きな状態から float32 で回さない)。
+    入力の行がチャンクの先頭で 16 B にそろうと (履歴 × 語数と L × 語数が 4 の倍数) rec_k は入力を vec4 で読む。そのため縮めた b は
+    チャンク 56 (`export.NATIVE_CHUNK_B`)、受像機の r1・rd はチャンク 20 (`NATIVE_CHUNK_RX`) で履歴を 8 行にそろえる (`_pad_hist`)。
 - 縮約 (モード C、`export.ref1_reduced`、`lti.reduce_balanced`): 平衡化 + 特異摂動 (直流は元と同じ)。入力の重みは実行時に取りうる範囲の上限。
   遅いモード (|λ| > 0.99) は分けて平衡化する (まとめると数値の誤差が上限を超える)。縮めるのはオフラインだけで、ランタイムのコードは同じ。
 - 変調器の表は、項 (チャンネル t、成分 j: F か H_j) を u32 の枠に詰めた `ref1.mod_pk` と枠の並び `ref1.mod_slots`

@@ -98,6 +98,36 @@ def test_linear_block_matches_sequential(tmp_path, kind, L):
     assert err < 5e-6, (err, dims, info.get("gpu"))
 
 
+@pytest.mark.parametrize("n_sig,H,L", [(3, 4, 16), (7, 4, 20), (2, 2, 18), (4, 1, 35), (3, 1, 35)])
+def test_linear_block_rec(tmp_path, n_sig, H, L):
+    """漸化式のブロック (rec): 入力の行がチャンクの先頭で 16 B にそろうとき (履歴 × 語数と L × 語数が 4 の倍数) は
+    入力を vec4 で gv 行 (gv · 語数が 4 の倍数) ずつ読む。そろわない形 (最後) も含めて float64 の逐次と 3 フレーム比べる。"""
+    rng = np.random.default_rng(11)
+    blocks = [np.array([[0.999]]), 0.97 * np.array([[np.cos(0.2), -np.sin(0.2)], [np.sin(0.2), np.cos(0.2)]]),
+              np.array([[0.6, 1.0, 0.0], [0.0, 0.6, 1.0], [0.0, 0.0, 0.6]]), np.array([[0.05]])]  # fmt: skip
+    d = sum(len(b) for b in blocks)
+    A = np.zeros((d, d))
+    o = 0
+    for b in blocks:
+        A[o : o + len(b), o : o + len(b)] = b
+        o += len(b)
+    taps = [(i % n_sig, (i * 3) % (H + 1)) for i in range(n_sig + 2)] + [(0, H)]
+    sys = TapSystem(A, rng.standard_normal((d, len(taps))), rng.standard_normal((2, d)), rng.standard_normal((2, len(taps))), taps)
+    n = L * 300
+    x0 = rng.standard_normal(d)
+    hist = rng.standard_normal((H, n_sig))
+    bw = BundleWriter()
+    dims = linear_block(bw, "blk", sys, n, L, x0, hist, rec=True)
+    assert dims["rec"]
+    path = bw.save(tmp_path / "b")
+    frames = 3
+    sig = rng.standard_normal((frames * n, n_sig))
+    y, _ = native_rt.linear_run(path, "blk", sig.reshape(frames, n, n_sig).astype(np.float32), dims["p"], checked=True)
+    y_ref, _ = _sequential(A, sys.B, sys.C, sys.D, _taps_values(sys, sig, hist), x0)
+    err = np.abs(y.reshape(-1, dims["p"]) - y_ref).max() / np.abs(y_ref).max()
+    assert err < 5e-6, err
+
+
 @pytest.mark.parametrize("hold,L,H", [(None, 35, 1), ((2, 0), 20, 1), ((2, 1), 20, 1), ((3, 2), 30, 2)])
 def test_linear_block_bits(tmp_path, hold, L, H):
     """入力が u32 のビット (信号 i = ビット i、値は scale 倍) の窓。

@@ -389,6 +389,12 @@ def linear_block(bw: BundleWriter, name: str, sys: TapSystem, n: int, L: int, x0
 
 
 NATIVE_CHUNK_A = 20  # 線形ブロック a のチャンク長の目安 (偶数で窓の 2 行をまとめられる。RTX 3090 Ti でモード A・C とも最速の近く)
+# 縮めた (漸化式の) 線形ブロック b のチャンク長の目安。4 の倍数なら入力 (変調器の 7 語 / 行) を 4 行ずつ vec4 7 個で読める
+# (`linear.rs` の rec_k)。RTX 3090 Ti で 56 が最速 (rec_k 35: 51 µs、28: 44 µs、56: 38 µs)
+NATIVE_CHUNK_B = 56
+# 受像機の漸化式のブロック (r1・rd) のチャンク長の目安 (4 の倍数で、履歴を 8 行にそろえると入力を vec4 で読める)。
+# RTX 3090 Ti で 35 → 20: r1.rec_k 26 → 20 µs、rd.rec_k 34 → 24 µs
+NATIVE_CHUNK_RX = 20
 NATIVE_OUT_SEG = 28  # 出力段の F 群の区間長 (n の融合後、RTX 3090 Ti で 20〜28 が速く 35 は遅い。n の約数でなければ `Ref1Gpu` の値)
 # 出力段の F 群のウォームアップの行数。誤差は 1 行で 1/300 以下に縮み (前の行の N を通る帰還だけ。線形部の固有値は 1e-15)、
 # float64 で全区間の先頭を流すと 4 行で最悪 1.2e-10 V (100 % のカラーバー。PLAN §9、`test_out_warmup_converges`)。
@@ -396,11 +402,24 @@ NATIVE_OUT_SEG = 28  # 出力段の F 群の区間長 (n の融合後、RTX 3090
 NATIVE_OUT_WARM = 4
 
 
-def divisor_near(n: int, target: int, lo: int = 8, hi: int = 64, even: bool = False) -> int:
-    """n の約数で [lo, hi] にあり、target に最も近いもの (同じ近さなら大きい方)。even なら偶数のもの (なければ奇数も)。"""
+def _pad_hist(sys: TapSystem, mult: int = 4) -> TapSystem:
+    """入力の履歴の行数 (最大の遅れ) を mult の倍数にする (係数 0 のタップを足す。出力は同じ)。漸化式のブロックの rec_k は、
+    入力の行がチャンクの先頭で 16 B にそろうとき vec4 で読む (`linear.rs`)。"""
+    H = max(lag for _, lag in sys.taps)
+    Hp = -(-H // mult) * mult
+    if Hp == H:
+        return sys
+    z = lambda M: np.column_stack([M, np.zeros(M.shape[0])])  # noqa: E731
+    return TapSystem(sys.A, z(np.asarray(sys.B, dtype=float)), sys.C, z(np.asarray(sys.D, dtype=float)), [*sys.taps, (sys.taps[0][0], Hp)])
+
+
+def divisor_near(n: int, target: int, lo: int = 8, hi: int = 64, even: bool = False, mult: int = 1) -> int:
+    """n の約数で [lo, hi] にあり、target に最も近いもの (同じ近さなら大きい方)。mult (even なら 2) の倍数のものを
+    優先する (なければ他も)。"""
     cand = [L for L in range(lo, hi + 1) if n % L == 0]
-    if even and any(L % 2 == 0 for L in cand):
-        cand = [L for L in cand if L % 2 == 0]
+    mult = max(mult, 2 if even else 1)
+    if any(L % mult == 0 for L in cand):
+        cand = [L for L in cand if L % mult == 0]
     if not cand:
         raise ValueError(f"n = {n} に [{lo}, {hi}] の約数がありません")
     return min(cand, key=lambda L: (abs(L - target), -L))
@@ -689,6 +708,7 @@ def export_ref1(g, path: str | Path | None, seg: int | None = None, bw: BundleWr
     ch = {"a": divisor_near(n, NATIVE_CHUNK_A, even=True)}
     if reduce:
         ch["n"] = seg
+        ch["b"] = divisor_near(n, NATIVE_CHUNK_B, mult=4)
     ch.update(chunks or {})
     Lb = {nm: int(ch.get(nm, L)) for nm in ("a", "b", "n")}
     # 論理出力 (画素の番号と論理信号) は主クロック (2 サンプル) の組 [2c + φ, 2c + φ + 2) の中で変わらない。
@@ -770,11 +790,12 @@ def export_ref1(g, path: str | Path | None, seg: int | None = None, bw: BundleWr
 
 
 def export_receiver(path: str | Path | None, fs: float, config, n: int, lag: int = 4 * 910, L: int = 35, max_lines: int = 1024,
-                    max_draw: int = 512, max_edges: int = 1 << 13, bw: BundleWriter | None = None) -> dict:  # fmt: skip
+                    max_draw: int = 512, max_edges: int = 1 << 13, bw: BundleWriter | None = None, L_rec: int | None = None) -> dict:  # fmt: skip
     """受像機 (`ReceiverRuntime` と同じ分け方) を本番のランタイムのバンドルに書く。較正は NumPy 版の `Receiver` で済ませる。
 
     線形ブロック r1 (段 1: [hp, vs, c])、r2 (段 2: [輝度, 色])、rd (検波: [U, V]) と、くし形・表示・同期分離の定数、
     遅いパスのパラメータ (`slowpath.PARAMS` の順)、表の最初の行を書く。返り値は書いた次元。
+    L: 行列積のブロック (r2) のチャンク長。L_rec: 漸化式のブロック (r1・rd) のチャンク長 (既定は `NATIVE_CHUNK_RX` に近い 4 の倍数)。
     """
     from ..color import KB, KR, U_SCALE, V_SCALE
     from ..receiver.filters import COMP_LATENCY, foh_compensator
@@ -799,11 +820,15 @@ def export_receiver(path: str | Path | None, fs: float, config, n: int, lag: int
     sd = fold_fir(stack([foh_system(rx.f_u.model, 0, 1), foh_system(rx.f_v.model, 2, 3)]), {0: (0, h), 1: (0, one), 2: (1, h), 3: (1, one)})
     x0 = float(cfg.dc_init)
     H = lambda s: max(lag for _, lag in s.taps)  # noqa: E731
+    # 漸化式のブロック (r1・rd) は、入力の履歴を 4 行の倍数に、チャンクを 4 の倍数にして、rec_k が入力を vec4 で読めるようにする
+    Lr = L_rec or divisor_near(n, NATIVE_CHUNK_RX, mult=4)
+    s1, sd = (_pad_hist(s) if s.d <= REC_MAX_D else s for s in (s1, sd))
     dims = {
-        "r1": linear_block(bw, "r1", s1, n, L, s1.steady_state(np.full(len(s1.taps), x0)), np.full((H(s1), 1), x0)),
+        "r1": linear_block(bw, "r1", s1, n, Lr if s1.d <= REC_MAX_D else L, s1.steady_state(np.full(len(s1.taps), x0)),
+                           np.full((H(s1), 1), x0)),
         "r2": linear_block(bw, "r2", s2, n, L, np.zeros(s2.d), np.zeros((H(s2), 1))),
-        "rd": linear_block(bw, "rd", sd, n, L, np.zeros(sd.d), np.zeros((H(sd), 2))),
-    }
+        "rd": linear_block(bw, "rd", sd, n, Lr if sd.d <= REC_MAX_D else L, np.zeros(sd.d), np.zeros((H(sd), 2))),
+    }  # fmt: skip
     comb = cfg.yc == "comb"
     off, f = comb_taps(cfg.comb_delay * fs) if comb else (0, np.zeros(1))
     W = int(cfg.width)

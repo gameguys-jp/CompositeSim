@@ -1232,8 +1232,20 @@ fn rec_k_src(lb: &LinearBlock, rc: &RecCoef, row0: u32, c_base: u32, off: bool) 
     // 段を通すか (調整用に CSRT_REC_STAGE = 0: なし、1: 出力、2: 入力、3: 両方)
     let st: u32 = std::env::var("CSRT_REC_STAGE").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
     let (stage_out, stage_in) = (st & 1 != 0, st & 2 != 0);
+    // 入力を vec4 で読む: gv 行 (gv · NW が 4 の倍数) ずつ。f32 の入力を段に通さず、チャンクの先頭が 16 B にそろうとき。
+    // スレッドごとに L 行離れた行を 4 B ずつ読むと読み出しの命令が多い (b: 入力を読まないと rec_k 51 → 19 µs)
+    let gv = match nw % 4 {
+        0 => 1,
+        2 => 2,
+        _ => 4,
+    };
+    let vin = !lb.bits
+        && !stage_in
+        && (row0 as usize * nw) % 4 == 0
+        && (l * nw) % 4 == 0
+        && std::env::var("CSRT_REC_VEC").map(|v| v != "0").unwrap_or(true);
     let need = |u: usize| 64 * (if stage_in { pad(u * nw) } else { 0 } + if stage_out { pad(u * p) } else { 0 }) * 4;
-    let u = (1..=l).rev().filter(|u| l % u == 0).find(|&u| need(u) <= 12 * 1024).unwrap_or(1);
+    let u = (1..=l).rev().filter(|u| l % u == 0 && (!vin || u % gv == 0)).find(|&u| need(u) <= 12 * 1024).unwrap_or(gv);
     let (is, os) = (if stage_in { pad(u * nw) } else { 0 }, if stage_out { pad(u * p) } else { 0 });
     let a_ty = if lb.bits { "u32" } else { "f32" };
     let zero = if lb.bits { "0u" } else { "0.0" };
@@ -1249,8 +1261,12 @@ fn rec_k_src(lb: &LinearBlock, rc: &RecCoef, row0: u32, c_base: u32, off: bool) 
     let mut s = String::new();
     let _ = writeln!(
         s,
-        "@group(0) @binding(0) var<storage, read> A: array<{a_ty}>;\n@group(0) @binding(1) var<storage, read_write> Wt: array<f32>;\n@group(0) @binding(2) var<storage, read_write> E: array<f32>;\n@group(0) @binding(3) var<storage, read> U: array<u32>;\n@group(0) @binding(4) var<storage, read> MU: array<f32>;\n@group(0) @binding(5) var<storage, read_write> Y: array<f32>;"
+        "@group(0) @binding(0) var<storage, read> A: array<{}>;\n@group(0) @binding(1) var<storage, read_write> Wt: array<f32>;\n@group(0) @binding(2) var<storage, read_write> E: array<f32>;\n@group(0) @binding(3) var<storage, read> U: array<u32>;\n@group(0) @binding(4) var<storage, read> MU: array<f32>;\n@group(0) @binding(5) var<storage, read_write> Y: array<f32>;",
+        if vin { "vec4<f32>".to_string() } else { a_ty.to_string() }
     );
+    if vin {
+        let _ = writeln!(s, "fn a_at(i: u32) -> f32 {{ return A[i >> 2u][i & 3u]; }}");
+    }
     if off {
         let _ = writeln!(s, "@group(0) @binding(6) var<storage, read> OFF: array<f32>;");
     }
@@ -1277,7 +1293,8 @@ fn rec_k_src(lb: &LinearBlock, rc: &RecCoef, row0: u32, c_base: u32, off: bool) 
     }
     for g in 0..nw {
         for k in 1..=maxlag[g] {
-            let _ = writeln!(s, "  var h{g}_{k} = {zero};\n  if (live) {{ h{g}_{k} = A[(rb - {k}u) * NW + {g}u]; }}");
+            let src = if vin { format!("a_at((rb - {k}u) * NW + {g}u)") } else { format!("A[(rb - {k}u) * NW + {g}u]") };
+            let _ = writeln!(s, "  var h{g}_{k} = {zero};\n  if (live) {{ h{g}_{k} = {src}; }}");
         }
     }
     let _ = writeln!(s, "  for (var jb = 0u; jb < L; jb = jb + UB) {{");
@@ -1287,16 +1304,8 @@ fn rec_k_src(lb: &LinearBlock, rc: &RecCoef, row0: u32, c_base: u32, off: bool) 
             "    for (var e = t; e < 64u * UB * NW; e = e + 64u) {{\n      let ch = e / (UB * NW);\n      let o = e % (UB * NW);\n      var v = {zero};\n      if (s0 + ch < S) {{ v = A[({row0}u + (s0 + ch) * L + jb) * NW + o]; }}\n      Inb[ch * {is}u + o] = v;\n    }}\n    workgroupBarrier();"
         );
     }
-    let _ = writeln!(s, "    if (live) {{\n      for (var jj = 0u; jj < UB; jj = jj + 1u) {{");
-    for g in 0..nw {
-        if used[g] {
-            if stage_in {
-                let _ = writeln!(s, "        let c{g} = Inb[t * {is}u + jj * NW + {g}u];");
-            } else {
-                let _ = writeln!(s, "        let c{g} = A[(rb + jb + jj) * NW + {g}u];");
-            }
-        }
-    }
+    let main_s = s;
+    let mut s = String::new();
     for q in 0..m {
         let (sig, lag) = (rc.taps[2 * q] as usize, rc.taps[2 * q + 1] as usize);
         let g = sig_of(q);
@@ -1330,6 +1339,41 @@ fn rec_k_src(lb: &LinearBlock, rc: &RecCoef, row0: u32, c_base: u32, off: bool) 
             let prev = if k == 1 { format!("c{g}") } else { format!("h{g}_{}", k - 1) };
             let _ = writeln!(s, "        h{g}_{k} = {prev};");
         }
+    }
+    let body = s;
+    let mut s = main_s;
+    if vin {
+        let nvi = gv * nw / 4;
+        let _ = writeln!(
+            s,
+            "    if (live) {{\n      for (var jg = 0u; jg < UB; jg = jg + {gv}u) {{\n        let ia = ((rb + jb + jg) * NW) >> 2u;"
+        );
+        for v in 0..nvi {
+            let _ = writeln!(s, "        let va{v} = A[ia + {v}u];");
+        }
+        for r in 0..gv {
+            let _ = writeln!(s, "        {{\n        let jj = jg + {r}u;");
+            for g in 0..nw {
+                if used[g] {
+                    let e = r * nw + g;
+                    let _ = writeln!(s, "        let c{g} = va{}.{};", e / 4, ["x", "y", "z", "w"][e % 4]);
+                }
+            }
+            s.push_str(&body);
+            let _ = writeln!(s, "        }}");
+        }
+    } else {
+        let _ = writeln!(s, "    if (live) {{\n      for (var jj = 0u; jj < UB; jj = jj + 1u) {{");
+        for g in 0..nw {
+            if used[g] {
+                if stage_in {
+                    let _ = writeln!(s, "        let c{g} = Inb[t * {is}u + jj * NW + {g}u];");
+                } else {
+                    let _ = writeln!(s, "        let c{g} = A[(rb + jb + jj) * NW + {g}u];");
+                }
+            }
+        }
+        s.push_str(&body);
     }
     let _ = writeln!(s, "      }}\n    }}");
     if stage_out {
