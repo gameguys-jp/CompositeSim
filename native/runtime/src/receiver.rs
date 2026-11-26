@@ -9,7 +9,7 @@
 
 use crate::bundle::Bundle;
 use crate::gpu::{Gpu, Pipelines, Program, Res};
-use crate::linear::{copy_within, LinearBlock};
+use crate::linear::{copy_within, LinearBlock, RingOut};
 use crate::ref1::lit;
 
 const REC: usize = compositesim_slow::REC;
@@ -64,6 +64,9 @@ pub struct Receiver {
     // 段 1
     pub r1in: wgpu::Buffer,
     y1: wgpu::Buffer,
+    /// 同期の路の信号 vin を詰めたもの (sync1 が書き、sync2・sync3 が読む)
+    vb: wgpu::Buffer,
+    /// ブロックの最後のサンプルのしきい値
     thr: wgpu::Buffer,
     agg: wgpu::Buffer,
     age: wgpu::Buffer,
@@ -78,10 +81,7 @@ pub struct Receiver {
     // 段 2
     tab: wgpu::Buffer,
     r2in: wgpu::Buffer,
-    ph: wgpu::Buffer,
-    gon: wgpu::Buffer,
     y2: wgpu::Buffer,
-    ybuf: wgpu::Buffer,
     rdin: wgpu::Buffer,
     d: wgpu::Buffer,
     b2: wgpu::Buffer,
@@ -169,26 +169,25 @@ impl Receiver {
         let rx = Receiver {
             r1in,
             y1: f32b("y1", k.hc as u64 + n, 3),
-            thr: f32b("thr", n, 1),
+            vb: f32b("vb", n, 1),
+            thr: f32b("thr", nb, 1),
             agg: f32b("agg", nb, 2),
             age: f32b("age", nb, 1),
             st,
             cnt: gpu.storage("cnt", 4),
             ek: f32b("ek", k.me as u64, 3),
-            b1: f32b("b1", k.cap as u64, 2),
+            b1: f32b("b1", k.cap as u64, 1),
             hc: f32b("hc", k.hh as u64 + n, 2),
             fp: gpu.storage("fp", 16),
             rb_hc: gpu.readback("rb_hc", 8 * (k.hh as u64 + n)),
             rb_e: gpu.readback("rb_e", 4 * (1 + 3 * k.me as u64)),
             tab: gpu.storage("tab", 4 * (TAB_HEAD + 11 * k.ml + 5 * k.md) as u64),
             r2in: f32b("r2in", r2.h as u64 + n, 1),
-            ph: f32b("ph", n, 1),
-            gon: f32b("gon", n, 1),
             y2: f32b("y2", k.hc as u64 + n, 2),
-            ybuf: f32b("ybuf", k.ny as u64 + n, 1),
             rdin: f32b("rdin", rd.h as u64 + n, 2),
             d: f32b("d", n, 2),
-            b2: f32b("b2", k.cap as u64, 3),
+            // 表示のリング: 面ごと (Y、U、V の順に cap ずつ)。輝度は stage2_mid、色は rd が書く
+            b2: f32b("b2", 3 * k.cap as u64, 1),
             thb: gpu.upload("th", &th_words(&bd.f64("rx.th")?, s("P_nom")?)),
             disp: f32b("disp", (k.h2 as u64 + 1) * k.w as u64, 3),
             rows: f32b("rows", k.md as u64 * k.w as u64, 3),
@@ -236,11 +235,12 @@ impl Receiver {
         let nb = n.div_ceil(SYNC_BLOCK);
         let hdr = sync_header(k);
         let p = pipes.get(gpu, "rx.sync1", &format!("{hdr}{}", self.sync1_src()))?;
-        prog.dispatch(gpu, "rx.sync1", &p, &[&self.y1, &self.agg, &self.fp, &self.b1, &self.hc, &self.cnt], [nb, 1, 1]);
-        let p = pipes.get(gpu, "rx.sync2", &format!("{hdr}{SYNC2}"))?;
-        prog.dispatch(gpu, "rx.sync2", &p, &[&self.y1, &self.agg, &self.fp, &self.st, &self.thr, &self.age], [nb, 1, 1]);
-        let p = pipes.get(gpu, "rx.sync3", &format!("{hdr}{SYNC3}"))?;
-        prog.dispatch(gpu, "rx.sync3", &p, &[&self.y1, &self.thr, &self.age, &self.fp, &self.st, &self.cnt, &self.ek], [nb, 1, 1]);
+        prog.dispatch(gpu, "rx.sync1", &p, &[&self.y1, &self.agg, &self.fp, &self.b1, &self.hc, &self.cnt, &self.vb], [nb, 1, 1]);
+        let p = pipes.get(gpu, "rx.sync2", &format!("{hdr}{SYNC_M}{SYNC2}"))?;
+        prog.dispatch(gpu, "rx.sync2", &p, &[&self.vb, &self.agg, &self.fp, &self.st, &self.thr, &self.age], [nb, 1, 1]);
+        let p = pipes.get(gpu, "rx.sync3", &format!("{hdr}{SYNC_M}{SYNC3}"))?;
+        prog.dispatch(gpu, "rx.sync3", &p, &[&self.vb, &self.agg, &self.thr, &self.age, &self.fp, &self.st, &self.cnt, &self.ek],
+                      [nb, 1, 1]);
         prog.copy(&self.hc, 0, &self.rb_hc, 0, 8 * (k.hh + n) as u64);
         prog.copy(&self.cnt, 0, &self.rb_e, 0, 4);
         prog.copy(&self.ek, 0, &self.rb_e, 4, 12 * k.me as u64);
@@ -253,21 +253,22 @@ impl Receiver {
         Ok(prog)
     }
 
-    /// 段 2 (表は `slow` が書いたもの)。
-    pub fn stage2(&self, gpu: &Gpu, pipes: &mut Pipelines, collect: bool) -> Res<Program> {
+    /// 段 2 (表は `slow` が書いたもの)。rgba: 表示の RGBA8 (h2 × w の u32) と色の定数 [KR, KB, U_SCALE, V_SCALE]。
+    /// render が描いた行の YUV (disp) と RGBA8 を両方書く (表示の全体を変換し直すパスはない)。
+    pub fn stage2(&self, gpu: &Gpu, pipes: &mut Pipelines, collect: bool, rgba: &wgpu::Buffer, kc: [f64; 4]) -> Res<Program> {
         let k = &self.k;
         let n = k.n;
         let mut prog = Program::default();
         let p = pipes.get(gpu, "rx.lookup", &self.lookup_src())?;
-        prog.dispatch(gpu, "rx.lookup", &p, &[&self.tab, &self.b1, &self.r2in, &self.ph, &self.gon], [n.div_ceil(256), 1, 1]);
+        prog.dispatch(gpu, "rx.lookup", &p, &[&self.tab, &self.b1, &self.r2in], [n.div_ceil(256), 1, 1]);
         prog.append(self.r2.program(gpu, pipes, &self.r2in, self.r2.h, &self.y2, k.hc, None)?);
         let p = pipes.get(gpu, "rx.stage2_mid", &self.stage2_mid_src())?;
-        prog.dispatch(gpu, "rx.stage2_mid", &p, &[&self.y2, &self.ph, &self.gon, &self.ybuf, &self.rdin], [n.div_ceil(256), 1, 1]);
-        prog.append(self.rd.program(gpu, pipes, &self.rdin, self.rd.h, &self.d, 0, None)?);
-        let p = pipes.get(gpu, "rx.stage2_post", &self.stage2_post_src())?;
-        prog.dispatch(gpu, "rx.stage2_post", &p, &[&self.ybuf, &self.d, &self.tab, &self.b2], [n.div_ceil(256), 1, 1]);
-        let p = pipes.get(gpu, if collect { "rx.render_c" } else { "rx.render" }, &self.render_src(collect))?;
-        let mut bufs = vec![&self.tab, &self.thb, &self.b2, &self.disp];
+        prog.dispatch(gpu, "rx.stage2_mid", &p, &[&self.y2, &self.tab, &self.b2, &self.rdin], [n.div_ceil(256), 1, 1]);
+        // 色 (検波の後の LPF): 最後の書き手 (rec_free) が倍率 S をかけて表示のリングの面 1・2 に書く
+        let ring = RingOut { buf: &self.b2, pos: &self.tab, cap: k.cap, plane0: 1, scale: k.s };
+        prog.append(self.rd.program_ring(gpu, pipes, &self.rdin, self.rd.h, &self.d, &ring)?);
+        let p = pipes.get(gpu, if collect { "rx.render_c" } else { "rx.render" }, &self.render_src(collect, kc))?;
+        let mut bufs = vec![&self.tab, &self.thb, &self.b2, &self.disp, rgba];
         if collect {
             bufs.push(&self.rows);
         }
@@ -276,7 +277,6 @@ impl Receiver {
         if k.comb {
             copy_within(&mut prog, &self.y2, 2 * n, 0, 2 * k.hc)?;
         }
-        copy_within(&mut prog, &self.ybuf, n, 0, k.ny)?;
         copy_within(&mut prog, &self.rdin, 2 * n, 0, 2 * self.rd.h)?;
         Ok(prog)
     }
@@ -482,6 +482,7 @@ impl Receiver {
 @group(0) @binding(3) var<storage, read_write> B1: array<f32>;
 @group(0) @binding(4) var<storage, read_write> HCB: array<f32>;
 @group(0) @binding(5) var<storage, read_write> CNT: atomic<u32>;
+@group(0) @binding(6) var<storage, read_write> VB: array<f32>;
 fn vin(i: u32) -> f32 {{ return Y1[(HC + i) * 3u + 1u]; }}
 @compute @workgroup_size(256)
 fn main(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) wid: vec3<u32>) {{
@@ -492,10 +493,10 @@ fn main(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) wid
     let i = wid.x * 2048u + q * 256u + t;
     if (i < N) {{
       let hp = Y1[(HC + i) * 3u];
+      VB[i] = Y1[(HC + i) * 3u + 1u];
       var c = Y1[(HC + i) * 3u + 2u];
 {comb}      let r = (FP[0] + i) % {cap}u;
-      B1[r * 2u] = hp;
-      B1[r * 2u + 1u] = c;
+      B1[r] = hp;
       HCB[({hh}u + i) * 2u] = hp;
       HCB[({hh}u + i) * 2u + 1u] = c;
     }}
@@ -519,7 +520,6 @@ fn main(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) wid
     fn lookup_src(&self) -> String {
         let k = &self.k;
         let ml = k.ml;
-        let log2 = ml.trailing_zeros();
         let o_cl = TAB_HEAD + 7 * ml;
         let clamp = if k.clamp {
             format!(
@@ -540,9 +540,28 @@ fn main(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) wid
             r#"@group(0) @binding(0) var<storage, read> TAB: array<u32>;
 @group(0) @binding(1) var<storage, read> B1: array<f32>;
 @group(0) @binding(2) var<storage, read_write> A: array<f32>;
-@group(0) @binding(3) var<storage, read_write> PH: array<f32>;
-@group(0) @binding(4) var<storage, read_write> GON: array<f32>;
-// 昇順の表 (先頭 o、ML 行、時刻は ceil の i32) で t[j] ≤ x となる最後の j (なければ 0)
+{last_le}
+@compute @workgroup_size(256)
+fn main(@builtin(global_invocation_id) g: vec3<u32>) {{
+  let i = g.x;
+  if (i >= {n}u) {{ return; }}
+  let ii = i32(i);
+  var a = B1[(TAB[0] + i) % {cap}u];
+{clamp}  A[{h2in}u + i] = a;
+}}
+"#,
+            n = k.n,
+            cap = k.cap,
+            last_le = self.last_le_src(),
+            h2in = self.r2.h
+        )
+    }
+
+    /// 段 2 の表 (昇順の時刻、ML 行) の二分探索。
+    fn last_le_src(&self) -> String {
+        let ml = self.k.ml;
+        format!(
+            r#"// 昇順の表 (先頭 o、ML 行、時刻は ceil の i32) で t[j] ≤ x となる最後の j (なければ 0)
 fn last_le(o: u32, x: i32) -> u32 {{
   var j = 0u;
   for (var b = {log2}u; b > 0u; b = b - 1u) {{
@@ -550,35 +569,8 @@ fn last_le(o: u32, x: i32) -> u32 {{
     if (c < {ml}u && bitcast<i32>(TAB[o + c]) <= x) {{ j = c; }}
   }}
   return j;
-}}
-@compute @workgroup_size(256)
-fn main(@builtin(global_invocation_id) g: vec3<u32>) {{
-  let i = g.x;
-  if (i >= {n}u) {{ return; }}
-  let ii = i32(i);
-  // 副搬送波 (時刻 k − CL)
-  let xc = ii - {cl};
-  let j = last_le({h}u, xc);
-  let m = xc - bitcast<i32>(TAB[{h}u + {ml}u + j]);
-  let cyc = TAB[{h}u + {o3}u + j] + TAB[{h}u + {o4}u + j] * bitcast<u32>(m);
-  let fr = f32(cyc >> 8u) * 5.9604644775390625e-8 - bitcast<f32>(TAB[{h}u + {o5}u + j]) * bitcast<f32>(TAB[{h}u + {o2}u + j]);
-  PH[i] = 6.283185307179586 * fr + {hue};
-  GON[i] = bitcast<f32>(TAB[{h}u + {o6}u + j]);
-  var a = B1[((TAB[0] + i) % {cap}u) * 2u];
-{clamp}  A[{h2in}u + i] = a;
-}}
-"#,
-            n = k.n,
-            cl = k.cl,
-            h = TAB_HEAD,
-            o2 = 2 * ml,
-            o3 = 3 * ml,
-            o4 = 4 * ml,
-            o5 = 5 * ml,
-            o6 = 6 * ml,
-            cap = k.cap,
-            hue = lit(k.hue),
-            h2in = self.r2.h
+}}"#,
+            log2 = ml.trailing_zeros()
         )
     }
 
@@ -589,21 +581,30 @@ fn main(@builtin(global_invocation_id) g: vec3<u32>) {{
         } else {
             String::new()
         };
+        let ml = k.ml;
         format!(
             r#"@group(0) @binding(0) var<storage, read> Y2: array<f32>;
-@group(0) @binding(1) var<storage, read> PH: array<f32>;
-@group(0) @binding(2) var<storage, read> GON: array<f32>;
-@group(0) @binding(3) var<storage, read_write> YB: array<f32>;
-@group(0) @binding(4) var<storage, read_write> DIN: array<f32>;
+@group(0) @binding(1) var<storage, read> TAB: array<u32>;
+@group(0) @binding(2) var<storage, read_write> B2: array<f32>;
+@group(0) @binding(3) var<storage, read_write> DIN: array<f32>;
+{last_le}
 @compute @workgroup_size(256)
 fn main(@builtin(global_invocation_id) g: vec3<u32>) {{
   let i = g.x;
   if (i >= {n}u) {{ return; }}
+  // 副搬送波の位相とキラーの利得 (時刻 k − CL の表の行)
+  let xc = i32(i) - {cl};
+  let j = last_le({h}u, xc);
+  let m = xc - bitcast<i32>(TAB[{h}u + {ml}u + j]);
+  let cyc = TAB[{h}u + {o3}u + j] + TAB[{h}u + {o4}u + j] * bitcast<u32>(m);
+  let fr = f32(cyc >> 8u) * 5.9604644775390625e-8 - bitcast<f32>(TAB[{h}u + {o5}u + j]) * bitcast<f32>(TAB[{h}u + {o2}u + j]);
+  let ph = 6.283185307179586 * fr + {hue};
+  let gon = bitcast<f32>(TAB[{h}u + {o6}u + j]);
   var y = Y2[({hc}u + i) * 2u];
   var c = Y2[({hc}u + i) * 2u + 1u];
-{comb}  YB[{ny}u + i] = y;
-  let cg = {sat2} * GON[i] * c;
-  let ph = PH[i];
+{comb}  // 輝度の遅延線 (NY サンプル): 表示のリングの面 0 の i + NY に書く (次のブロックの先頭の NY サンプルはこのブロックが書く)
+  B2[(TAB[0] + i + {ny}u) % {cap}u] = {s} * y + {br};
+  let cg = {sat2} * gon * c;
   DIN[({hd}u + i) * 2u] = cg * sin(ph);
   DIN[({hd}u + i) * 2u + 1u] = cg * cos(ph);
 }}
@@ -612,35 +613,23 @@ fn main(@builtin(global_invocation_id) g: vec3<u32>) {{
             hc = k.hc,
             ny = k.ny,
             sat2 = lit(k.sat2),
-            hd = self.rd.h
-        )
-    }
-
-    fn stage2_post_src(&self) -> String {
-        let k = &self.k;
-        format!(
-            r#"@group(0) @binding(0) var<storage, read> YB: array<f32>;
-@group(0) @binding(1) var<storage, read> D: array<f32>;
-@group(0) @binding(2) var<storage, read> TAB: array<u32>;
-@group(0) @binding(3) var<storage, read_write> B2: array<f32>;
-@compute @workgroup_size(256)
-fn main(@builtin(global_invocation_id) g: vec3<u32>) {{
-  let i = g.x;
-  if (i >= {n}u) {{ return; }}
-  let r = (TAB[0] + i) % {cap}u;
-  B2[r * 3u] = {s} * YB[i] + {br};
-  B2[r * 3u + 1u] = {s} * D[i * 2u];
-  B2[r * 3u + 2u] = {s} * D[i * 2u + 1u];
-}}
-"#,
-            n = k.n,
+            hd = self.rd.h,
             cap = k.cap,
             s = lit(k.s),
-            br = lit(k.br)
+            br = lit(k.br),
+            last_le = self.last_le_src(),
+            cl = k.cl,
+            h = TAB_HEAD,
+            o2 = 2 * ml,
+            o3 = 3 * ml,
+            o4 = 4 * ml,
+            o5 = 5 * ml,
+            o6 = 6 * ml,
+            hue = lit(k.hue)
         )
     }
 
-    fn render_src(&self, collect: bool) -> String {
+    fn render_src(&self, collect: bool, kc: [f64; 4]) -> String {
         let k = &self.k;
         let o = TAB_HEAD + 11 * k.ml;
         let md = k.md;
@@ -649,7 +638,9 @@ fn main(@builtin(global_invocation_id) g: vec3<u32>) {{
 @group(0) @binding(1) var<storage, read> TH: array<u32>;
 @group(0) @binding(2) var<storage, read> B2: array<f32>;
 @group(0) @binding(3) var<storage, read_write> DISP: array<f32>;
-{rows_decl}fn pos(r: i32) -> u32 {{
+@group(0) @binding(4) var<storage, read_write> RGBA: array<u32>;
+{rows_decl}{rgb}
+fn pos(r: i32) -> u32 {{
   var p = (i32(TAB[0]) + r) % {cap};
   if (p < 0) {{ p = p + {cap}; }}
   return u32(p);
@@ -670,20 +661,25 @@ fn main(@builtin(global_invocation_id) g: vec3<u32>, @builtin(workgroup_id) wid:
   let w1 = (1.5 * mu - 2.5) * mu * mu + 1.0;
   let w2 = ((-1.5 * mu + 2.0) * mu + 0.5) * mu;
   let w3 = (0.5 * mu - 0.5) * mu * mu;
-  let p0 = pos(i0) * 3u;
-  let p1 = pos(i0 + 1) * 3u;
-  let p2 = pos(i0 + 2) * 3u;
-  let p3 = pos(i0 + 3) * 3u;
+  let p0 = pos(i0);
+  let p1 = pos(i0 + 1);
+  let p2 = pos(i0 + 2);
+  let p3 = pos(i0 + 3);
   let gone = TAB[{o}u + {o4}u + ln] != 0u;
   let base = (row * {w}u + x) * 3u;
+  var yuv: array<f32, 3>;
   for (var c = 0u; c < 3u; c = c + 1u) {{
-    var acc = w0 * B2[p0 + c] + w1 * B2[p1 + c] + w2 * B2[p2 + c] + w3 * B2[p3 + c];
+    let pl = c * {cap}u;
+    var acc = w0 * B2[pl + p0] + w1 * B2[pl + p1] + w2 * B2[pl + p2] + w3 * B2[pl + p3];
     if (gone) {{ acc = 0.0; }}
     DISP[base + c] = acc;
+    yuv[c] = acc;
 {rows_store}  }}
+  RGBA[row * {w}u + x] = rgb8(yuv[0], yuv[1], yuv[2]);
 }}
 "#,
-            rows_decl = if collect { "@group(0) @binding(4) var<storage, read_write> ROWS: array<f32>;
+            rgb = rgb8_src(kc),
+            rows_decl = if collect { "@group(0) @binding(5) var<storage, read_write> ROWS: array<f32>;
 " } else { "" },
             rows_store = if collect { "    ROWS[(ln * {w}u + x) * 3u + c] = acc;
 ".replace("{w}", &k.w.to_string()) } else { String::new() },
@@ -695,6 +691,29 @@ fn main(@builtin(global_invocation_id) g: vec3<u32>, @builtin(workgroup_id) wid:
             w = k.w
         )
     }
+}
+
+/// 表示の YUV (IRE) → R′G′B′ (0..1 で切る) → RGBA8 の WGSL の関数 rgb8 (`chain.ChainRuntime.rgb` と同じ式)。
+pub fn rgb8_src(k: [f64; 4]) -> String {
+    let (kr, kb, us, vs) = (k[0], k[1], k[2], k[3]);
+    let kg = 1.0 - kr - kb;
+    format!(
+        r#"fn rgb8(y0: f32, u0: f32, v0: f32) -> u32 {{
+  let y = 0.01 * y0;
+  let u = 0.01 * u0;
+  let v = 0.01 * v0;
+  let b = y + u * {iu};
+  let r = y + v * {iv};
+  let gg = (y - {kr} * r - {kb} * b) * {ikg};
+  let c = clamp(vec3<f32>(r, gg, b), vec3<f32>(0.0), vec3<f32>(1.0));
+  return pack4x8unorm(vec4<f32>(c, 1.0));
+}}"#,
+        iu = lit((1.0 / us) as f32),
+        iv = lit((1.0 / vs) as f32),
+        kr = lit(kr as f32),
+        kb = lit(kb as f32),
+        ikg = lit((1.0 / kg) as f32)
+    )
 }
 
 /// 表示の画素の [floor(th·P_nom) (i32), 端数 (f32), th (f32)] (u32 の語)。走査の時刻は t_scan + th·P_nom + th·(周期 − P_nom)。
@@ -762,21 +781,11 @@ fn scan_e(t: u32, e0: i32) -> i32 {{
     )
 }
 
-/// 2 本目: ブロック b の先頭の M を、前のブロックの集約 AGG[0..b) の合成から作り直し (ワークグループごとに 256 本のスキャン)、
-/// しきい値とブロックの最後のイベントを書く。最後のブロックは次のフレームの M を、反対の組 (1 − 偶奇) に書く。
-const SYNC2: &str = r#"@group(0) @binding(0) var<storage, read> Y1: array<f32>;
-@group(0) @binding(1) var<storage, read> AGG: array<vec2<f32>>;
-@group(0) @binding(2) var<storage, read> FP: array<u32>;
-@group(0) @binding(3) var<storage, read_write> ST: array<u32>;
-@group(0) @binding(4) var<storage, read_write> THR: array<f32>;
-@group(0) @binding(5) var<storage, read_write> AGE: array<i32>;
-fn vin(i: u32) -> f32 { return Y1[(HC + i) * 3u + 1u]; }
-@compute @workgroup_size(256)
-fn main(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) wid: vec3<u32>) {
-  let t = lid.x;
-  let b = wid.x;
-  let p = FP[1];
-  let m0 = bitcast<f32>(ST[p * 8u]);
+/// しきい値の路の状態 M (2 本目と 3 本目が同じ式で作る)。ブロック b の先頭の M を、前のブロックの集約 AGG[0..b) の合成から
+/// 作り直し (ワークグループごとに 256 本のスキャン)、ブロックの中のスキャンでスレッドの 8 サンプルの前の M にする。
+/// 返り値: (スレッドの先頭の M、ブロックの先頭の M)。
+const SYNC_M: &str = r#"fn vin(i: u32) -> f32 { return VB[i]; }
+fn m_start(t: u32, b: u32, base: u32, m0: f32) -> vec2<f32> {
   let per = (NB + 255u) / 256u;
   let b0 = min(t * per, b);
   let b1 = min(b0 + per, b);
@@ -786,7 +795,6 @@ fn main(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) wid
   let pre = SA[255];
   let mst = min(exp(pre.x) * m0, pre.y);
   workgroupBarrier();
-  let base = b * 2048u + t * 8u;
   var acc = vec2<f32>(0.0, BIG);
   for (var q = 0u; q < 8u; q = q + 1u) {
     let i = base + q;
@@ -795,39 +803,62 @@ fn main(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) wid
   _ = scan_a(t, acc);
   var ex = vec2<f32>(0.0, BIG);
   if (t > 0u) { ex = SA[t - 1u]; }
-  var m = min(exp(ex.x) * mst, ex.y);
+  return vec2<f32>(min(exp(ex.x) * mst, ex.y), mst);
+}
+"#;
+
+/// 2 本目: ブロックの最後のイベント (AGE) と、ブロックの最後のサンプルのしきい値 (THR、3 本目がブロックの先頭のエッジに使う) を書く。
+/// 最後のブロックは次のフレームの M を、反対の組 (1 − 偶奇) に書く。
+const SYNC2: &str = r#"@group(0) @binding(0) var<storage, read> VB: array<f32>;
+@group(0) @binding(1) var<storage, read> AGG: array<vec2<f32>>;
+@group(0) @binding(2) var<storage, read> FP: array<u32>;
+@group(0) @binding(3) var<storage, read_write> ST: array<u32>;
+@group(0) @binding(4) var<storage, read_write> THR: array<f32>;
+@group(0) @binding(5) var<storage, read_write> AGE: array<i32>;
+@compute @workgroup_size(256)
+fn main(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) wid: vec3<u32>) {
+  let t = lid.x;
+  let b = wid.x;
+  let p = FP[1];
+  let base = b * 2048u + t * 8u;
+  let ms = m_start(t, b, base, bitcast<f32>(ST[p * 8u]));
+  var m = ms.x;
   var e = -1;
+  var lt = 0.0;
   for (var q = 0u; q < 8u; q = q + 1u) {
     let i = base + q;
     if (i < N) {
       let v = vin(i);
       m = min(RDEC * m, v);
       let thr = m + SL;
-      THR[i] = thr;
+      lt = thr;
       e = last_ev(e, event(v, thr));
     }
   }
   let s = scan_e(t, e);
   if (t == 255u) {
     AGE[b] = s;
+    THR[b] = lt;
     if (b + 1u == NB) {
       let ag = AGG[b];
-      ST[(1u - p) * 8u] = bitcast<u32>(min(exp(ag.x) * mst, ag.y));
+      ST[(1u - p) * 8u] = bitcast<u32>(min(exp(ag.x) * ms.y, ag.y));
     }
   }
 }
 "#;
 
-/// 3 本目: ブロックの先頭の比較器の状態を AGE[0..b) から作り直し、状態の変わったサンプルのエッジを書く。
+/// 3 本目: ブロックの先頭の比較器の状態を AGE[0..b) から作り直し、しきい値を 2 本目と同じ式で作り直して、状態の変わったサンプルの
+/// エッジを書く。前のサンプルのしきい値は、スレッドの中は手元、前のスレッドはワークグループのメモリ (LT)、前のブロックは THR。
 /// 最後のブロックは次のフレームの比較器の状態と、最後のサンプルの v としきい値を反対の組に書く。
-const SYNC3: &str = r#"@group(0) @binding(0) var<storage, read> Y1: array<f32>;
-@group(0) @binding(1) var<storage, read> THR: array<f32>;
-@group(0) @binding(2) var<storage, read> AGE: array<i32>;
-@group(0) @binding(3) var<storage, read> FP: array<u32>;
-@group(0) @binding(4) var<storage, read_write> ST: array<u32>;
-@group(0) @binding(5) var<storage, read_write> CNT: atomic<u32>;
-@group(0) @binding(6) var<storage, read_write> EK: array<u32>;
-fn vin(i: u32) -> f32 { return Y1[(HC + i) * 3u + 1u]; }
+const SYNC3: &str = r#"@group(0) @binding(0) var<storage, read> VB: array<f32>;
+@group(0) @binding(1) var<storage, read> AGG: array<vec2<f32>>;
+@group(0) @binding(2) var<storage, read> THR: array<f32>;
+@group(0) @binding(3) var<storage, read> AGE: array<i32>;
+@group(0) @binding(4) var<storage, read> FP: array<u32>;
+@group(0) @binding(5) var<storage, read_write> ST: array<u32>;
+@group(0) @binding(6) var<storage, read_write> CNT: atomic<u32>;
+@group(0) @binding(7) var<storage, read_write> EK: array<u32>;
+var<workgroup> LT: array<f32, 256>;
 @compute @workgroup_size(256)
 fn main(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) wid: vec3<u32>) {
   let t = lid.x;
@@ -844,27 +875,47 @@ fn main(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) wid
   let sb = select(low0, pre, pre >= 0);
   workgroupBarrier();
   let base = b * 2048u + t * 8u;
+  let ms = m_start(t, b, base, bitcast<f32>(ST[p * 8u]));
+  var m = ms.x;
+  var vv: array<f32, 8>;
+  var tt: array<f32, 8>;
   var e = -1;
+  var lt = 0.0;
   for (var q = 0u; q < 8u; q = q + 1u) {
     let i = base + q;
-    if (i < N) { e = last_ev(e, event(vin(i), THR[i])); }
+    if (i < N) {
+      let v = vin(i);
+      m = min(RDEC * m, v);
+      let thr = m + SL;
+      vv[q] = v;
+      tt[q] = thr;
+      lt = thr;
+      e = last_ev(e, event(v, thr));
+    }
   }
+  LT[t] = lt;
   _ = scan_e(t, e);
   var sp = sb;
   if (t > 0u && SE[t - 1u] >= 0) { sp = SE[t - 1u]; }
   for (var q = 0u; q < 8u; q = q + 1u) {
     let i = base + q;
     if (i < N) {
-      let v = vin(i);
-      let thr = THR[i];
+      let v = vv[q];
+      let thr = tt[q];
       let ev = event(v, thr);
       let st = select(sp, ev, ev >= 0);
       if (st != sp) {
         var vp = v;
         var tp = thr;
-        if (i > 0u) {
+        if (q > 0u) {
+          vp = vv[q - 1u];
+          tp = tt[q - 1u];
+        } else if (t > 0u) {
           vp = vin(i - 1u);
-          tp = THR[i - 1u];
+          tp = LT[t - 1u];
+        } else if (i > 0u) {
+          vp = vin(i - 1u);
+          tp = THR[b - 1u];
         } else if (ST[p * 8u + 4u] == 1u) {
           vp = bitcast<f32>(ST[p * 8u + 2u]);
           tp = bitcast<f32>(ST[p * 8u + 3u]);
@@ -891,7 +942,7 @@ fn main(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) wid
     let q = (1u - p) * 8u;
     ST[q + 1u] = bitcast<u32>(select(sb, ae, ae >= 0));
     ST[q + 2u] = bitcast<u32>(vin(N - 1u));
-    ST[q + 3u] = bitcast<u32>(THR[N - 1u]);
+    ST[q + 3u] = bitcast<u32>(LT[((N - 1u) % 2048u) / 8u]);
     ST[q + 4u] = 1u;
   }
 }

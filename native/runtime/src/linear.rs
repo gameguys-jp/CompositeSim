@@ -900,8 +900,23 @@ impl LinearBlock {
     #[allow(clippy::too_many_arguments)]
     pub fn program_opt(&self, gpu: &Gpu, pipes: &mut Pipelines, input: &wgpu::Buffer, in_row0: u32, out: &wgpu::Buffer,
                        out_row0: u32, off: Option<&wgpu::Buffer>, commit: bool) -> Res<Program> {
+        self.program_impl(gpu, pipes, input, in_row0, out, out_row0, off, commit, None)
+    }
+
+    /// 漸化式のブロックで、最後の出力をリングの面に書く (`RingOut`)。scratch は強制応答の置き場 (行 0 がサンプル 0)。
+    pub fn program_ring(&self, gpu: &Gpu, pipes: &mut Pipelines, input: &wgpu::Buffer, in_row0: u32, scratch: &wgpu::Buffer,
+                        ring: &RingOut) -> Res<Program> {
+        self.program_impl(gpu, pipes, input, in_row0, scratch, 0, None, true, Some(ring))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn program_impl(&self, gpu: &Gpu, pipes: &mut Pipelines, input: &wgpu::Buffer, in_row0: u32, out: &wgpu::Buffer,
+                    out_row0: u32, off: Option<&wgpu::Buffer>, commit: bool, ring: Option<&RingOut>) -> Res<Program> {
         if in_row0 < self.h {
             return Err(format!("{}: 入力の履歴が足りません", self.name));
+        }
+        if ring.is_some() && self.rec.is_none() {
+            return Err(format!("{}: リングへの出力は漸化式のブロックだけ", self.name));
         }
         let mut prog = Program::default();
         let ka = match &self.typed {
@@ -915,9 +930,21 @@ impl LinearBlock {
         };
         let nm = &self.name;
         if let Some(rc) = &self.rec {
-            // 1. チャンクごとにゼロ状態から漸化式: 強制応答を出力に書き、終端の状態 → b (局所のスキャンまで)
-            let ks = rec_k_src(self, rc, in_row0, out_row0 * self.p, off.is_some());
-            let p1 = pipes.get(gpu, &format!("{nm}.rec_k"), &ks)?;
+            // 出力を 1 回だけ書く形 (入力を 2 回読んで漸化式を 2 回回す。強制応答を書いて読み直さない)。DRAM の語は
+            // 1 サンプルあたり nw + 3p → 2nw + p。漸化式を回し直す分があるので、入力の語数が出力の数の半分以下のときだけ
+            // (受像機の r1: 10 → 5 語、3090 Ti で 39 → 31 µs。rd (nw = p = 2) は 8 → 6 語だが 28 → 29 µs。調整用に CSRT_REC_SINGLE)
+            // リングに書くときは使わない (最後の書き手は rec_free)
+            let nw = if self.bits { 1 } else { self.n_sig };
+            let single = ring.is_none()
+                && match std::env::var("CSRT_REC_SINGLE").ok().as_deref() {
+                    Some("0") => false,
+                    Some("1") => true,
+                    _ => 2 * nw <= self.p,
+                };
+            // 1. チャンクごとにゼロ状態から漸化式: 終端の状態 → b (局所のスキャンまで)。single でなければ強制応答も出力に書く
+            let mode = if single { RecMode::Ends } else { RecMode::Full };
+            let ks = rec_k_src(self, rc, in_row0, out_row0 * self.p, off.is_some(), mode);
+            let p1 = pipes.get(gpu, &format!("{nm}.rec_k{}", if single { "0" } else { "" }), &ks)?;
             let mut bufs: Vec<&wgpu::Buffer> = vec![input, &self.w, &self.e, &self.units, &self.mu, out];
             if let Some(o) = off {
                 bufs.push(o);
@@ -927,13 +954,32 @@ impl LinearBlock {
             let pf = pipes.get(gpu, "scan_fix", &scan_fix_src(self.s, self.c, self.r, self.t, self.n_scan, self.n_units))?;
             prog.dispatch(gpu, &format!("{nm}.scan_fix"), &pf, &[&self.w, &self.e, &self.z0, &self.units, &self.mu, &self.mur],
                           [self.t, 1, 1]);
-            // 3. 自由応答 w[s] · Pc を足す (と次のフレームの z0)
-            let fs = rec_free_src(self, out_row0 * self.p, commit);
+            if single {
+                // 3'. 漸化式を回し直し、強制応答 + 自由応答 w[s] · Pc を 1 回で書く (と次のフレームの z0)
+                let os = rec_k_src(self, rc, in_row0, out_row0 * self.p, off.is_some(), RecMode::Out { commit });
+                let p3 = pipes.get(gpu, &format!("{nm}.rec_out{}", if commit { "" } else { "_nc" }), &os)?;
+                let mut bufs: Vec<&wgpu::Buffer> = vec![input, &self.w, &self.tp, out];
+                if let Some(o) = off {
+                    bufs.push(o);
+                }
+                if commit {
+                    bufs.push(&self.mm);
+                    bufs.push(&self.z0);
+                }
+                prog.dispatch(gpu, &format!("{nm}.rec_out"), &p3, &bufs, [self.t, 1, 1]);
+                return Ok(prog);
+            }
+            // 3. 自由応答 w[s] · Pc を足す (と次のフレームの z0)。ring ならリングの面に書く
+            let fs = rec_free_src(self, out_row0 * self.p, commit, ring.map(|r| (r.cap, r.plane0, r.scale)));
             let p2 = pipes.get(gpu, &format!("{nm}.rec_free"), &fs)?;
             let mut bufs: Vec<&wgpu::Buffer> = vec![&self.w, &self.tp, out];
             if commit {
                 bufs.push(&self.mm);
                 bufs.push(&self.z0);
+            }
+            if let Some(r) = ring {
+                bufs.push(r.buf);
+                bufs.push(r.pos);
             }
             prog.dispatch(gpu, &format!("{nm}.rec_free"), &p2, &bufs, [(self.s * self.l).div_ceil(256), 1, 1]);
             return Ok(prog);
@@ -1227,7 +1273,28 @@ fn tile_scan_epi(ts: &TileScan, rd: &dyn Fn(&str) -> String) -> String {
 /// 出力は U サンプルずつワークグループのメモリを通して書く (チャンクの中は連続なので、隣のスレッドが隣の語に書く。
 /// 直接書くより 3090 Ti で 1.5〜2 倍速い)。入力も通せる (CSRT_REC_STAGE) が、L1 に乗るので通さない方が速い。
 /// 遅れたタップは、信号ごとに前の値をレジスタで持ち回す (チャンクの頭で前の行から読む)。
-fn rec_k_src(lb: &LinearBlock, rc: &RecCoef, row0: u32, c_base: u32, off: bool) -> String {
+/// 漸化式のブロックの最後の出力の書き先 (リングの面): RING[(plane0 + q) · cap + (POS[0] + i) mod cap] = scale · y[i, q]。
+/// POS[0] はサンプル 0 のリングの位置 (受像機の段 2 の表の先頭)。
+pub struct RingOut<'a> {
+    pub buf: &'a wgpu::Buffer,
+    pub pos: &'a wgpu::Buffer,
+    pub cap: u32,
+    pub plane0: u32,
+    pub scale: f32,
+}
+
+/// 漸化式のカーネルの種類。Full: 強制応答を出力に書き、終端 → b (局所のスキャン)。Ends: 終端 → b だけ (出力は書かない)。
+/// Out: 強制応答 + 自由応答 w[s] · Pc を出力に書く (scan_fix の後。commit ならワークグループ 0 が次のフレームの z0)。
+#[derive(Clone, Copy, PartialEq)]
+enum RecMode {
+    Full,
+    Ends,
+    Out { commit: bool },
+}
+
+fn rec_k_src(lb: &LinearBlock, rc: &RecCoef, row0: u32, c_base: u32, off: bool, mode: RecMode) -> String {
+    let write_y = mode != RecMode::Ends;
+    let out_mode = matches!(mode, RecMode::Out { .. });
     let (d, m, p, c, cs) = (rc.d, rc.m, lb.p as usize, lb.c as usize, lb.c_scan as usize);
     let l = lb.l as usize;
     // 1 行の語数 (bits は 1 語)
@@ -1236,7 +1303,7 @@ fn rec_k_src(lb: &LinearBlock, rc: &RecCoef, row0: u32, c_base: u32, off: bool) 
     // U: L の約数で、入出力の段のメモリが 12 KB に入る最大
     // 段を通すか (調整用に CSRT_REC_STAGE = 0: なし、1: 出力、2: 入力、3: 両方)
     let st: u32 = std::env::var("CSRT_REC_STAGE").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
-    let (stage_out, stage_in) = (st & 1 != 0, st & 2 != 0);
+    let (stage_out, stage_in) = (st & 1 != 0 && write_y, st & 2 != 0);
     // 入力を vec4 で読む: gv 行 (gv · NW が 4 の倍数) ずつ。f32 の入力を段に通さず、チャンクの先頭が 16 B にそろうとき。
     // スレッドごとに L 行離れた行を 4 B ずつ読むと読み出しの命令が多い (b: 入力を読まないと rec_k 51 → 19 µs)
     let gv = match nw % 4 {
@@ -1268,25 +1335,46 @@ fn rec_k_src(lb: &LinearBlock, rc: &RecCoef, row0: u32, c_base: u32, off: bool) 
         maxlag[g] = maxlag[g].max(rc.taps[2 * q + 1] as usize);
     }
     let mut s = String::new();
-    let _ = writeln!(
-        s,
-        "@group(0) @binding(0) var<storage, read> A: array<{}>;\n@group(0) @binding(1) var<storage, read_write> Wt: array<f32>;\n@group(0) @binding(2) var<storage, read_write> E: array<f32>;\n@group(0) @binding(3) var<storage, read> U: array<u32>;\n@group(0) @binding(4) var<storage, read> MU: array<f32>;\n@group(0) @binding(5) var<storage, read_write> Y: array<f32>;",
-        if vin { "vec4<f32>".to_string() } else { a_ty.to_string() }
-    );
+    let a_decl = if vin { "vec4<f32>".to_string() } else { a_ty.to_string() };
+    if let RecMode::Out { commit } = mode {
+        let _ = writeln!(
+            s,
+            "@group(0) @binding(0) var<storage, read> A: array<{a_decl}>;\n@group(0) @binding(1) var<storage, read> Wt: array<f32>;\n@group(0) @binding(2) var<storage, read> PC: array<f32>;\n@group(0) @binding(3) var<storage, read_write> Y: array<f32>;"
+        );
+        let mut b = 4;
+        if off {
+            let _ = writeln!(s, "@group(0) @binding({b}) var<storage, read> OFF: array<f32>;");
+            b += 1;
+        }
+        if commit {
+            let _ = writeln!(
+                s,
+                "@group(0) @binding({b}) var<storage, read> MM: array<f32>;\n@group(0) @binding({}) var<storage, read_write> Z0: array<f32>;",
+                b + 1
+            );
+        }
+    } else {
+        let _ = writeln!(
+            s,
+            "@group(0) @binding(0) var<storage, read> A: array<{a_decl}>;\n@group(0) @binding(1) var<storage, read_write> Wt: array<f32>;\n@group(0) @binding(2) var<storage, read_write> E: array<f32>;\n@group(0) @binding(3) var<storage, read> U: array<u32>;\n@group(0) @binding(4) var<storage, read> MU: array<f32>;\n@group(0) @binding(5) var<storage, read_write> Y: array<f32>;"
+        );
+        if off {
+            let _ = writeln!(s, "@group(0) @binding(6) var<storage, read> OFF: array<f32>;");
+        }
+    }
     if vin {
         let _ = writeln!(s, "fn a_at(i: u32) -> f32 {{ return A[i >> 2u][i & 3u]; }}");
     }
-    if off {
-        let _ = writeln!(s, "@group(0) @binding(6) var<storage, read> OFF: array<f32>;");
-    }
     let _ = writeln!(
         s,
-        "const S: u32 = {}u;\nconst L: u32 = {l}u;\nconst C: u32 = {c}u;\nconst CS: u32 = {}u;\nconst NU: u32 = {}u;\nconst NW: u32 = {nw}u;\nconst UB: u32 = {u}u;\nvar<workgroup> Bw: array<f32, {}>;",
+        "const S: u32 = {}u;\nconst L: u32 = {l}u;\nconst C: u32 = {c}u;\nconst CS: u32 = {}u;\nconst NU: u32 = {}u;\nconst NW: u32 = {nw}u;\nconst UB: u32 = {u}u;",
         lb.s,
         cs.max(1),
         lb.n_scan,
-        64 * cs.max(1),
     );
+    if !out_mode {
+        let _ = writeln!(s, "var<workgroup> Bw: array<f32, {}>;", 64 * cs.max(1));
+    }
     if stage_in {
         let _ = writeln!(s, "var<workgroup> Inb: array<{a_ty}, {}>;", 64 * is);
     }
@@ -1297,6 +1385,25 @@ fn rec_k_src(lb: &LinearBlock, rc: &RecCoef, row0: u32, c_base: u32, off: bool) 
         s,
         "@compute @workgroup_size(64)\nfn main(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) wid: vec3<u32>) {{\n  let t = lid.x;\n  let s0 = wid.x * 64u;\n  let s = s0 + t;\n  let live = s < S;\n  let rb = {row0}u + s * L;"
     );
+    match mode {
+        RecMode::Ends => {
+            // 出力は書かない (束縛は残す)
+            s.push_str("  _ = &Y;\n");
+            if off {
+                s.push_str("  _ = &OFF;\n");
+            }
+        }
+        RecMode::Out { commit } => {
+            if commit {
+                s.push_str("  if (wid.x == 0u) {\n    for (var col = t; col < C; col = col + 64u) {\n      var acc = 0.0;\n      for (var i = 0u; i < C; i = i + 1u) { acc = fma(Wt[S * C + i], MM[i * C + col], acc); }\n      Z0[col] = acc;\n    }\n  }\n");
+            }
+            // チャンクの先頭の状態 w[s] (列の座標)
+            for col in 0..c {
+                let _ = writeln!(s, "  var wv{col} = 0.0;\n  if (live) {{ wv{col} = Wt[s * C + {col}u]; }}");
+            }
+        }
+        RecMode::Full => {}
+    }
     for i in 0..d {
         let _ = writeln!(s, "  var x{i} = 0.0;");
     }
@@ -1326,13 +1433,26 @@ fn rec_k_src(lb: &LinearBlock, rc: &RecCoef, row0: u32, c_base: u32, off: bool) 
         }
     }
     for q in 0..p {
+        if !write_y {
+            break;
+        }
         let mut tm: Vec<(f32, String)> = (0..d).map(|i| (rc.cm[q * d + i], format!("x{i}"))).collect();
         tm.extend((0..m).map(|t| (rc.dm[q * m + t], format!("v{t}"))));
         let o = if off { format!(" + OFF[{q}u]") } else { String::new() };
-        if stage_out {
-            let _ = writeln!(s, "        Outb[t * {os}u + jj * {p}u + {q}u] = {}{o};", lin(&tm));
+        let val = if out_mode {
+            // 強制応答 f と自由応答 a (rec_free と同じ順の fma) の和
+            let _ = writeln!(s, "        let f{q} = {}{o};\n        var a{q} = 0.0;", lin(&tm));
+            for col in 0..c {
+                let _ = writeln!(s, "        a{q} = fma(wv{col}, PC[{}u + (jb + jj) * {p}u + {q}u], a{q});", col * l * p);
+            }
+            format!("f{q} + a{q}")
         } else {
-            let _ = writeln!(s, "        Y[{c_base}u + (s * L + jb + jj) * {p}u + {q}u] = {}{o};", lin(&tm));
+            format!("{}{o}", lin(&tm))
+        };
+        if stage_out {
+            let _ = writeln!(s, "        Outb[t * {os}u + jj * {p}u + {q}u] = {val};");
+        } else {
+            let _ = writeln!(s, "        Y[{c_base}u + (s * L + jb + jj) * {p}u + {q}u] = {val};");
         }
     }
     for i in 0..d {
@@ -1391,6 +1511,10 @@ fn rec_k_src(lb: &LinearBlock, rc: &RecCoef, row0: u32, c_base: u32, off: bool) 
     }
     if stage_in || stage_out {
         let _ = writeln!(s, "    workgroupBarrier();");
+    }
+    if out_mode {
+        let _ = writeln!(s, "  }}\n}}");
+        return s;
     }
     let _ = writeln!(s, "  }}\n  if (live) {{");
     for col in 0..c {
@@ -1481,13 +1605,20 @@ fn main(@builtin(local_invocation_id) lid: vec3<u32>) {{
 
 /// 漸化式の 2 回目: 1 スレッド = 1 サンプル。自由応答 w[s] · Pc[:, j·p + q] を出力に足す。
 /// z0 なら、ワークグループ 0 が次のフレームの z0 = w[S] · MM を書く (このディスパッチで Z0 を読むものはない)。
-fn rec_free_src(lb: &LinearBlock, c_base: u32, z0: bool) -> String {
+/// ring = (cap, plane0, scale): 出力 y[i, q] を Y に書き戻さず、RING[(plane0 + q) · cap + (POS[0] + i) mod cap] = scale · y に書く。
+fn rec_free_src(lb: &LinearBlock, c_base: u32, z0: bool, ring: Option<(u32, u32, f32)>) -> String {
     let (c, l, p) = (lb.c, lb.l, lb.p);
-    let mut s = String::from(
-        "@group(0) @binding(0) var<storage, read> Wst: array<f32>;\n@group(0) @binding(1) var<storage, read> PC: array<f32>;\n@group(0) @binding(2) var<storage, read_write> Y: array<f32>;\n",
+    let mut s = format!(
+        "@group(0) @binding(0) var<storage, read> Wst: array<f32>;\n@group(0) @binding(1) var<storage, read> PC: array<f32>;\n@group(0) @binding(2) var<storage, {}> Y: array<f32>;\n",
+        if ring.is_some() { "read" } else { "read_write" }
     );
+    let mut b = 3;
     if z0 {
         s.push_str("@group(0) @binding(3) var<storage, read> MM: array<f32>;\n@group(0) @binding(4) var<storage, read_write> Z0: array<f32>;\n");
+        b = 5;
+    }
+    if ring.is_some() {
+        let _ = writeln!(s, "@group(0) @binding({b}) var<storage, read_write> RING: array<f32>;\n@group(0) @binding({}) var<storage, read> POS: array<u32>;", b + 1);
     }
     let _ = writeln!(
         s,
@@ -1498,10 +1629,17 @@ fn rec_free_src(lb: &LinearBlock, c_base: u32, z0: bool) -> String {
         s.push_str("  if (wid.x == 0u) {\n    for (var col = lid.x; col < C; col = col + 256u) {\n      var acc = 0.0;\n      for (var i = 0u; i < C; i = i + 1u) { acc = fma(Wst[S * C + i], MM[i * C + col], acc); }\n      Z0[col] = acc;\n    }\n  }\n");
     }
     s.push_str("  let i = wid.x * 256u + lid.x;\n  if (i < S * L) {\n    let s = i / L;\n    let j = i % L;\n");
+    if let Some((cap, _, _)) = ring {
+        let _ = writeln!(s, "    let r = (POS[0] + i) % {cap}u;");
+    }
     for q in 0..p {
+        let store = match ring {
+            Some((cap, pl0, sc)) => format!("RING[{}u + r] = {} * (Y[o] + acc);", (pl0 + q) * cap, crate::ref1::lit(sc)),
+            None => "Y[o] = Y[o] + acc;".to_string(),
+        };
         let _ = writeln!(
             s,
-            "    {{\n      var acc = 0.0;\n      for (var col = 0u; col < C; col = col + 1u) {{ acc = fma(Wst[s * C + col], PC[col * {}u + j * {p}u + {q}u], acc); }}\n      let o = {c_base}u + i * {p}u + {q}u;\n      Y[o] = Y[o] + acc;\n    }}",
+            "    {{\n      var acc = 0.0;\n      for (var col = 0u; col < C; col = col + 1u) {{ acc = fma(Wst[s * C + col], PC[col * {}u + j * {p}u + {q}u], acc); }}\n      let o = {c_base}u + i * {p}u + {q}u;\n      {store}\n    }}",
             l * p
         );
     }

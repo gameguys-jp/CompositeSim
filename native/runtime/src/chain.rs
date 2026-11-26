@@ -4,8 +4,8 @@
 //! - 信号源: Ref-1 の回路 (バンドルに `ref1.*` があるとき) か、ホストが渡すフレーム。
 //! - 伝送路が何もしない (利得 1 だけ) なら、伝送路のカーネルを飛ばして信号源の出力を受像機の入力に写す。
 //! - コマンドバッファは毎ブロック記録し直す (wgpu には CUDA Graph に当たるものがない)。バインドグループは作っておく。
-//! - G2 の最後で表示を RGBA8 にして読み戻し用のバッファに写す。`read_rgba` は最後の G2 の送信だけを待つ
-//!   (パイプラインでは、その後に送った G1 の完了は待たない)。
+//! - G2 の render が描いた行を YUV と RGBA8 で書き、最後に RGBA8 を読み戻し用のバッファに写す。`read_rgba` は最後の G2 の
+//!   送信だけを待つ (パイプラインでは、その後に送った G1 の完了は待たない)。
 
 use std::path::Path;
 use std::sync::Arc;
@@ -15,16 +15,8 @@ use crate::bundle::Bundle;
 use crate::channel::Channel;
 use crate::gpu::{Gpu, Pipelines, Profiler, Program, Res};
 use crate::receiver::Receiver;
-use crate::ref1::{lit, Generator};
+use crate::ref1::Generator;
 
-/// G2 の後ろに、表示 → RGBA8 → 読み戻し用のバッファを足す。
-fn add_output(gpu: &Gpu, pipes: &mut Pipelines, prog: &mut Program, rx: &Receiver, rgba: &wgpu::Buffer, rb: &wgpu::Buffer, kc: [f64; 4]) -> Res<()> {
-    let (h2, w) = rx.shape();
-    let p = pipes.get(gpu, "rgb", &rgb_src(h2 * w, kc))?;
-    prog.dispatch(gpu, "rgb", &p, &[&rx.disp, rgba], [(h2 * w).div_ceil(256), 1, 1]);
-    prog.copy(rgba, 0, rb, 0, 4 * (h2 * w) as u64);
-    Ok(())
-}
 
 /// 1 ブロックの時間 (µs)
 #[derive(Clone, Copy, Default, Debug)]
@@ -83,6 +75,8 @@ impl Chain {
         }
         let (h2, w) = rx.shape();
         let rgba = gpu.storage("rgba", 4 * (h2 * w) as u64);
+        // まだ描いていない行は YUV が 0 の色 (不透明の黒)
+        gpu.write(&rgba, 0, &vec![0xff00_0000u32; (h2 * w) as usize]);
         let mut c = Chain {
             gpu: gpu.clone(),
             pipes: Pipelines::default(),
@@ -131,9 +125,11 @@ impl Chain {
 
     fn g2_program(&mut self, collect: bool) -> Res<Program> {
         let gpu = self.gpu.clone();
-        let mut p = self.rx.stage2(&gpu, &mut self.pipes, collect)?;
+        let mut p = self.rx.stage2(&gpu, &mut self.pipes, collect, &self.rgba, self.kc)?;
         p.finish(&gpu, &mut self.pipes)?;
-        add_output(&gpu, &mut self.pipes, &mut p, &self.rx, &self.rgba, &self.rb_rgba, self.kc)?;
+        // 表示の RGBA8 → 読み戻し用のバッファ
+        let (h2, w) = self.rx.shape();
+        p.copy(&self.rgba, 0, &self.rb_rgba, 0, 4 * (h2 * w) as u64);
         Ok(p)
     }
 
@@ -329,33 +325,4 @@ impl Chain {
         self.rb_rgba.unmap();
         Ok(())
     }
-}
-
-/// 表示の YUV (IRE) → R′G′B′ (0..1 で切る) → RGBA8 (`chain.ChainRuntime.rgb` と同じ式)。
-fn rgb_src(np: u32, k: [f64; 4]) -> String {
-    let (kr, kb, us, vs) = (k[0], k[1], k[2], k[3]);
-    let kg = 1.0 - kr - kb;
-    format!(
-        r#"@group(0) @binding(0) var<storage, read> D: array<f32>;
-@group(0) @binding(1) var<storage, read_write> O: array<u32>;
-@compute @workgroup_size(256)
-fn main(@builtin(global_invocation_id) g: vec3<u32>) {{
-  let i = g.x;
-  if (i >= {np}u) {{ return; }}
-  let y = 0.01 * D[i * 3u];
-  let u = 0.01 * D[i * 3u + 1u];
-  let v = 0.01 * D[i * 3u + 2u];
-  let b = y + u * {iu};
-  let r = y + v * {iv};
-  let gg = (y - {kr} * r - {kb} * b) * {ikg};
-  let c = clamp(vec3<f32>(r, gg, b), vec3<f32>(0.0), vec3<f32>(1.0));
-  O[i] = pack4x8unorm(vec4<f32>(c, 1.0));
-}}
-"#,
-        iu = lit((1.0 / us) as f32),
-        iv = lit((1.0 / vs) as f32),
-        kr = lit(kr as f32),
-        kb = lit(kb as f32),
-        ikg = lit((1.0 / kg) as f32)
-    )
 }

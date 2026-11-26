@@ -22,7 +22,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   0.74 ms (0.73 ms、1.16 ms)。漸化式の線形ブロックの入力を vec4 で読んで 0.72 ms (0.70 ms、1.14 ms)。
   低性能な GPU (680M、Snapdragon 8 Gen 2 級) 向けに、生成側を灰色の絵のまわりで線形化したモード L (`--light`) を作った
   (表示はモード C と PSNR 41〜54 dB。実機での計測はまだ)。遅いモードを出力のカーネルに融合して GPU 0.33 ms (生成側は 4 起動で、
-  DRAM に書くのは出力だけ)。残りの主な費用は受像機の DRAM の読み書き (1 フィールド 140 MB ほど、PLAN §9)。
+  DRAM に書くのは出力だけ)。受像機の DRAM の読み書きを結果を変えない融合で 1 フィールド 125 → 80 MB ほどにして、
+  GPU はモード C 0.68 ms (`--reduce 3e-6` で 0.67 ms、モード A 1.11 ms)、モード L 0.29 ms (PLAN §9)。
   次は Phase 7 の残り (Ref-2 / Ref-3 など)。
 - 決定事項、根拠、ロードマップ、進捗は `docs/PLAN.md` にある。設計判断を変えたときは `docs/PLAN.md` も更新する。
 
@@ -205,7 +206,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
     (`test_c_header_demo` が gcc でビルドして ctypes と突き合わせる)。
   - 画素は `set_pixels` (RGBA8 / DAC のコード u16 / パレット番号 u8)。GPU の `ref1.bits` が DAC のコード → 論理出力のビットにする
     (画素のビットは論理信号の並びで連続 (`ref1.pix_shift` から r0..rB−1, g…, b…) を前提とし、`export_ref1` が確かめる)。
-  - 表示は G2 の最後で読み戻し用のバッファに写す。`read_rgba` は最後の G2 の送信 (`g2_sub`) だけを待つ。G2 と G1 は別の送信にする。
+  - 表示は描画のカーネル (`rx.render`) が描いた行の YUV と RGBA8 を書き、G2 の最後で RGBA8 を読み戻し用のバッファに写す。
+    `read_rgba` は最後の G2 の送信 (`g2_sub`) だけを待つ。G2 と G1 は別の送信にする。
 - リンク (「送信だけ」のモード): 送り手は C だけ (`native/link/csrt_link.{h,c}`、エミュレータの機械に GPU も Rust も要らない)、
   受け手は `native/runtime/src/link.rs` (通信の形式の説明もここ) と `native/tv` (窓のアプリ、ランタイムを rlib で使う)。
   - 通信の形式を変えたら、`link.rs`、`csrt_link.c`、`emu_send.c` をそろえ、版 (`VERSION`) を上げる
@@ -228,6 +230,14 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
     チャンクの中はゼロ状態から回す。チャンクの先頭の状態による分は w · Pc (float64 で作った表) で足す (大きな状態から float32 で回さない)。
     入力の行がチャンクの先頭で 16 B にそろうと (履歴 × 語数と L × 語数が 4 の倍数) rec_k は入力を vec4 で読む。そのため縮めた b は
     チャンク 56 (`export.NATIVE_CHUNK_B`)、受像機の r1・rd はチャンク 20 (`NATIVE_CHUNK_RX`) で履歴を 8 行にそろえる (`_pad_hist`)。
+  - 入力の語数が出力の数の半分以下 (受像機の r1) なら、出力を 1 回だけ書く (rec_k → scan_fix → rec_out。rec_k は終端の値だけ、
+    rec_out が漸化式を回し直して w · Pc を足して書く。足す順は rec_free と同じでビット単位で同じ。調整用に `CSRT_REC_SINGLE`)。
+  - rec_free は倍率をかけてリングの面に書ける (`RingOut`、`program_ring`。受像機の rd → 表示のリング B2)。
+- 受像機 (`receiver.rs`) の DRAM の読み書きを減らす形 (PLAN §9。カーネルを変えたら、モード A・C・L で表示が前とビット単位で同じかを見る):
+  - 同期分離: sync1 が vin を詰めて書き (VB)、sync2・sync3 が読む。sync3 はしきい値を sync2 と同じ式 (`SYNC_M`) で作り直す
+    (THR はブロックの最後のサンプルの値だけ)。
+  - 段 1 → 段 2 のリング B1 は hp だけ。副搬送波の位相とキラーの利得は stage2_mid が表から作る (lookup は r2 の入力だけ書く)。
+  - 表示のリング B2 は面ごと (Y・U・V に cap ずつ)。輝度は stage2_mid がリングの位置 i + ny に、色は rd の rec_free が倍率 S をかけて書く。
 - 縮約 (モード C、`export.ref1_reduced`、`lti.reduce_balanced`): 平衡化 + 特異摂動 (直流は元と同じ)。入力の重みは実行時に取りうる範囲の上限。
   遅いモード (|λ| > 0.99) は分けて平衡化する (まとめると数値の誤差が上限を超える)。縮めるのはオフラインだけで、ランタイムのコードは同じ。
 - 変調器の表は、項 (チャンネル t、成分 j: F か H_j) を u32 の枠に詰めた `ref1.mod_pk` と枠の並び `ref1.mod_slots`
