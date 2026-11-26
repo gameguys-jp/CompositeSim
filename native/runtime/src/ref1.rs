@@ -189,8 +189,9 @@ impl Ref1 {
         let fz = rf.as_ref().map(|r| (r, nb.c));
         let mut src_out: [String; 4] = Default::default();
         let env = |nm: &str, d: u32| std::env::var(nm).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
-        // 区間 35 で W 16・B 8 が最も速い (RTX 3090 Ti、2 回で 256 → 187 µs)。共有メモリは 52 B × W × (B | 1)
-        let out_wg = env("CSRT_OUT_WG", 16);
+        // 区間 28 で、n を融合するなら W 32・B 8、しないなら W 16・B 8 が最も速い (RTX 3090 Ti、2 回で 139 µs・177 µs)。
+        // 共有メモリは (融合なら 36 B、しないなら 52 B) × W × (B | 1)
+        let out_wg = env("CSRT_OUT_WG", if fz.is_some() { 32 } else { 16 });
         let out_blk = env("CSRT_OUT_B", 8);
         let slot_b = if fz.is_some() { 36 } else { 52 };
         if out_wg == 0 || out_blk == 0 || slot_b * out_wg * (out_blk | 1) > OUT_SHARED_MAX {

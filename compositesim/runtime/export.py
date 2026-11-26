@@ -389,7 +389,7 @@ def linear_block(bw: BundleWriter, name: str, sys: TapSystem, n: int, L: int, x0
 
 
 NATIVE_CHUNK_A = 20  # 線形ブロック a のチャンク長の目安 (偶数で窓の 2 行をまとめられる。RTX 3090 Ti でモード A・C とも最速の近く)
-NATIVE_OUT_SEG = 35  # 出力段の F 群の区間長 (共有メモリにまとめて読み書きするカーネルで 70 より速い。n の約数でなければ `Ref1Gpu` の値)
+NATIVE_OUT_SEG = 28  # 出力段の F 群の区間長 (n の融合後、RTX 3090 Ti で 20〜28 が速く 35 は遅い。n の約数でなければ `Ref1Gpu` の値)
 
 
 def divisor_near(n: int, target: int, lo: int = 8, hi: int = 64, even: bool = False) -> int:
