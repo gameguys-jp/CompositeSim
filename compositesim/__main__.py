@@ -645,8 +645,8 @@ def main() -> None:
     ru.add_argument("--emu-ms", type=float, default=8.0, help="--native のパイプラインの計測で、エミュレータが 1 フレームに使う時間 (ms)")
     ru.add_argument("--reduce", type=float, nargs="?", const=1e-7, default=None, metavar="TOL",
                     help="--native の Ref-1 の線形ブロックを平衡化で縮め、変調器の表の弱い項を落とす (モード C、誤差の上限 TOL [V]、既定 1e-7)")
-    ru.add_argument("--light", type=int, nargs="?", const=6, default=None, metavar="DS",
-                    help="--native の Ref-1 を軽い版にする (モード L: 灰色の絵のまわりで線形化、遅いモード DS 個、既定 6)")
+    ru.add_argument("--light", type=int, nargs="?", const=10, default=None, metavar="DS",
+                    help="--native の Ref-1 を軽い版にする (モード L: 灰色の絵のまわりで線形化、遅いモード DS 個、既定 10)")
     ru.add_argument("--anim", action="store_true", help="--native の Ref-1 で、動く四角の画素を毎フレーム渡す (anim.gif を出す)")
     ru.add_argument("--scale", type=int, default=1)
     ru.add_argument("--out", default="out/runtime")

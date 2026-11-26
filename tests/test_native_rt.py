@@ -648,7 +648,7 @@ def test_native_pixels_dynamic_matches_cuda(ref1_bundle, tmp_path):
 def light_model(ref1_bundle):
     from compositesim.circuit.ref1_light import build_light
 
-    return build_light(ref1_bundle[0], ds=6)
+    return build_light(ref1_bundle[0], ds=10)
 
 
 def test_light_native_matches_float64(light_model, tmp_path):

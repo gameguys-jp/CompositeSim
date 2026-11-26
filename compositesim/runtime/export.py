@@ -395,6 +395,8 @@ NATIVE_CHUNK_B = 56
 # 受像機の漸化式のブロック (r1・rd) のチャンク長の目安 (4 の倍数で、履歴を 8 行にそろえると入力を vec4 で読める)。
 # RTX 3090 Ti で 35 → 20: r1.rec_k 26 → 20 µs、rd.rec_k 34 → 24 µs
 NATIVE_CHUNK_RX = 20
+# モード L の遅いモードのチャンク長の目安 (`export_ref1_light`)。出力のカーネルのワークグループはその倍数 (256 以下)
+NATIVE_CHUNK_L = 56
 NATIVE_OUT_SEG = 28  # 出力段の F 群の区間長 (n の融合後、RTX 3090 Ti で 20〜28 が速く 35 は遅い。n の約数でなければ `Ref1Gpu` の値)
 # 出力段の F 群のウォームアップの行数。誤差は 1 行で 1/300 以下に縮み (前の行の N を通る帰還だけ。線形部の固有値は 1e-15)、
 # float64 で全区間の先頭を流すと 4 行で最悪 1.2e-10 V (100 % のカラーバー。PLAN §9、`test_out_warmup_converges`)。
@@ -793,8 +795,12 @@ def export_ref1_light(lm, path: str | Path | None, codes: np.ndarray | None = No
                       L: int | None = None) -> dict:  # fmt: skip
     """Ref-1 の軽い版 (モード L、`circuit.ref1_light.build_light`) を書く (`native/runtime/src/light.rs`)。
 
-    codes: 最初の画素のコード (H, W, 3)。既定は基準の灰色。L: 遅いモードの漸化式のブロック `lt` のチャンク長。
-    `lt` の入力の行は [W0 + FIR, 遅いモードへの注入 (DS)]、出力は y = C x + (W0 + FIR)。
+    codes: 最初の画素のコード (H, W, 3)。既定は基準の灰色。L: 遅いモードのチャンク長 (`NATIVE_CHUNK_L` に近い n の約数)。
+    遅いモードは線形ブロック `lt` (状態 x、注入 x_{k+1} = A x_k + G δv、出力 C x) の繰り上がり (`program_scan`) だけを使う:
+    - ETV = [ET, TV]、HTV = [HT (vec4), TV]。TV[ch, コード] はチャンネル ch の δv。
+    - ET[φ, q, ch, 列]: チャンクの行 q の注入 (チャンネル ch の δv = 1) がチャンクの終端の値 b = x_end X0 に足す分 (A^{L−1−q} G_φ,ch) X0。
+    - HT[φ, k] (k < LE = LF + L − 1): k < LF は速い部分 h_φ[k]、k ≥ LF は同じチャンクの中で注入した画素の遅いモードの出力
+      C A^{k−LF} G_φ (チャンクの先頭より前の注入はチャンクの先頭の状態 w に入っていて、w · Pc で足す)。
     """
     own = bw is None
     bw = BundleWriter() if own else bw
@@ -803,16 +809,26 @@ def export_ref1_light(lm, path: str | Path | None, codes: np.ndarray | None = No
         raise ValueError("最初の画素の応答の起点がフレームの前にあります")
     sys = TapSystem(lm.As, np.hstack([np.zeros((ds, 1)), np.eye(ds)]), lm.Cs[None, :],
                     np.concatenate([[1.0], np.zeros(ds)])[None, :], [(j, 0) for j in range(1 + ds)])  # fmt: skip
-    L = int(L or divisor_near(n, NATIVE_CHUNK_B, mult=4))
+    L = int(L or divisor_near(n, NATIVE_CHUNK_L))
     dims = linear_block(bw, "lt", sys, n, L, lm.x_init, np.zeros((0, 1 + ds)), rec=True, max_terms=_terms(L))
 
     def k(s_: str) -> str:
         return f"ref1.{s_}"
 
-    ht = np.zeros((4, lf, 4))
-    ht[..., :3] = lm.h.transpose(0, 2, 1)
-    bw.array(k("HT"), ht.reshape(-1))
-    bw.array(k("GT"), np.concatenate([lm.G.reshape(-1), lm.tv.reshape(-1)]))
+    A, X0 = np.asarray(lm.As, dtype=float), dims["X0"]
+    Am = [np.eye(ds)]
+    for _ in range(L - 1):
+        Am.append(A @ Am[-1])
+    le = lf + L - 1
+    ht = np.zeros((4, le, 4))
+    ht[:, :lf, :3] = lm.h.transpose(0, 2, 1)
+    for m in range(L - 1):
+        ht[:, lf + m, :3] = np.einsum("d,pcd->pc", lm.Cs @ Am[m], lm.G)
+    et = np.stack([np.einsum("de,pce,dk->pck", Am[L - 1 - q], lm.G, X0) for q in range(L)], axis=1)  # (4, L, 3, c)
+    # シェーダの束縛を 8 つまでにするため、δv の表 TV を後ろにつなぐ (HTV は vec4 の列、TV は 4 語ずつ)
+    tv = lm.tv.reshape(-1)
+    bw.array(k("HTV"), np.concatenate([ht.reshape(-1), tv, np.zeros(-len(tv) % 4)]))
+    bw.array(k("ETV"), np.concatenate([et.reshape(-1), tv]))
     bw.array(k("w0"), lm.w0)
     B = lm.dac_bits
     codes = np.full((lm.height, lm.width, 3), lm.ref, dtype=np.int64) if codes is None else np.asarray(codes, dtype=np.int64)
@@ -821,7 +837,7 @@ def export_ref1_light(lm, path: str | Path | None, codes: np.ndarray | None = No
     packed = (codes[..., 0] | (codes[..., 1] << B) | (codes[..., 2] << 2 * B)).reshape(-1)
     p16 = np.append(packed, [0] * (len(packed) % 2)).astype(np.uint16)
     bw.array(k("pix_raw"), p16.view(np.uint32).astype(np.int64), "u32")
-    sc = {"light": 1, "n": n, "LF": lf, "DS": ds, "A0": lm.s0 - lm.k0, "SPL": lm.spl, "DOT": lm.dot, "A8": (lm.a0 + lm.k0) % 8,
+    sc = {"light": 2, "n": n, "LF": lf, "LE": le, "DS": ds, "A0": lm.s0 - lm.k0, "SPL": lm.spl, "DOT": lm.dot, "A8": (lm.a0 + lm.k0) % 8,
           "pw": lm.width, "ph": lm.height, "dac_bits": B}  # fmt: skip
     for nm, v in sc.items():
         bw.scalar(k(nm), v)

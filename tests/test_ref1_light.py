@@ -23,7 +23,7 @@ def light():
     tm = ntsc_240p()
     T, _ = oscillator_grid()
     model = Ref1Model(tm, T)
-    return model, build_light(model, ds=6)
+    return model, build_light(model, ds=10)
 
 
 def test_light_structure(light):

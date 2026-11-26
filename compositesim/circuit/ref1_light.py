@@ -297,7 +297,7 @@ def _reference(model: Ref1Model, lin: _Lin, a0: int, n: int, seg: slice, gray: n
     return out
 
 
-def build_light(model: Ref1Model, a0: int | None = None, ds: int = 4, tol: float = 1e-5, K: int = 6000,
+def build_light(model: Ref1Model, a0: int | None = None, ds: int = 10, tol: float = 1e-5, K: int = 6000,
                 shoot_iters: int = 2, cache: bool = True, log=None) -> LightModel:  # fmt: skip
     """軽い版の係数を作る (float64)。a0: フレーム 0 の先頭の絶対サンプル番号 (既定は `frame_offset(0)`)。
 

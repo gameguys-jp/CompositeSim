@@ -745,6 +745,11 @@ impl LinearBlock {
         &self.tp
     }
 
+    /// 次のフレームの z0 = w[S] · MM の MM (列 i、列 j → MM[i · c + j])。融合したカーネルが自分で z0 を書くとき用。
+    pub fn mm(&self) -> &wgpu::Buffer {
+        &self.mm
+    }
+
     /// 融合したカーネルが書いたチャンクの終端の値 b[s] = x_end · X0 (S × c、ゼロ状態から L サンプル回した状態) から、
     /// 局所のスキャン (rec_k の後半と同じ)、繰り上がりと修正 (scan_fix) をして、チャンクの先頭の状態 w[s] (`w`) を作る。
     /// commit なら次のフレームの z0 = w[S] · MM も書く (rec_free の z0 と同じ)。

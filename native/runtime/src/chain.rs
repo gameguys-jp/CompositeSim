@@ -112,15 +112,14 @@ impl Chain {
     fn g1_program(&mut self, first: bool) -> Res<Program> {
         let gpu = self.gpu.clone();
         let mut prog = Program::default();
-        let n = self.rx.n() as u64;
         let r1h = self.rx.r1.h;
         let ch_on = self.ch.as_ref().is_some_and(|c| !c.identity());
         if let Some(r) = &self.ref1 {
-            prog.append(r.program(&gpu, &mut self.pipes, first)?);
-            match &self.ch {
-                Some(c) if ch_on => prog.copy(r.y(), 0, &c.xin, 4 * c.h as u64, 4 * n),
-                _ => prog.copy(r.y(), 0, &self.rx.r1in, 4 * r1h as u64, 4 * n),
-            }
+            let (dst, off) = match &self.ch {
+                Some(c) if ch_on => (&c.xin, c.h),
+                _ => (&self.rx.r1in, r1h),
+            };
+            prog.append(r.program_into(&gpu, &mut self.pipes, first, dst, off)?);
         }
         if let (Some(c), true) = (&self.ch, ch_on) {
             prog.append(c.program(&gpu, &mut self.pipes, &self.rx.r1in, r1h)?);

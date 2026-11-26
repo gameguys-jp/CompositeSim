@@ -909,7 +909,7 @@ impl Generator {
     pub fn program(&self, gpu: &Gpu, pipes: &mut Pipelines, first: bool) -> Res<Program> {
         match self {
             Generator::Full(r) => r.program(gpu, pipes, first),
-            Generator::Light(r) => r.program(gpu, pipes),
+            Generator::Light(r) => r.program(gpu, pipes, first, None),
         }
     }
 
@@ -941,5 +941,17 @@ impl Generator {
 
     pub fn light(&self) -> bool {
         matches!(self, Generator::Light(_))
+    }
+
+    /// 1 フレームの操作の並びで、出力をバッファ dst の位置 off (語) に置く。軽い版は直接書き、Ref-1 は y から写す。
+    pub fn program_into(&self, gpu: &Gpu, pipes: &mut Pipelines, first: bool, dst: &wgpu::Buffer, off: u32) -> Res<Program> {
+        match self {
+            Generator::Full(r) => {
+                let mut prog = r.program(gpu, pipes, first)?;
+                prog.copy(&r.y, 0, dst, 4 * off as u64, 4 * r.n as u64);
+                Ok(prog)
+            }
+            Generator::Light(r) => r.program(gpu, pipes, first, Some((dst, off))),
+        }
     }
 }

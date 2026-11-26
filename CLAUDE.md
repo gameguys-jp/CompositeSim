@@ -21,7 +21,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   変調器の表の弱い項を 16 ビットにして 0.76 ms (3e-6 とモード A は変わらない)。出力段の F 群のウォームアップを 4 行にして
   0.74 ms (0.73 ms、1.16 ms)。漸化式の線形ブロックの入力を vec4 で読んで 0.72 ms (0.70 ms、1.14 ms)。
   低性能な GPU (680M、Snapdragon 8 Gen 2 級) 向けに、生成側を灰色の絵のまわりで線形化したモード L (`--light`) を作った
-  (GPU 0.37 ms、生成側は 4 起動。表示はモード C と PSNR 41〜54 dB。実機での計測はまだ)。
+  (表示はモード C と PSNR 41〜54 dB。実機での計測はまだ)。遅いモードを出力のカーネルに融合して GPU 0.33 ms (生成側は 4 起動で、
+  DRAM に書くのは出力だけ)。残りの主な費用は受像機の DRAM の読み書き (1 フィールド 140 MB ほど、PLAN §9)。
   次は Phase 7 の残り (Ref-2 / Ref-3 など)。
 - 決定事項、根拠、ロードマップ、進捗は `docs/PLAN.md` にある。設計判断を変えたときは `docs/PLAN.md` も更新する。
 
@@ -73,7 +74,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   - `--anim`: Ref-1 の鎖で、動く四角の画素を毎フレーム渡し (`set_pixels`)、表示を読み (`read_rgba`)、`anim.gif` を出す。
   - `--reduce [TOL]`: モード C。Ref-1 の線形ブロックを平衡化で縮め、変調器の表の弱い項を 16 ビットにするか落としたバンドルにする
     (誤差の上限 TOL [V]、既定 1e-7)。
-  - `--light [DS]`: モード L。生成側を灰色の絵のまわりで線形化したバンドルにする (遅いモードの数 DS、既定 6)。
+  - `--light [DS]`: モード L。生成側を灰色の絵のまわりで線形化したバンドルにする (遅いモードの数 DS、既定 10)。
   - `native/runtime` も初回 (またはソースが新しいとき) に cargo で自動ビルドされる。動いている Python が DLL を読み込んでいるとビルドに失敗する。
 - C の組み込み例 (`native/runtime` で): `gcc -O2 -std=c11 -Iinclude examples/emu_demo.c target/release/compositesim_rt.dll -o emu_demo.exe`、
   実行は `emu_demo BUNDLE FRAMES OUT.ppm` (DLL を PATH に置く)。BUNDLE は Ref-1 の鎖 (`runtime --native` の `--out`/bundle でよい)。
@@ -246,8 +247,12 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   N と qN の行は読み書きせず、F 群が区間の終端の値を書き、2 回目は qN = w[s] · Pc[j] + C x_j をその場で作る。固定点は 2 回のまま
   (1 回目を前のフレームから予測して 1 回で終える案は、結合コンデンサの過渡と場面の切り替わりで誤差が大きく、使わない。PLAN §9)。
 - 生成側の軽い版 (モード L、`circuit/ref1_light.py` → `export.export_ref1_light` → `light.rs`。PLAN §4.3):
-  - y = W0 (灰色の絵の周期定常、非線形の鎖そのもの) + Σ 画素の偏差 δv × 応答 h_φ (FIR、長さ Lf) + 遅いモード ds 個 (漸化式のブロック `lt`)。
+  - y = W0 (灰色の絵の周期定常、非線形の鎖そのもの) + Σ 画素の偏差 δv × 応答 h_φ (FIR、長さ Lf) + 遅いモード ds 個 (既定 10)。
     φ は画素の先頭の絶対サンプル番号 mod 8 の 4 種類。δv は DAC の値に比例 (チャンネル 3 本、`tv`)。
+  - ランタイム (`light.rs`): `ref1l.ends` (チャンクの中の注入による終端の値 b) → 線形ブロック `lt` の `program_scan` (w[s]) →
+    `ref1l.out` (W0 + 長さ Lf + L − 1 の HT + w[s] · Pc を、受像機・伝送路の入力に直接書く。`Generator::program_into`)。
+    次のフレームの z0 は 2 フレーム目からの ends が書く。表 (HT・ET) は書き出しで float64 から作る。束縛は 8 つまで (TV は HTV・ETV の後ろ)。
+    `lt` の rec_k・rec_free は使わない (ブロックは繰り上がりの表・Pc・MM・z0 のためだけ)。
   - 係数は `build_light(model, ds)` (キャッシュ `out/cache/ref1_light_*.pkl`。周期定常の参照は `ref1_light_ref_*.pkl` で、キーは依存する
     関数のソース)。偏差の駆動は `_Lin.deviation` (区間内のエッジの位置 τ は基準と偏差の両方の和にする。片方だけにすると、
     もう片方でだけ変わるビットのエッジが区間の先頭に動く)。
