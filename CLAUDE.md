@@ -15,7 +15,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   エミュレータ組み込み API (毎フレームの画素の入力、表示の読み出し、C ヘッダ `native/runtime/include/compositesim_rt.h`) もある。
   低性能なエミュレータ機向けに、画素だけを TCP で送って PC 側で鎖全体を回す「リンク」のモード (`native/link` → `native/tv`) を作った
   (PLAN §4.3 の動作モード)。忠実さを保った縮約 (モード C、`--reduce`) は線形ブロックと変調器の表まで済み
-  (GPU 1.48 → 1.13 ms、`--reduce 3e-6` で 1.07 ms)。次は出力段の軽量化、Phase 7 の残り (Ref-2 / Ref-3 など)。
+  (GPU 1.48 → 1.13 ms、`--reduce 3e-6` で 1.07 ms)。出力段の F 群のカーネルの読み書きの並びを直して 1.05 ms (1.00 ms)。
+  次は出力段の固定点の回数を減らすこと、Phase 7 の残り (Ref-2 / Ref-3 など)。
 - 決定事項、根拠、ロードマップ、進捗は `docs/PLAN.md` にある。設計判断を変えたときは `docs/PLAN.md` も更新する。
 
 ## コマンド
@@ -212,6 +213,9 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 - 変調器の表は、項 (チャンネル t、成分 j: F か H_j) を vec4 に詰めた `ref1.mod_pk` と項の並び `ref1.mod_terms` (`export.mod_terms`)。
   モード C では H の弱い項を、下流への L1 ノルム × 係数の最大 × 差の上限 (`_fac_bound`、画素は 6 サンプル一定) で落とす。
   1 セルの vec4 の数は 4 の倍数にしない (バンクの衝突で遅くなる。詰め物を 1 個足す)。
+- 出力段の F 群 (`ref1.out`、1 スレッド = 1 区間) は、ワークグループの区間の次の B 行の入出力をワークグループのメモリにまとめて
+  読み書きする (スレッドごとに離れた行を読むと遅い)。本番の区間は 35 (`export.NATIVE_OUT_SEG`)、W 16・B 8
+  (`CSRT_OUT_WG`・`CSRT_OUT_B`)。ワークグループのメモリは 16 KB 以内 (wgpu の既定の下限)。
 - 検証: `tests/test_native_rt.py` で NumPy 版 (受像機・伝送路) と CUDA 版 (雑音、Ref-1 の鎖) と描いた行で比べる。
   許容は Y 1e-3 IRE、U / V 2e-4 IRE (伝送路は、横の傾きに比例する分を足す)。
 - DX12 は FXC では行列積のシェーダのコンパイルに 14 分以上かかる。既定 (backend "") は Vulkan を先に探す。DX12 で使うなら DXC (`dxcompiler.dll`) にする (未検証)。

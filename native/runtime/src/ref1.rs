@@ -182,9 +182,15 @@ impl Ref1 {
         let nl = gpu.upload("nl", &f("N0")?);
         let src_mod = mod_src(&k, bd)?;
         let mut src_out: [String; 4] = Default::default();
-        let out_wg = std::env::var("CSRT_OUT_WG").ok().and_then(|v| v.parse().ok()).unwrap_or(64);
+        let env = |nm: &str, d: u32| std::env::var(nm).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
+        // 区間 35 で W 16・B 8 が最も速い (RTX 3090 Ti、2 回で 256 → 187 µs)。共有メモリは 52 B × W × (B | 1)
+        let out_wg = env("CSRT_OUT_WG", 16);
+        let out_blk = env("CSRT_OUT_B", 8);
+        if out_wg == 0 || out_blk == 0 || 52 * out_wg * (out_blk | 1) > OUT_SHARED_MAX {
+            return Err("ref1: 出力段のワークグループのメモリが 16 KB を超えます (CSRT_OUT_WG・CSRT_OUT_B)".into());
+        }
         for (i, sv) in src_out.iter_mut().enumerate() {
-            *sv = out_src(&k, bd, i & 1 == 1, i & 2 == 2, out_wg)?;
+            *sv = out_src(&k, bd, i & 1 == 1, i & 2 == 2, out_wg, out_blk)?;
         }
         Ok(Ref1 {
             n: k.n,
@@ -499,9 +505,17 @@ fn main(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) wid
     Ok(s)
 }
 
+/// 出力段のカーネルのワークグループのメモリの上限 (wgpu が保証する既定の下限。低い性能の GPU でも動くように)。
+const OUT_SHARED_MAX: u32 = 16384;
+
 /// OUT の F 群 (区間ごとのウォームアップつきの漸化式、R3 の表)。入力の和 q = yA (2 サンプル遅れ) + yB + qN を中で作る。
 /// first: 最初のフレーム (前のフレームの行は先頭の行で代える)。later: 2 回目以降 (qN は行ごと。1 回目は一定の QC)。
-fn out_src(k: &Consts, bd: &Bundle, first: bool, later: bool, wg: u32) -> Res<String> {
+///
+/// 1 スレッド = 1 区間で、スレッドごとに SEG 行離れた行を順に読み書きする。そのままでは 1 回の読み出しが W 本の行に散らばり、
+/// キャッシュの行を使い切れない (表を引かなくても 2 回で 218 µs かかっていた)。そこで、ワークグループの W 区間の次の B 行ぶんの
+/// 入力 (q と kw) をまとめてワークグループのメモリに読み、出力 (y と N) もワークグループのメモリにためてからまとめて書く
+/// (隣のスレッドが同じ区間の続きの行を読み書きする)。共有メモリの 1 区間の行は B を奇数にした間隔で並べる (バンクに重ならない)。
+fn out_src(k: &Consts, bd: &Bundle, first: bool, later: bool, wg: u32, blk: u32) -> Res<String> {
     let nf = k.nf as usize;
     let g = |nm: &str| bd.f32(&format!("ref1.{nm}"));
     let (ad, bn0, bn1, cv, dvn0, cy, dyn0, dyn1, xf0) =
@@ -511,6 +525,8 @@ fn out_src(k: &Consts, bd: &Bundle, first: bool, later: bool, wg: u32) -> Res<St
     let nkv = comps("nk", 4);
     let npv = comps("np", 4);
     let accv = comps("acc", 4);
+    let t_len = k.warm + k.seg;
+    let bp = blk | 1; // 共有メモリの 1 区間の間隔 (奇数)
     let mut s = String::new();
     let _ = write!(
         s,
@@ -527,19 +543,26 @@ fn out_src(k: &Consts, bd: &Bundle, first: bool, later: bool, wg: u32) -> Res<St
 const N: i32 = {n};
 const WARM: i32 = {warm};
 const SEG: i32 = {seg};
+const T: i32 = {t_len};
 const HY: u32 = {hy}u;
 const N0S: i32 = {n0};
 const N1S: i32 = {n1};
+const NSEG: u32 = {nseg}u;
+const W: u32 = {wg}u;
+const B: u32 = {blk}u;
+const BP: u32 = {bp}u;
+var<workgroup> QS: array<vec4<f32>, {sz}>;
+var<workgroup> KS: array<vec4<f32>, {sz}>;
+var<workgroup> YS: array<f32, {sz}>;
+var<workgroup> NS: array<vec4<f32>, {sz}>;
 {BSPLINE}
 fn q_at(ii: u32) -> vec3<f32> {{
   let ra = (HY + ii - 2u) * 5u;
   let qn = {qn};
   return vec3<f32>(YA[ra + 2u], YA[ra + 3u], YA[ra + 4u]) + vec3<f32>(YB[ii * 3u], YB[ii * 3u + 1u], YB[ii * 3u + 2u]) + qn;
 }}
-@compute @workgroup_size({wg})
-fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
-  let sg = gid.x;
-  if (sg >= {nseg}u) {{ return; }}
+// 行 i (区間の先頭の前のウォームアップは負になりうる) の入力を共有メモリの slot に
+fn fetch(i: i32, slot: u32) {{
 "#,
         n = k.n,
         warm = k.warm,
@@ -548,7 +571,29 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
         n0 = k.n0,
         n1 = k.n1,
         nseg = k.n / k.seg,
+        sz = wg * bp,
         qn = if later { "vec3<f32>(QN[ii * 3u], QN[ii * 3u + 1u], QN[ii * 3u + 2u])" } else { "vec3<f32>(QN[0], QN[1], QN[2])" },
+    );
+    if first {
+        // 前のフレームの行は使わない (先頭の行で代える)
+        let _ = writeln!(s, "  let ii = u32(max(i, 0));\n  QS[slot] = vec4<f32>(q_at(ii), 0.0);\n  KS[slot] = KW[u32(WARM) + ii];");
+    } else {
+        let _ = writeln!(
+            s,
+            "  if (i < 0) {{\n    let h = u32(WARM + i);\n    QS[slot] = vec4<f32>(QH[h * 3u], QH[h * 3u + 1u], QH[h * 3u + 2u], 0.0);\n    KS[slot] = KW[h];\n  }} else {{\n    QS[slot] = vec4<f32>(q_at(u32(i)), 0.0);\n    KS[slot] = KW[u32(WARM + i)];\n  }}"
+        );
+    }
+    let _ = writeln!(
+        s,
+        r#"}}
+@compute @workgroup_size({wg})
+fn main(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) wid: vec3<u32>) {{
+  _ = &QH;
+  let l = lid.x;
+  let sg0 = wid.x * W;
+  let sg = sg0 + l;
+  let valid = sg < NSEG;
+  let base = i32(sg) * SEG - WARM;"#
     );
     for (r, v) in xf0.iter().enumerate().take(nf) {
         let _ = writeln!(s, "  var x{r} = {};", lit(*v));
@@ -557,34 +602,37 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
         s,
         r#"  var nk = vec4<f32>(NL[0], NL[1], NL[2], NL[3]);
   var np = nk;
-  let base = i32(sg) * SEG - WARM;
-  for (var it = 0; it < WARM + SEG; it = it + 1) {{
-    let i = base + it;
-    var q: vec3<f32>;
-    var kw: vec4<f32>;"#
-    );
-    if first {
-        // 前のフレームの行は使わない (バインディングを揃えるために QH を使ったことにする)
-        let _ = writeln!(s, "    _ = &QH;\n    {{\n      let ii = u32(max(i, 0));\n      q = q_at(ii);\n      kw = KW[u32(WARM) + ii];\n    }}");
-    } else {
-        let _ = writeln!(
-            s,
-            "    if (i < 0) {{\n      let h = u32(WARM + i);\n      q = vec3<f32>(QH[h * 3u], QH[h * 3u + 1u], QH[h * 3u + 2u]);\n      kw = KW[h];\n    }} else {{\n      q = q_at(u32(i));\n      kw = KW[u32(WARM + i)];\n    }}"
-        );
-    }
-    let _ = writeln!(
-        s,
-        r#"    if (it >= WARM) {{
-      let row = u32(i);
-      Y[row] = {cy} + q.z + {yop} + ({dn1}) + ({dn0});
-      NOUT[row] = nk;
-      if (i >= N - WARM) {{
-        let h = u32(i - (N - WARM));
-        QT[h * 3u] = q.x;
-        QT[h * 3u + 1u] = q.y;
-        QT[h * 3u + 2u] = q.z;
+  for (var it0 = 0; it0 < T; it0 = it0 + i32(B)) {{
+    // W 区間 × B 行の入力をまとめて読む: m = l + W j → 区間 m / B の B 行の m % B 番目 (隣のスレッドは続きの行)
+    for (var j = 0u; j < B; j = j + 1u) {{
+      let m = l + W * j;
+      let t = m / B;
+      let jj = m % B;
+      let it = it0 + i32(jj);
+      if (sg0 + t < NSEG && it < T) {{
+        fetch(i32(sg0 + t) * SEG - WARM + it, t * BP + jj);
       }}
-    }}"#,
+    }}
+    workgroupBarrier();
+    for (var jj = 0u; jj < B; jj = jj + 1u) {{
+      let it = it0 + i32(jj);
+      if (it >= T) {{
+        break;
+      }}
+      let slot = l * BP + jj;
+      let q = QS[slot].xyz;
+      let kw = KS[slot];
+      let i = base + it;
+      if (it >= WARM) {{
+        YS[slot] = {cy} + q.z + {yop} + ({dn1}) + ({dn0});
+        NS[slot] = nk;
+        if (valid && i >= N - WARM) {{
+          let h = u32(i - (N - WARM));
+          QT[h * 3u] = q.x;
+          QT[h * 3u + 1u] = q.y;
+          QT[h * 3u + 2u] = q.z;
+        }}
+      }}"#,
         cy = dot(&cy, &xv),
         yop = lit(k.y_op),
         dn1 = dot(&dyn1, &nkv),
@@ -593,7 +641,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
     for r in 0..nf {
         let _ = writeln!(
             s,
-            "    let xt{r} = {} + kw.{} + {};",
+            "      let xt{r} = {} + kw.{} + {};",
             dot(&ad[r * nf..(r + 1) * nf], &xv),
             V4[r],
             dot(&bn0[r * 4..(r + 1) * 4], &nkv)
@@ -602,7 +650,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
     for v in 0..2 {
         let _ = writeln!(
             s,
-            "    let p{v} = {} + q.{} + {};",
+            "      let p{v} = {} + q.{} + {};",
             dot(&cv[v * nf..(v + 1) * nf], &xtv),
             V4[v],
             dot(&dvn0[v * 4..(v + 1) * 4], &nkv)
@@ -610,25 +658,48 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
     }
     let _ = writeln!(
         s,
-        r#"    let u0 = (p0 - {lo0}) * {inv0};
-    let i0 = clamp(i32(floor(u0)), 1, N0S - 3);
-    let wa = bw(clamp(u0 - f32(i0), 0.0, 1.0));
-    let u1 = (p1 - {lo1}) * {inv1};
-    let i1 = clamp(i32(floor(u1)), 1, N1S - 3);
-    let wb = bw(clamp(u1 - f32(i1), 0.0, 1.0));
-    var acc = vec4<f32>(0.0);
-    for (var a = 0; a < 4; a = a + 1) {{
-      let t = u32((i0 - 1 + a) * N1S + i1 - 1);
-      acc = acc + wa[a] * (TAB[t] * wb.x + TAB[t + 1u] * wb.y + TAB[t + 2u] * wb.z + TAB[t + 3u] * wb.w);
-    }}"#,
+        r#"      let u0 = (p0 - {lo0}) * {inv0};
+      let i0 = clamp(i32(floor(u0)), 1, N0S - 3);
+      let wa = bw(clamp(u0 - f32(i0), 0.0, 1.0));
+      let u1 = (p1 - {lo1}) * {inv1};
+      let i1 = clamp(i32(floor(u1)), 1, N1S - 3);
+      let wb = bw(clamp(u1 - f32(i1), 0.0, 1.0));
+      let t0 = u32((i0 - 1) * N1S + i1 - 1);
+      let t1 = t0 + u32(N1S);
+      let t2 = t1 + u32(N1S);
+      let t3 = t2 + u32(N1S);
+      let acc = wa.x * (TAB[t0] * wb.x + TAB[t0 + 1u] * wb.y + TAB[t0 + 2u] * wb.z + TAB[t0 + 3u] * wb.w)
+              + wa.y * (TAB[t1] * wb.x + TAB[t1 + 1u] * wb.y + TAB[t1 + 2u] * wb.z + TAB[t1 + 3u] * wb.w)
+              + wa.z * (TAB[t2] * wb.x + TAB[t2 + 1u] * wb.y + TAB[t2 + 2u] * wb.z + TAB[t2 + 3u] * wb.w)
+              + wa.w * (TAB[t3] * wb.x + TAB[t3 + 1u] * wb.y + TAB[t3 + 2u] * wb.z + TAB[t3 + 3u] * wb.w);"#,
         lo0 = lit(k.lo0),
         inv0 = lit(k.inv0),
         lo1 = lit(k.lo1),
         inv1 = lit(k.inv1)
     );
     for r in 0..nf {
-        let _ = writeln!(s, "    x{r} = xt{r} + {};", dot(&bn1[r * 4..(r + 1) * 4], &accv));
+        let _ = writeln!(s, "      x{r} = xt{r} + {};", dot(&bn1[r * 4..(r + 1) * 4], &accv));
     }
-    let _ = writeln!(s, "    np = nk;\n    nk = acc;\n  }}\n}}");
+    let _ = writeln!(
+        s,
+        r#"      np = nk;
+      nk = acc;
+    }}
+    workgroupBarrier();
+    // 出力をまとめて書く (読みと同じ並び)
+    for (var j = 0u; j < B; j = j + 1u) {{
+      let m = l + W * j;
+      let t = m / B;
+      let jj = m % B;
+      let it = it0 + i32(jj);
+      if (sg0 + t < NSEG && it < T && it >= WARM) {{
+        let row = u32(i32(sg0 + t) * SEG - WARM + it);
+        Y[row] = YS[t * BP + jj];
+        NOUT[row] = NS[t * BP + jj];
+      }}
+    }}
+  }}
+}}"#
+    );
     Ok(s)
 }

@@ -217,6 +217,7 @@ def linear_block(bw: BundleWriter, name: str, sys: TapSystem, n: int, L: int, x0
 
 
 REDUCED_CHUNK_A = 20  # モード C の線形ブロック a のチャンク長の目安 (RTX 3090 Ti で 35 より 12 % 速い)
+NATIVE_OUT_SEG = 35  # 出力段の F 群の区間長 (共有メモリにまとめて読み書きするカーネルで 70 より速い。n の約数でなければ `Ref1Gpu` の値)
 
 
 def divisor_near(n: int, target: int, lo: int = 8, hi: int = 64) -> int:
@@ -391,6 +392,7 @@ def export_ref1(g, path: str | Path | None, seg: int | None = None, bw: BundleWr
 
     reduce: 線形ブロック a・b・n の状態を平衡化で減らし (`ref1_reduced`)、変調器の表の弱い記憶の項を落とす (`mod_terms`)。
     モード C。値は誤差の上限 [V] (ブロックごと)。
+    seg: 出力段の F 群の区間長。既定は `NATIVE_OUT_SEG`。
     chunks: 線形ブロックごとのチャンク長 (名前 → L、n の約数)。既定は `Ref1Gpu` と同じ (縮めたときの a は
     `REDUCED_CHUNK_A` に近い n の約数: 状態が減ると、テプリッツの分が軽くなる短いチャンクが速い)。
     """
@@ -400,7 +402,7 @@ def export_ref1(g, path: str | Path | None, seg: int | None = None, bw: BundleWr
     own = bw is None
     bw = BundleWriter() if own else bw
     n, warm = g.n, g.warm
-    seg = int(seg or g.seg)
+    seg = int(seg or (NATIVE_OUT_SEG if n % NATIVE_OUT_SEG == 0 else g.seg))
     lo, inv, NS, P, J, NT = g.mod_par
     R, nF = g.r_ext, len(g.F)
     dk = g.model.out_dk
