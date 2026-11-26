@@ -176,7 +176,7 @@ impl Ref1 {
         if pk != [k.p as usize, k.ns as usize, k.ns as usize, 4 * k.nv as usize] {
             return Err("ref1: 変調器の表の大きさが合いません".into());
         }
-        mod_terms(&k, bd)?;
+        mod_slots(&k, bd)?;
         let n = k.n as u64;
         let bits = gpu.storage("bits", 4 * (k.hb as u64 + n));
         gpu.write(&bits, 0, &bd.u32("ref1.bits_hist")?);
@@ -215,7 +215,7 @@ impl Ref1 {
             bits,
             ya,
             offa: gpu.upload("off_a", &f("off_a")?),
-            coef: gpu.upload("mod_pk", &f("mod_pk")?),
+            coef: gpu.upload("mod_pk", &bd.u32("ref1.mod_pk")?),
             ce: gpu.storage("ce", 4 * k.r as u64 * n),
             kw: gpu.storage("kw", 16 * (k.warm as u64 + n)),
             yb: gpu.storage("yb", 12 * n),
@@ -393,21 +393,39 @@ fn main(@builtin(local_invocation_id) lid: vec3<u32>) {{
 /// 変調器: 1 ワークグループが 64 本 (63 行 + 前の 1 行の重なり)。レーンは位相ごとにまとめる (表の同じ場所を引くので)。
 /// 変調器の表の項 (チャンネル t、成分 jc)。4 個ずつ vec4 に詰めてある。t = −1 は詰め物。
 /// jc = 0 が F、jc ≥ 1 が記憶の補正 H (差 s'(k − 2 − jc) − s'(k − 2) に掛かる)。
-fn mod_terms(k: &Consts, bd: &Bundle) -> Res<Vec<(i32, u32)>> {
-    let raw = bd.i32("ref1.mod_terms")?;
-    if raw.len() != 8 * k.nv as usize {
-        return Err("ref1: 変調器の表の項の数が合いません".into());
+/// 変調器の表の 1 セルの u32 の枠 (`export.mod_terms`)。
+#[derive(Clone, Copy)]
+enum ModSlot {
+    /// f32 の項 (チャンネル t、成分 j)
+    F32(u32, u32),
+    /// 16 ビットの項 (t, j, 刻みの指数 e) を下位・上位に。上位は空きのことがある
+    Q16((u32, u32, i32), Option<(u32, u32, i32)>),
+    Pad,
+}
+
+fn mod_slots(k: &Consts, bd: &Bundle) -> Res<Vec<ModSlot>> {
+    let raw = bd.i32("ref1.mod_slots")?;
+    if raw.len() != 7 * 4 * k.nv as usize {
+        return Err("ref1: 変調器の表の枠の数が合いません".into());
     }
-    let terms: Vec<(i32, u32)> = raw.chunks(2).map(|c| (c[0], c[1] as u32)).collect();
-    if terms.iter().any(|&(t, jc)| t >= k.nt as i32 || t < -1 || jc >= k.j) {
-        return Err("ref1: 変調器の表の項が範囲の外です".into());
-    }
-    Ok(terms)
+    let ok = |t: i32, j: i32| t >= 0 && t < k.nt as i32 && j >= 0 && j < k.j as i32;
+    let oke = |e: i32| (-100..=100).contains(&e);
+    raw.chunks(7)
+        .map(|c| match c[0] {
+            0 if ok(c[1], c[2]) => Ok(ModSlot::F32(c[1] as u32, c[2] as u32)),
+            1 if ok(c[1], c[2]) && oke(c[3]) && (c[4] == -1 || (ok(c[4], c[5]) && oke(c[6]))) => Ok(ModSlot::Q16(
+                (c[1] as u32, c[2] as u32, c[3]),
+                if c[4] < 0 { None } else { Some((c[4] as u32, c[5] as u32, c[6])) },
+            )),
+            2 => Ok(ModSlot::Pad),
+            _ => Err("ref1: 変調器の表の枠が範囲の外です".into()),
+        })
+        .collect()
 }
 
 fn mod_src(k: &Consts, bd: &Bundle) -> Res<String> {
     let (r, nt, nf, j) = (k.r as usize, k.nt as usize, k.nf as usize, k.j as usize);
-    let terms = mod_terms(k, bd)?;
+    let slots = mod_slots(k, bd)?;
     let q0 = bd.f32("ref1.Q0")?;
     let ec = bd.f32("ref1.ec")?;
     let wf = bd.f32("ref1.WF")?; // (F, R)
@@ -419,7 +437,7 @@ fn mod_src(k: &Consts, bd: &Bundle) -> Res<String> {
         s,
         r#"@group(0) @binding(0) var<storage, read> YA: array<f32>;
 @group(0) @binding(1) var<storage, read> BITS: array<u32>;
-@group(0) @binding(2) var<storage, read> COEF: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read> COEF: array<vec4<u32>>;
 @group(0) @binding(3) var<storage, read_write> CE: array<f32>;
 @group(0) @binding(4) var<storage, read_write> KW: array<vec4<f32>>;
 const N: i32 = {n};
@@ -492,12 +510,33 @@ fn main(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) wid
             w2 = 2 * w,
             nv = k.nv
         );
-        // 詰めた項 (チャンネル t、成分 jc): tot_t += (wab · fac_jc) · 係数。fac_0 = 1 (F)
-        for (v, quad) in terms.chunks(4).enumerate() {
+        // 詰めた項 (チャンネル t、成分 jc): tot_t += (wab · fac_jc) · 係数。fac_0 = 1 (F)。
+        // 16 ビットの項 qq: bitcast<f32>(qq | 0x4b000000) = 2^23 + qq を fma(·, 2^e, −(2^23 + 2^15) · 2^e) で
+        // (qq − 2^15) · 2^e に戻す (2 の冪の倍なので厳密)
+        for (v, quad) in slots.chunks(4).enumerate() {
+            if quad.iter().all(|q| matches!(q, ModSlot::Pad)) {
+                continue;
+            }
             let _ = writeln!(s, "          let c{v} = COEF[base + {v}u];");
-            for (e, &(t, jc)) in quad.iter().enumerate() {
-                if t >= 0 {
-                    let _ = writeln!(s, "          tot{t} = fma(wf[{jc}], c{v}[{e}], tot{t});");
+            for (e, sl) in quad.iter().enumerate() {
+                let x = V4[e];
+                match *sl {
+                    ModSlot::F32(t, jc) => {
+                        let _ = writeln!(s, "          tot{t} = fma(wf[{jc}], bitcast<f32>(c{v}.{x}), tot{t});");
+                    }
+                    ModSlot::Q16(lo, hi) => {
+                        let halves = [Some((lo, format!("c{v}.{x} & 0xffffu"))), hi.map(|h| (h, format!("c{v}.{x} >> 16u")))];
+                        for ((t, jc, ex), w) in halves.into_iter().flatten() {
+                            let sc = (ex as f64).exp2();
+                            let _ = writeln!(
+                                s,
+                                "          tot{t} = fma(wf[{jc}], fma(bitcast<f32>(({w}) | 0x4b000000u), {}, {}), tot{t});",
+                                lit(sc as f32),
+                                lit((-8421376.0 * sc) as f32)
+                            );
+                        }
+                    }
+                    ModSlot::Pad => {}
                 }
             }
         }

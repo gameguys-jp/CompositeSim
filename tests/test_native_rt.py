@@ -236,7 +236,7 @@ def test_ref1_reduced_matches_table(ref1_bundle, ref1_reduced):
     assert dims["a"]["d"] < 0.6 * dims["a"]["d_full"] and dims["b"]["d"] <= 8 and dims["n"]["d"] <= 8
     assert dims["b"]["rec"] and dims["n"]["rec"] and not dims["a"]["rec"]
     m = dims["mod"]
-    assert m["terms"] < m["terms_full"] and m["bound"] <= tol and m["nv"] % 4
+    assert m["nv"] < m["nv_full"] and m["bound"] <= tol and m["nv"] % 4
     y, _ = native_rt.ref1_run(path, 1, n, checked=True)
     k = np.arange(start, start + n - LATENCY)
     err = np.abs(y[0][k - start + LATENCY] - y_ref[k - start])[2000:]
@@ -274,6 +274,35 @@ def test_mod_fac_bound_covers_stress(ref1_bundle):
     for jj in range(1, len(fmax) + 1):
         f = np.abs(sp[:-jj] - sp[jj:]).max()
         assert 0.3 * fmax[jj - 1] < f <= fmax[jj - 1], (jj, f, fmax)
+
+
+def test_mod_q16_pack(ref1_bundle):
+    """変調器の表の詰め方 (モード C): 16 ビットの項をシェーダと同じ式で戻した係数は刻みの半分 (2^{e−1}) に入り、
+    f32 の項はビットが同じ。F は落とさず、上限は tol 以下で、1 セルの vec4 の数は全部を f32 で持つより少ない。"""
+    from compositesim.runtime.export import mod_pack, mod_terms, mod_unpack
+    from compositesim.runtime.ref1_gpu import Ref1Gpu
+
+    model, codes, n, start = ref1_bundle[:4]
+    g = Ref1Gpu(model, n, codes, start=start, passes=2, device="cpu")
+    coef = g.mod_coef.double().cpu().numpy()
+    NT, J = coef.shape[-2:]
+    _, df = mod_terms(g, None)
+    assert df["q16"] == 0 and df["nv"] == df["nv_full"] and df["terms"] == df["terms_full"]
+    for tol in (1e-7, 3e-6):
+        slots, d = mod_terms(g, tol)
+        assert d["bound"] <= tol and d["nv"] < d["nv_full"] and d["q16"] > 0 and d["nv"] % 4 and len(slots) == 4 * d["nv"]
+        dec = mod_unpack(mod_pack(coef, slots), slots, NT, J)
+        seen = set()
+        for kind, t0, j0, e0, t1, j1, e1 in slots:
+            if kind == 0:
+                assert np.array_equal(dec[..., t0, j0], coef[..., t0, j0].astype(np.float32))
+                seen.add((t0, j0))
+            elif kind == 1:
+                for t, j, e in ((t0, j0, e0), (t1, j1, e1)):
+                    if t >= 0:
+                        assert np.abs(dec[..., t, j] - coef[..., t, j]).max() <= 2.0 ** (e - 1)
+                        seen.add((t, j))
+        assert len(seen) == d["terms"] and all((t, 0) in seen for t in range(g.r_ext + 1))
 
 
 @pytest.mark.skipif(not torch_cuda(), reason="CUDA がない")

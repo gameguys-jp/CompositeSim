@@ -18,7 +18,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   (GPU 1.48 → 1.13 ms、`--reduce 3e-6` で 1.07 ms)。出力段の F 群のカーネルの読み書きの並びを直し、縮めた線形ブロック n を
   F 群のカーネルに融合して 0.95 ms (0.91 ms)。線形ブロック a の窓を画素の種類ごとのスロットにし、論理信号を窓の模様の表にして
   0.83 ms (`--reduce 3e-6` で 0.77 ms、モード A は 1.20 ms)。出力段の F 群の区間を 28 にして 0.80 ms (0.74 ms、1.19 ms)。
-  次は Phase 7 の残り (Ref-2 / Ref-3 など)。
+  変調器の表の弱い項を 16 ビットにして 0.76 ms (3e-6 とモード A は変わらない)。次は Phase 7 の残り (Ref-2 / Ref-3 など)。
 - 決定事項、根拠、ロードマップ、進捗は `docs/PLAN.md` にある。設計判断を変えたときは `docs/PLAN.md` も更新する。
 
 ## コマンド
@@ -66,7 +66,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   - `--native`: 本番のランタイム (Rust + wgpu) で回す。バンドルを `--out`/bundle に書き、GPU の時間 (G1 / G2)、同期の 1 フレーム、
     パイプライン (`--emu-ms`、既定 8 ms のエミュレータの時間をはさむ) で CPU が止まる時間を表示する。`--backend vulkan|dx12`。
   - `--anim`: Ref-1 の鎖で、動く四角の画素を毎フレーム渡し (`set_pixels`)、表示を読み (`read_rgba`)、`anim.gif` を出す。
-  - `--reduce [TOL]`: モード C。Ref-1 の線形ブロックを平衡化で縮め、変調器の表の弱い記憶の項を落としたバンドルにする
+  - `--reduce [TOL]`: モード C。Ref-1 の線形ブロックを平衡化で縮め、変調器の表の弱い項を 16 ビットにするか落としたバンドルにする
     (誤差の上限 TOL [V]、既定 1e-7)。
   - `native/runtime` も初回 (またはソースが新しいとき) に cargo で自動ビルドされる。動いている Python が DLL を読み込んでいるとビルドに失敗する。
 - C の組み込み例 (`native/runtime` で): `gcc -O2 -std=c11 -Iinclude examples/emu_demo.c target/release/compositesim_rt.dll -o emu_demo.exe`、
@@ -221,9 +221,13 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
     チャンクの中はゼロ状態から回す。チャンクの先頭の状態による分は w · Pc (float64 で作った表) で足す (大きな状態から float32 で回さない)。
 - 縮約 (モード C、`export.ref1_reduced`、`lti.reduce_balanced`): 平衡化 + 特異摂動 (直流は元と同じ)。入力の重みは実行時に取りうる範囲の上限。
   遅いモード (|λ| > 0.99) は分けて平衡化する (まとめると数値の誤差が上限を超える)。縮めるのはオフラインだけで、ランタイムのコードは同じ。
-- 変調器の表は、項 (チャンネル t、成分 j: F か H_j) を vec4 に詰めた `ref1.mod_pk` と項の並び `ref1.mod_terms` (`export.mod_terms`)。
-  モード C では H の弱い項を、下流への L1 ノルム × 係数の最大 × 差の上限 (`_fac_bound`、画素は 6 サンプル一定) で落とす。
-  1 セルの vec4 の数は 4 の倍数にしない (バンクの衝突で遅くなる。詰め物を 1 個足す)。
+- 変調器の表は、項 (チャンネル t、成分 j: F か H_j) を u32 の枠に詰めた `ref1.mod_pk` と枠の並び `ref1.mod_slots`
+  (`export.mod_terms`・`mod_pack`、Rust の `ModSlot`)。枠は f32 の項 1 つか、16 ビットの固定小数点の項 2 つ (刻み 2^e)。
+  - モード C では項ごとに f32 / 16 ビット / 落とすを選ぶ (F は落とさない)。誤差の上限は、下流への L1 ノルム × (係数の最大、
+    または刻みの半分) × 差の上限 (`_fac_bound`、画素は 6 サンプル一定) で、和が TOL 以下。モード A は全部 f32。
+  - 16 ビットの語 qq は bitcast<f32>(qq | 0x4b000000) と fma で厳密に戻す (`mod_unpack` が同じ式)。
+  - 1 セルの vec4 の数は 4 の倍数にしない (バンクの衝突で遅くなる。詰め物を 1 個足す)。
+  - 表を引くカーネル (変調器・出力段の F 群) の時間は絵柄で変わる (雑音が最悪)。速さは最悪の絵柄でも見る (PLAN §9)。
 - 出力段の F 群 (`ref1.out`、1 スレッド = 1 区間) は、ワークグループの区間の次の B 行の入出力をワークグループのメモリにまとめて
   読み書きする (スレッドごとに離れた行を読むと遅い)。本番の区間は 28 (`export.NATIVE_OUT_SEG`)、W は n を融合するとき 32・
   しないとき 16、B 8 (`CSRT_OUT_WG`・`CSRT_OUT_B`)。ワークグループのメモリは 16 KB 以内 (wgpu の既定の下限)。

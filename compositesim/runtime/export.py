@@ -511,23 +511,51 @@ def _fac_bound(g, K: int = 2048) -> np.ndarray:
     return out
 
 
-def mod_terms(g, tol: float | None) -> tuple[list[tuple[int, int]], float]:
-    """変調器の表の項 (チャンネル t、成分 j) の選択 (モード C)。
+Q16_K = 8421376.0  # 2^23 + 2^15: 16 ビットの語 qq を仮数に入れた f32 (= 2^23 + qq) から引く値 (q = qq − 2^15)
+
+
+def _mod_nv(u32: int) -> int:
+    """u32 の枠の数 → 1 セルの vec4 の数。4 の倍数にしない (1 セルが 64 B の倍数だと、隣のセルを読むスレッドの読み出しが
+    同じバンクに重なって遅い。RTX 3090 Ti で vec4 8 個: 273 µs、詰め物 1 個で 9 個: 204 µs)。詰め物の読み出しはコンパイラが消す。"""
+    nv = max(-(-u32 // 4), 1)
+    return nv + 1 if nv % 4 == 0 else nv
+
+
+def _q16_exp(cmax: float) -> int:
+    """16 ビットの項の刻み 2^e (|係数| ≤ 32767 · 2^e となる最小の e)。"""
+    e = int(np.ceil(np.log2(max(cmax, 1e-30) / 32767.0)))
+    while 32767.0 * 2.0**e < cmax:
+        e += 1
+    return e
+
+
+def mod_terms(g, tol: float | None) -> tuple[list[tuple[int, int, int, int, int, int, int]], dict]:
+    """変調器の表の項 (チャンネル t、成分 j) の選択と、1 セルの u32 の枠への詰め方 (モード C)。
 
     表の成分は j = 0 が F (2 次元の主項)、j ≥ 1 が H_{j+1} (記憶の補正。差 s'[k−1−j] − s'[k−1] に掛かる)。
-    F は全チャンネル残す。H は、落としたときの誤差の上限 2 · L1_t · max|H_{t,j}| · fmax_j (U と V) の大きい順に、
-    落とした分の上限の和が tol [V] 以下になるまで残す (詰めた vec4 の数で切り上げ)。
+    項ごとに、f32 で持つか、16 ビットの固定小数点 (刻み 2^e、2 項で 1 枠) で持つか、落とすかを選ぶ (F は落とさない)。
+    項 (t, j) の誤差の上限 (U と V の和):
+    - 落とす: 2 · L1_t · max|c_{t,j}| · fmax_j
+    - 16 ビット: 2 · L1_t · 2^{e−1} · fmax_j (係数の丸めは刻みの半分。B スプラインは係数の凸結合なので補間した値も同じ)
     L1_t は下流 (線形ブロック b の出力と F 群への駆動) へのチャンネル t の L1 ノルム (格子点は Q0 で全チャンネルに入る)、
-    max|H| は表の係数の最大 (B スプラインは係数の凸結合)、fmax は差の上限 (`_fac_bound`)。tol が None なら全部残す。
-    返り値: 項 (t, j) の並び (F を先に。長さは 4 の倍数 (vec4 の数は 4 の倍数にしない)、詰め物は (−1, 0))、落とした項の上限の和 [V]。
+    fmax_j は差の上限 (`_fac_bound`、F は 1)。上限の和が tol [V] 以下で、1 セルの vec4 の数が最小 (同じなら上限が最小) の
+    選び方をとる (上限の大きい順に f32 → 16 ビット → 落とす、と割り当てる組を全部見る)。
+    tol が None なら全部を f32 で持つ (モード A。F を先に)。
+
+    返り値: u32 の枠ごとの (種類, t0, j0, e0, t1, j1, e1) の並び (長さは 4 × vec4 の数) と、次元 (dict)。
+    種類 0: f32 の項 (t0, j0)、1: 16 ビットの項 2 つ (下位 (t0, j0)、上位 (t1, j1)。t1 = −1 は空き)、2: 詰め物。
+    16 ビットの語 qq は係数 (qq − 2^15) · 2^e (`mod_pack`)。
     """
     coef = g.mod_coef.double().cpu().numpy()  # (P, NS, NS, NT, J)
     NT, J = coef.shape[-2:]
     r = int(g.r_ext)
     nF = r + 1  # チャンネル r は格子点の値。r + 1 以降は詰め物 (係数 0)
+    Fs = [(t, 0) for t in range(nF)]
     H = [(t, j) for t in range(nF) for j in range(1, J)]
+    cmax = np.abs(coef).max(axis=(0, 1, 2))  # (NT, J)
+    qexp = {tj: _q16_exp(cmax[tj]) for tj in Fs + H}
     if tol is None:
-        keep, bound = H, 0.0
+        f32, q16, bound = Fs + H, [], 0.0
     else:
         sb = g.lti_b.sys
         Q0 = np.asarray(g.Q0, dtype=float)
@@ -536,25 +564,75 @@ def mod_terms(g, tol: float | None) -> tuple[list[tuple[int, int]], float]:
         Cx = np.vstack([sb.C, np.zeros((WF.shape[0], sb.d))])
         Dx = np.vstack([np.column_stack([sb.D, sb.D @ Q0]), np.column_stack([WF, WF @ Q0])])
         L1 = l1_gain(TapSystem(sb.A, Bx, Cx, Dx, [(i, 0) for i in range(r + 1)])).max(axis=0)  # (r + 1,)
-        Hmax = np.abs(coef[..., 1:]).max(axis=(0, 1, 2))  # (NT, J − 1)
-        fmax = _fac_bound(g)
-        bnd = {(t, j): 2 * L1[t] * Hmax[t, j - 1] * fmax[j - 1] for t, j in H}
-        order = sorted(H, key=lambda tj: -bnd[tj])
-        keep, bound = H, 0.0
-        for K in range(len(H) + 1):
-            if (nF + K) % 4 and K < len(H):
-                continue
-            rest = sum(bnd[tj] for tj in order[K:])
-            if rest <= tol:
-                keep, bound = sorted(order[:K]), rest
-                break
-    terms = [(t, 0) for t in range(nF)] + list(keep)
-    terms += [(-1, 0)] * (-len(terms) % 4)
-    if len(terms) % 16 == 0:
-        # 1 セルが 64 B の倍数だと、隣のセルを読むスレッドの読み出しが同じバンクに重なって遅い
-        # (RTX 3090 Ti で vec4 8 個: 273 µs、詰め物 1 個で 9 個: 204 µs)。詰め物の読み出しはコンパイラが消す
-        terms += [(-1, 0)] * 4
-    return terms, float(bound)
+        fm = np.concatenate([[1.0], _fac_bound(g)])
+        full = {(t, j): 2 * L1[t] * cmax[t, j] * fm[j] for t, j in Fs + H}
+        qerr = {(t, j): 2 * L1[t] * 2.0 ** (qexp[t, j] - 1) * fm[j] for t, j in Fs + H}
+        order = sorted(Fs + H, key=lambda tj: -full[tj])
+        N = len(order)
+        best = None
+        for a in range(N + 1):
+            for b in range(N - a + 1):
+                if any(j == 0 for _, j in order[a + b :]):
+                    continue
+                err = sum(qerr[tj] for tj in order[a : a + b]) + sum(full[tj] for tj in order[a + b :])
+                if err > tol:
+                    continue
+                key = (_mod_nv(a + -(-b // 2)), err, b)
+                if best is None or key < best[0]:
+                    best = (key, a, b)
+        if best is None:
+            raise ValueError(f"変調器の表: 誤差の上限 {tol:g} V に収まる詰め方がありません")
+        (_, bound, _), a, b = best
+        f32 = sorted(order[:a])
+        q16 = sorted(order[a : a + b])
+    slots = [(0, t, j, 0, -1, 0, 0) for t, j in f32]
+    for i in range(0, len(q16), 2):
+        t0, j0 = q16[i]
+        t1, j1 = q16[i + 1] if i + 1 < len(q16) else (-1, 0)
+        slots.append((1, t0, j0, qexp[t0, j0], t1, j1, qexp[t1, j1] if t1 >= 0 else 0))
+    nv = _mod_nv(len(slots))
+    slots += [(2, -1, 0, 0, -1, 0, 0)] * (4 * nv - len(slots))
+    dims = {"terms": len(f32) + len(q16), "q16": len(q16), "terms_full": nF * J, "nv": nv, "nv_full": _mod_nv(len(Fs + H)),
+            "bound": float(bound)}  # fmt: skip
+    return slots, dims
+
+
+def mod_pack(coef: np.ndarray, slots: list) -> np.ndarray:
+    """表の係数 (P, NS, NS, NT, J) を u32 の枠 (P, NS, NS, 枠) に詰める (`mod_terms`)。
+
+    f32 の項はそのビット、16 ビットの項は qq = round(c / 2^e) + 2^15 (下位、上位の順)。シェーダは
+    bitcast<f32>(qq | 0x4b000000) = 2^23 + qq から fma(·, 2^e, −Q16_K · 2^e) で係数に戻す (2 の冪の倍なので厳密)。
+    """
+    out = np.zeros(coef.shape[:3] + (len(slots),), dtype=np.uint32)
+
+    def q16(t, j, e):
+        q = np.rint(coef[..., t, j] / 2.0**e)
+        if np.abs(q).max() > 32767:
+            raise ValueError("16 ビットの項が範囲を超えます")
+        return (q + 32768).astype(np.uint32)
+
+    for i, (kind, t0, j0, e0, t1, j1, e1) in enumerate(slots):
+        if kind == 0:
+            out[..., i] = coef[..., t0, j0].astype(np.float32).view(np.uint32)
+        elif kind == 1:
+            hi = q16(t1, j1, e1) if t1 >= 0 else np.uint32(32768)
+            out[..., i] = q16(t0, j0, e0) | (hi << np.uint32(16))
+    return out
+
+
+def mod_unpack(pk: np.ndarray, slots: list, NT: int, J: int) -> np.ndarray:
+    """`mod_pack` の逆 (シェーダと同じ式を float32 で)。持たない (落とした) 項は 0。試験用。"""
+    out = np.zeros(pk.shape[:3] + (NT, J), dtype=np.float64)
+    for i, (kind, t0, j0, e0, t1, j1, e1) in enumerate(slots):
+        w = pk[..., i]
+        if kind == 0:
+            out[..., t0, j0] = w.view(np.float32)
+        elif kind == 1:
+            for t, j, e, h in ((t0, j0, e0, w & 0xFFFF), (t1, j1, e1, w >> 16)):
+                if t >= 0:
+                    d = (h.astype(np.uint32) | np.uint32(0x4B000000)).view(np.float32)
+                    out[..., t, j] = (d * np.float32(2.0**e) + np.float32(-Q16_K * 2.0**e)).astype(np.float32)
+    return out
 
 
 def export_ref1(g, path: str | Path | None, seg: int | None = None, bw: BundleWriter | None = None,
@@ -564,7 +642,7 @@ def export_ref1(g, path: str | Path | None, seg: int | None = None, bw: BundleWr
     `Ref1Gpu` と違い、論理出力のビット (u32) をそのまま線形ブロック a の入力にする (タップを縮めない)。
     F 群への論理入力の駆動は変調器のカーネルでビットから作る。返り値は書いた次元。
 
-    reduce: 線形ブロック a・b・n の状態を平衡化で減らし (`ref1_reduced`)、変調器の表の弱い記憶の項を落とす (`mod_terms`)。
+    reduce: 線形ブロック a・b・n の状態を平衡化で減らし (`ref1_reduced`)、変調器の表の弱い項を 16 ビットにするか落とす (`mod_terms`)。
     モード C。値は誤差の上限 [V] (ブロックごと)。
     seg: 出力段の F 群の区間長。既定は `NATIVE_OUT_SEG`。
     chunks: 線形ブロックごとのチャンク長 (名前 → L、n の約数)。既定は `Ref1Gpu` と同じ。a は `NATIVE_CHUNK_A` に近い
@@ -626,17 +704,12 @@ def export_ref1(g, path: str | Path | None, seg: int | None = None, bw: BundleWr
     for nm in dims:
         dims[nm]["d"] = blocks[nm][0].d
         dims[nm]["d_full"] = full[nm]
-    # ---- 変調器: 表の項 (チャンネル t、成分 j) を vec4 に詰める (モード C では弱い記憶の項を落とす) ----
+    # ---- 変調器: 表の項 (チャンネル t、成分 j) を vec4 に詰める (モード C では弱い項を 16 ビットにするか落とす) ----
     coef = g.mod_coef.double().numpy()  # (P, NS, NS, NT, J)
-    terms, mod_bound = mod_terms(g, reduce)
-    pk = np.zeros(coef.shape[:3] + (len(terms),))
-    for i, (t, j) in enumerate(terms):
-        if t >= 0:
-            pk[..., i] = coef[..., t, j]
+    slots, dims["mod"] = mod_terms(g, reduce)
     k = lambda s: f"ref1.{s}"
-    bw.array(k("mod_pk"), pk)
-    bw.array(k("mod_terms"), np.array(terms, dtype=np.int64), "i32")
-    dims["mod"] = {"terms": sum(t >= 0 for t, _ in terms), "terms_full": (g.r_ext + 1) * J, "nv": len(terms) // 4, "bound": mod_bound}
+    bw.array(k("mod_pk"), mod_pack(coef, slots), "u32")
+    bw.array(k("mod_slots"), np.array(slots, dtype=np.int64), "i32")
     bw.array(k("Q0"), g.Q0)
     bw.array(k("ec"), g.ext_const)
     bw.array(k("WF"), g.WF_ext)  # (|F|, R)
@@ -677,7 +750,7 @@ def export_ref1(g, path: str | Path | None, seg: int | None = None, bw: BundleWr
     bw.array(k("pix_raw"), p16.view(np.uint32).astype(np.int64), "u32")
     bw.array(k("bits_hist"), np.full(HB, iv["b0"], dtype=np.int64), "u32")
     bw.array(k("ya_hist"), np.tile(yA0, (HY, 1)))
-    sc = {"n": n, "HB": HB, "HY": HY, "warm": warm, "seg": seg, "passes": g.passes, "latency": LATENCY, "P": P, "NS": NS, "J": J, "NT": NT, "NV": len(terms) // 4, "R": R, "F": nF, "NN": NN,
+    sc = {"n": n, "HB": HB, "HY": HY, "warm": warm, "seg": seg, "passes": g.passes, "latency": LATENCY, "P": P, "NS": NS, "J": J, "NT": NT, "NV": dims["mod"]["nv"], "R": R, "F": nF, "NN": NN,
               "lo": lo, "inv": inv, "ph0": (g.k - 1) % P, "y_op": g.y_op, "lo0": lo0, "inv0": inv0, "n0": n0s, "lo1": lo1, "inv1": inv1, "n1": n1s,
               "pw": codes.shape[1], "ph": codes.shape[0], "dac_bits": B, "pix_shift": shift}  # fmt: skip
     for nm, v in sc.items():

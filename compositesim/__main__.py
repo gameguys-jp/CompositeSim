@@ -472,7 +472,8 @@ def _runtime_native(args, source, fs: float, n: int, channel, cfg, interlaced: b
         dm = d["ref1"]["dims"]
         lin = "、".join(f"{nm} {v['d_full']} → {v['d']}" for nm, v in dm.items() if nm != "mod")
         m = dm["mod"]
-        print(f"モード C (誤差の上限 {args.reduce:g} V): 状態 {lin}、変調器の表の項 {m['terms_full']} → {m['terms']} (上限 {m['bound']:.1e} V)")
+        print(f"モード C (誤差の上限 {args.reduce:g} V): 状態 {lin}、変調器の表の項 {m['terms_full']} → {m['terms']} "
+              f"(うち 16 ビット {m['q16']}、1 セル vec4 {m['nv_full']} → {m['nv']} 個、上限 {m['bound']:.1e} V)")
     # カーネルごとの時間 (同期で回し、最後のフレームを測る)
     _, info, _, _ = native_rt.chain_run(bundle, min(args.frames, 8), shape, source[:8] if host else None, backend=args.backend)
     g1, g2 = sum(info["g1"]["us"]), sum(info["g2"]["us"])
