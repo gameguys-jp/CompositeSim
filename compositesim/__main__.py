@@ -402,16 +402,25 @@ def cmd_runtime(args: argparse.Namespace) -> None:
         img = _make_input(args, timing.height, model.gen.picture_window(fsc)[1])
         codes = model.gen.quantize(img)
         n = vt.samples_per_frame
+        fs = 1.0 / T
+        cfg = ReceiverConfig.for_timing(vt, width=args.out_width, picture=model.gen.picture_window(fsc), **rx_kw)
+        if args.light is not None:
+            if not args.native:
+                raise SystemExit("--light は本番のランタイム (--native) だけ")
+            from .circuit.ref1_light import build_light
+
+            lm = build_light(model, ds=args.light, log=print)
+            print(f"信号源: Ref-1 の軽い版 (モード L: 遅いモード {lm.ds} 個、FIR {lm.lf} サンプル、切った誤差の上限 {lm.bound:.1e} V)")
+            _runtime_native(args, lm, fs, n, ChannelConfig(**ch_kw), cfg, timing.lines_per_frame % 2 == 1, t0, codes=codes)
+            return
         passes = args.passes
         if passes == 0:
             passes, est = Ref1Gpu.choose_passes(model, n, codes, budget=args.budget, start=vt.frame_offset(0) + LATENCY)
             print("固定点の回数の自動選択: " + ", ".join(f"{i + 1} 回 {e:.1e}" for i, e in enumerate(est)) + f" → {passes} 回")
-        fs = 1.0 / T
         if args.native:
             source = Ref1Gpu(model, n, codes, start=vt.frame_offset(0) + LATENCY, passes=passes, device="cpu")
         else:
             source = Ref1Source(Ref1Gpu(model, n, codes, start=vt.frame_offset(0) + LATENCY, passes=passes))
-        cfg = ReceiverConfig.for_timing(vt, width=args.out_width, picture=model.gen.picture_window(fsc), **rx_kw)
         print(f"信号源: Ref-1 GPU (格子 {args.grid}、固定点 {passes} 回)")
     else:
         img = _make_input(args, timing.height, IdealEncoder(timing).picture_width)
@@ -457,15 +466,18 @@ def _anim_box(codes: np.ndarray, i: int, top: int) -> np.ndarray:
     return c
 
 
-def _runtime_native(args, source, fs: float, n: int, channel, cfg, interlaced: bool, t0: float) -> None:
-    """本番のランタイム (Rust + wgpu、`native/runtime`) で鎖を回す。source は `Ref1Gpu` (device="cpu") か L0 のフレーム (frames, n)。"""
+def _runtime_native(args, source, fs: float, n: int, channel, cfg, interlaced: bool, t0: float, codes=None) -> None:
+    """本番のランタイム (Rust + wgpu、`native/runtime`) で鎖を回す。
+
+    source は `Ref1Gpu` (device="cpu")、軽い版の `LightModel` (最初の画素は codes)、L0 のフレーム (frames, n) のどれか。
+    """
     from .runtime import native_rt
     from .runtime.export import export_chain
 
     outdir = Path(args.out)
     bundle = outdir / "bundle"
     host = isinstance(source, np.ndarray)
-    d = export_chain(bundle, fs, n, channel=channel, receiver=cfg, ref1=None if host else source, reduce=args.reduce)
+    d = export_chain(bundle, fs, n, channel=channel, receiver=cfg, ref1=None if host else source, reduce=args.reduce, ref1_codes=codes)
     shape = (d["rx"]["H2"], d["rx"]["W"])
     print(f"バンドル {bundle.resolve()} (準備 {time.perf_counter() - t0:.1f} s)")
     if "ref1" in d and args.reduce:
@@ -489,7 +501,7 @@ def _runtime_native(args, source, fs: float, n: int, channel, cfg, interlaced: b
     pix = None
     if not host:
         bits = nc.pixel_size()[2]
-        codes0 = source.digital.codes.cpu().numpy()
+        codes0 = codes if codes is not None else source.digital.codes.cpu().numpy()
         frames = [_anim_box(codes0, i, (1 << bits) - 1) if args.anim else codes0 for i in range(args.frames)]
         pix = [(c[..., 0] | (c[..., 1] << bits) | (c[..., 2] << 2 * bits)).astype(np.uint16) for c in frames]
     tm, parts, gif = [], [], []
@@ -633,6 +645,8 @@ def main() -> None:
     ru.add_argument("--emu-ms", type=float, default=8.0, help="--native のパイプラインの計測で、エミュレータが 1 フレームに使う時間 (ms)")
     ru.add_argument("--reduce", type=float, nargs="?", const=1e-7, default=None, metavar="TOL",
                     help="--native の Ref-1 の線形ブロックを平衡化で縮め、変調器の表の弱い項を落とす (モード C、誤差の上限 TOL [V]、既定 1e-7)")
+    ru.add_argument("--light", type=int, nargs="?", const=6, default=None, metavar="DS",
+                    help="--native の Ref-1 を軽い版にする (モード L: 灰色の絵のまわりで線形化、遅いモード DS 個、既定 6)")
     ru.add_argument("--anim", action="store_true", help="--native の Ref-1 で、動く四角の画素を毎フレーム渡す (anim.gif を出す)")
     ru.add_argument("--scale", type=int, default=1)
     ru.add_argument("--out", default="out/runtime")

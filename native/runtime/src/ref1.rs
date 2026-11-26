@@ -77,8 +77,6 @@ struct Consts {
     lo1: f32,
     inv1: f32,
     n1: u32,
-    pw: u32,
-    ph: u32,
     dac_bits: u32,
     pix_shift: u32,
 }
@@ -99,9 +97,7 @@ pub struct Ref1 {
     nb: LinearBlock,
     tbits: wgpu::Buffer,
     pix: wgpu::Buffer,
-    praw: wgpu::Buffer,
-    pal: wgpu::Buffer,
-    pfmt: wgpu::Buffer,
+    pub pix_in: Pixels,
     bits: wgpu::Buffer,
     ya: wgpu::Buffer,
     offa: wgpu::Buffer,
@@ -155,8 +151,6 @@ impl Ref1 {
             lo1: s("lo1")? as f32,
             inv1: s("inv1")? as f32,
             n1: u("n1")?,
-            pw: u("pw")?,
-            ph: u("ph")?,
             dac_bits: u("dac_bits")?,
             pix_shift: u("pix_shift")?,
         };
@@ -205,13 +199,7 @@ impl Ref1 {
             passes: k.passes,
             tbits: gpu.upload("tbits", &bd.u32("ref1.tbits")?),
             pix: gpu.upload("pix", &bd.i32("ref1.pix")?),
-            praw: {
-                let b = gpu.storage("pix_raw", 4 * (k.pw * k.ph) as u64);
-                gpu.write(&b, 0, &bd.u32("ref1.pix_raw")?);
-                b
-            },
-            pal: gpu.storage("palette", 4 * 256),
-            pfmt: gpu.upload("pix_fmt", &[PIX_CODE16, 0, 0, 0]),
+            pix_in: Pixels::load(gpu, bd)?,
             bits,
             ya,
             offa: gpu.upload("off_a", &f("off_a")?),
@@ -248,7 +236,7 @@ impl Ref1 {
         let mut prog = Program::default();
         // 1. ビット
         let p = pipes.get(gpu, "ref1.bits", &bits_src(k))?;
-        prog.dispatch(gpu, "ref1.bits", &p, &[&self.tbits, &self.pix, &self.praw, &self.pal, &self.pfmt, &self.bits], [n.div_ceil(256), 1, 1]);
+        prog.dispatch(gpu, "ref1.bits", &p, &[&self.tbits, &self.pix, &self.pix_in.raw, &self.pix_in.pal, &self.pix_in.fmt, &self.bits], [n.div_ceil(256), 1, 1]);
         // 2. 線形ブロック a
         prog.append(self.a.program(gpu, pipes, &self.bits, k.hb, &self.ya, k.hy, Some(&self.offa))?);
         // 3. 変調器
@@ -289,10 +277,33 @@ impl Ref1 {
         prog.defer(&self.nout, nl_off, &self.nl, 0, 4);
         Ok(prog)
     }
+}
+
+/// 映像チップの出力 (画素) の受け口: ホストの形式の画素の配列、パレット、形式 (`PIX_*`)。Ref-1 と軽い版で共有する。
+pub struct Pixels {
+    pub pw: u32,
+    pub ph: u32,
+    pub dac_bits: u32,
+    pub raw: wgpu::Buffer,
+    pub pal: wgpu::Buffer,
+    pub fmt: wgpu::Buffer,
+}
+
+impl Pixels {
+    /// `ref1.pw`・`ref1.ph`・`ref1.dac_bits` と最初の画素 `ref1.pix_raw` (DAC のコードの u16、2 画素 / 語) を読む。
+    pub fn load(gpu: &Gpu, bd: &Bundle) -> Res<Pixels> {
+        let (pw, ph, dac_bits) = (bd.uint("ref1.pw")?, bd.uint("ref1.ph")?, bd.uint("ref1.dac_bits")?);
+        if 3 * dac_bits > 16 {
+            return Err("ref1: DAC のコードが u16 に収まりません".into());
+        }
+        let raw = gpu.storage("pix_raw", 4 * (pw * ph) as u64);
+        gpu.write(&raw, 0, &bd.u32("ref1.pix_raw")?);
+        Ok(Pixels { pw, ph, dac_bits, raw, pal: gpu.storage("palette", 4 * 256), fmt: gpu.upload("pix_fmt", &[PIX_CODE16, 0, 0, 0]) })
+    }
 
     /// 映像チップの出力の大きさ: (横の画素数、行数、DAC のビット数)。
     pub fn pixel_size(&self) -> (u32, u32, u32) {
-        (self.k.pw, self.k.ph, self.k.dac_bits)
+        (self.pw, self.ph, self.dac_bits)
     }
 
     /// 次のフレームから使う画素を書く (書くまでは前の画素のまま)。stride は行の間隔 (バイト)。
@@ -303,8 +314,8 @@ impl Ref1 {
             PIX_INDEX8 => 1,
             _ => return Err(format!("画素の形式 {format} は知りません")),
         };
-        if (width, height) != (self.k.pw, self.k.ph) {
-            return Err(format!("画素の大きさ {width}×{height} が回路 ({}×{}) と違います", self.k.pw, self.k.ph));
+        if (width, height) != (self.pw, self.ph) {
+            return Err(format!("画素の大きさ {width}×{height} が回路 ({}×{}) と違います", self.pw, self.ph));
         }
         let (w, h) = (width as usize * bpp, height as usize);
         if stride < w || data.len() < stride * (h - 1) + w {
@@ -319,8 +330,8 @@ impl Ref1 {
             }
             std::borrow::Cow::Owned(v)
         };
-        gpu.write(&self.praw, 0, &packed);
-        gpu.write(&self.pfmt, 0, &[format]);
+        gpu.write(&self.raw, 0, &packed);
+        gpu.write(&self.fmt, 0, &[format]);
         Ok(())
     }
 
@@ -334,19 +345,12 @@ impl Ref1 {
     }
 }
 
-/// 論理出力のビット: タイミング (表) | 画素 (ホストの形式 → DAC のコード → ビットの位置)。
+/// WGSL: 画素 p の DAC のコード (r | g << B | b << 2B)。RAW・PAL・PF (`Pixels` の raw・pal・fmt) を束縛してある前提。
 /// RGBA8 の量子化は `TimingGenerator.quantize` と同じ rint(v / 255 · top) (v · top / 255 は半端にならない)。
-fn bits_src(k: &Consts) -> String {
-    let (n, hb, bb, sh) = (k.n, k.hb, k.dac_bits, k.pix_shift);
+pub fn code_src(bb: u32) -> String {
     let top = (1u32 << bb) - 1;
     format!(
-        r#"@group(0) @binding(0) var<storage, read> TB: array<u32>;
-@group(0) @binding(1) var<storage, read> PIX: array<i32>;
-@group(0) @binding(2) var<storage, read> RAW: array<u32>;
-@group(0) @binding(3) var<storage, read> PAL: array<u32>;
-@group(0) @binding(4) var<storage, read> PF: array<u32>;
-@group(0) @binding(5) var<storage, read_write> BITS: array<u32>;
-fn q(v: u32) -> u32 {{ return (v * {top2}u + 255u) / 510u; }}
+        r#"fn q(v: u32) -> u32 {{ return (v * {top2}u + 255u) / 510u; }}
 fn code(p: u32) -> u32 {{
   let f = PF[0];
   if (f == 1u) {{ return (RAW[p >> 1u] >> ((p & 1u) * 16u)) & 0xffffu; }}
@@ -354,6 +358,23 @@ fn code(p: u32) -> u32 {{
   if (f == 2u) {{ c = PAL[(RAW[p >> 2u] >> ((p & 3u) * 8u)) & 0xffu]; }} else {{ c = RAW[p]; }}
   return q(c & 0xffu) | (q((c >> 8u) & 0xffu) << {bb}u) | (q((c >> 16u) & 0xffu) << {bb2}u);
 }}
+"#,
+        top2 = 2 * top,
+        bb2 = 2 * bb
+    )
+}
+
+/// 論理出力のビット: タイミング (表) | 画素 (ホストの形式 → DAC のコード → ビットの位置)。
+fn bits_src(k: &Consts) -> String {
+    let (n, hb, bb, sh) = (k.n, k.hb, k.dac_bits, k.pix_shift);
+    format!(
+        r#"@group(0) @binding(0) var<storage, read> TB: array<u32>;
+@group(0) @binding(1) var<storage, read> PIX: array<i32>;
+@group(0) @binding(2) var<storage, read> RAW: array<u32>;
+@group(0) @binding(3) var<storage, read> PAL: array<u32>;
+@group(0) @binding(4) var<storage, read> PF: array<u32>;
+@group(0) @binding(5) var<storage, read_write> BITS: array<u32>;
+{code}
 @compute @workgroup_size(256)
 fn main(@builtin(global_invocation_id) g: vec3<u32>) {{
   let i = g.x;
@@ -364,8 +385,7 @@ fn main(@builtin(global_invocation_id) g: vec3<u32>) {{
   BITS[{hb}u + i] = b;
 }}
 "#,
-        top2 = 2 * top,
-        bb2 = 2 * bb,
+        code = code_src(bb),
         mask = (1u32 << (3 * bb)) - 1
     )
 }
@@ -854,4 +874,72 @@ fn main(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) wid
     }
     let _ = writeln!(s, "}}");
     Ok(s)
+}
+
+/// 生成側: Ref-1 の回路 (本番) か、軽い版 (モード L、バンドルの `ref1.light`)。
+pub enum Generator {
+    Full(Box<Ref1>),
+    Light(Box<crate::light::Ref1Light>),
+}
+
+impl Generator {
+    pub fn load(gpu: &Gpu, bd: &Bundle) -> Res<Generator> {
+        Ok(if bd.scalar("ref1.light").unwrap_or(0.0) != 0.0 {
+            Generator::Light(Box::new(crate::light::Ref1Light::load(gpu, bd)?))
+        } else {
+            Generator::Full(Box::new(Ref1::load(gpu, bd)?))
+        })
+    }
+
+    pub fn n(&self) -> u32 {
+        match self {
+            Generator::Full(r) => r.n,
+            Generator::Light(r) => r.n,
+        }
+    }
+
+    /// 出力 (フレームの n サンプル、75 Ω 終端の電圧)
+    pub fn y(&self) -> &wgpu::Buffer {
+        match self {
+            Generator::Full(r) => &r.y,
+            Generator::Light(r) => &r.y,
+        }
+    }
+
+    pub fn program(&self, gpu: &Gpu, pipes: &mut Pipelines, first: bool) -> Res<Program> {
+        match self {
+            Generator::Full(r) => r.program(gpu, pipes, first),
+            Generator::Light(r) => r.program(gpu, pipes),
+        }
+    }
+
+    pub fn pixels(&self) -> &Pixels {
+        match self {
+            Generator::Full(r) => &r.pix_in,
+            Generator::Light(r) => &r.pix_in,
+        }
+    }
+
+    /// 映像チップの出力の大きさ: (横の画素数、行数、DAC のビット数)。
+    pub fn pixel_size(&self) -> (u32, u32, u32) {
+        let p = self.pixels();
+        (p.pw, p.ph, p.dac_bits)
+    }
+
+    pub fn set_pixels(&self, gpu: &Gpu, data: &[u8], format: u32, width: u32, height: u32, stride: usize) -> Res<()> {
+        self.pixels().set_pixels(gpu, data, format, width, height, stride)
+    }
+
+    pub fn set_palette(&self, gpu: &Gpu, rgba: &[u32]) -> Res<()> {
+        self.pixels().set_palette(gpu, rgba)
+    }
+
+    /// 線形ブロック n を出力段の F 群に融合したか (本番の Ref-1 だけ)
+    pub fn fused(&self) -> bool {
+        matches!(self, Generator::Full(r) if r.fused)
+    }
+
+    pub fn light(&self) -> bool {
+        matches!(self, Generator::Light(_))
+    }
 }

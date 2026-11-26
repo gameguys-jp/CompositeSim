@@ -20,6 +20,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   0.83 ms (`--reduce 3e-6` で 0.77 ms、モード A は 1.20 ms)。出力段の F 群の区間を 28 にして 0.80 ms (0.74 ms、1.19 ms)。
   変調器の表の弱い項を 16 ビットにして 0.76 ms (3e-6 とモード A は変わらない)。出力段の F 群のウォームアップを 4 行にして
   0.74 ms (0.73 ms、1.16 ms)。漸化式の線形ブロックの入力を vec4 で読んで 0.72 ms (0.70 ms、1.14 ms)。
+  低性能な GPU (680M、Snapdragon 8 Gen 2 級) 向けに、生成側を灰色の絵のまわりで線形化したモード L (`--light`) を作った
+  (GPU 0.37 ms、生成側は 4 起動。表示はモード C と PSNR 41〜54 dB。実機での計測はまだ)。
   次は Phase 7 の残り (Ref-2 / Ref-3 など)。
 - 決定事項、根拠、ロードマップ、進捗は `docs/PLAN.md` にある。設計判断を変えたときは `docs/PLAN.md` も更新する。
 
@@ -32,6 +34,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   - Ref-1 のテスト (`test_ref1.py`) は変調器の表を `out/cache` に保存して使い回す。表がなければ作成に 5 分ほどかかる。
   - ngspice との比較を除く: `python -m pytest -q -m "not ngspice"` (ngspice が見つからなければ自動でスキップ)
   - GPU のテストは CUDA がなければスキップ
+  - モード L (`test_ref1_light.py`) は係数を `out/cache` に保存して使い回す。なければ作成に 2 分ほど (非線形の鎖を数フレーム)。
   - 縮約の単体 (`test_reduce.py`) は数秒。本番のランタイムのテスト (`test_native_rt.py`) は 1 分ほど (cargo がなく DLL もなければスキップ。CUDA 版との比較は CUDA がなければスキップ)。
     リンクの試験は `native/tv` を初回に cargo でビルドする (数分)。gcc がなければ C の例とリンクの試験はスキップ。
   - ランタイムのテスト (`test_runtime.py`) は 15 秒ほど。受像機のテストは Rust の遅いパスを使う (cargo がなく DLL もなければスキップ)。
@@ -70,6 +73,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   - `--anim`: Ref-1 の鎖で、動く四角の画素を毎フレーム渡し (`set_pixels`)、表示を読み (`read_rgba`)、`anim.gif` を出す。
   - `--reduce [TOL]`: モード C。Ref-1 の線形ブロックを平衡化で縮め、変調器の表の弱い項を 16 ビットにするか落としたバンドルにする
     (誤差の上限 TOL [V]、既定 1e-7)。
+  - `--light [DS]`: モード L。生成側を灰色の絵のまわりで線形化したバンドルにする (遅いモードの数 DS、既定 6)。
   - `native/runtime` も初回 (またはソースが新しいとき) に cargo で自動ビルドされる。動いている Python が DLL を読み込んでいるとビルドに失敗する。
 - C の組み込み例 (`native/runtime` で): `gcc -O2 -std=c11 -Iinclude examples/emu_demo.c target/release/compositesim_rt.dll -o emu_demo.exe`、
   実行は `emu_demo BUNDLE FRAMES OUT.ppm` (DLL を PATH に置く)。BUNDLE は Ref-1 の鎖 (`runtime --native` の `--out`/bundle でよい)。
@@ -241,6 +245,15 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   区間と同じなら (モード C の既定)、n を F 群のカーネルに融合する (`LinearBlock::rec_fuse`・`program_scan`、`Ref1::fused`)。
   N と qN の行は読み書きせず、F 群が区間の終端の値を書き、2 回目は qN = w[s] · Pc[j] + C x_j をその場で作る。固定点は 2 回のまま
   (1 回目を前のフレームから予測して 1 回で終える案は、結合コンデンサの過渡と場面の切り替わりで誤差が大きく、使わない。PLAN §9)。
+- 生成側の軽い版 (モード L、`circuit/ref1_light.py` → `export.export_ref1_light` → `light.rs`。PLAN §4.3):
+  - y = W0 (灰色の絵の周期定常、非線形の鎖そのもの) + Σ 画素の偏差 δv × 応答 h_φ (FIR、長さ Lf) + 遅いモード ds 個 (漸化式のブロック `lt`)。
+    φ は画素の先頭の絶対サンプル番号 mod 8 の 4 種類。δv は DAC の値に比例 (チャンネル 3 本、`tv`)。
+  - 係数は `build_light(model, ds)` (キャッシュ `out/cache/ref1_light_*.pkl`。周期定常の参照は `ref1_light_ref_*.pkl` で、キーは依存する
+    関数のソース)。偏差の駆動は `_Lin.deviation` (区間内のエッジの位置 τ は基準と偏差の両方の和にする。片方だけにすると、
+    もう片方でだけ変わるビットのエッジが区間の先頭に動く)。
+  - ランタイムは `Generator` (`ref1.rs`) がバンドルの `ref1.light` で Ref-1 と選ぶ。画素の入力 (`Pixels`・`code_src`) は共通で、C ABI は同じ。
+  - 回路・表・線形化を変えたら、`test_ref1_light.py` (float64 の式・線形化した鎖・非線形の鎖) と `test_native_rt.py` の
+    `test_light_*` (WGSL と float64、鎖の表示をモード A と) で確かめる。
 - 試験用の `native_rt.ref1_run(pixels=…)` で、Ref-1 の生成側にフレームごとの画素 (RGBA8) を渡せる。
 - 検証: `tests/test_native_rt.py` で NumPy 版 (受像機・伝送路) と CUDA 版 (雑音、Ref-1 の鎖) と描いた行で比べる。
   許容は Y 1e-3 IRE、U / V 2e-4 IRE (伝送路は、横の傾きに比例する分を足す。縮めた鎖は縮約の上限 × 3 × 受像機の利得 5 を足す)。

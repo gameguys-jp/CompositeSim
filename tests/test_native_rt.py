@@ -643,6 +643,63 @@ def test_native_pixels_dynamic_matches_cuda(ref1_bundle, tmp_path):
     assert np.abs(ya).max() > 50
 
 
+
+@pytest.fixture(scope="module")
+def light_model(ref1_bundle):
+    from compositesim.circuit.ref1_light import build_light
+
+    return build_light(ref1_bundle[0], ds=6)
+
+
+def test_light_native_matches_float64(light_model, tmp_path):
+    """軽い版 (モード L) の本番のランタイム (WGSL) を、同じ式の float64 (`simulate_light`) と比べる。
+
+    RGBA8 で渡すフレームごとに変わる画素、遅いモードのフレームをまたぐ持ち越しを含む。差は float32 の丸めだけ。
+    """
+    from compositesim.circuit.ref1_light import simulate_light
+    from compositesim.runtime.export import export_ref1_light
+
+    lm = light_model
+    rng = np.random.default_rng(1)
+    H, W = lm.height, lm.width
+    frames = [rng.integers(0, 16, (H, W, 3)), np.full((H, W, 3), 15), rng.integers(0, 16, (H, W, 3))]
+    export_ref1_light(lm, tmp_path, codes=frames[0])
+    top = (1 << lm.dac_bits) - 1
+    pix = np.stack([np.concatenate([np.rint(f * 255.0 / top), np.full((H, W, 1), 255)], axis=-1) for f in frames]).astype(np.uint8)
+    y, _ = native_rt.ref1_run(tmp_path, len(frames), lm.n, checked=True, pixels=pix)
+    yr, _ = simulate_light(lm, frames)
+    assert np.abs(y - yr).max() < 2e-6
+
+
+def test_light_chain_close_to_full(ref1_bundle, light_model, tmp_path):
+    """軽い版の鎖 (受像機の表示まで) を本番の Ref-1 の鎖と比べる。
+
+    灰色 (基準の絵) はほぼ同じ。カラーバー (75 %) は線形化の誤差の分だけ違う (実測 PSNR 46 dB、最大 4/255)。
+    """
+    from compositesim.runtime.export import export_chain
+
+    model, codes = ref1_bundle[:2]
+    lm = light_model
+    n, _, fs, rcfg, _ = _ref1_chain(model, codes, tmp_path / "full")
+    export_chain(tmp_path / "light", fs, n, receiver=rcfg, ref1=lm, ref1_codes=codes)
+    res = {}
+    for nm, c in (("bars", codes), ("gray", np.full_like(codes, lm.ref))):
+        out = {}
+        for mode in ("full", "light"):
+            nc = native_rt.NativeChain(tmp_path / mode)
+            nc.set_pixels(_code16(c, lm.dac_bits))
+            for _ in range(40):  # 結合コンデンサ (2 フレームほど) と受像機の AGC・ACC が落ち着くまで
+                nc.step()
+            assert nc.info()["late"] == 0
+            out[mode] = nc.rgba(0, 2)[..., :3].astype(np.float64)
+            nc.close()
+        h, w = out["full"].shape[:2]
+        d = (out["light"] - out["full"])[h // 20 : h - h // 20, w // 20 : w - w // 20]
+        res[nm] = (10 * np.log10(255.0**2 / max(float(np.mean(d**2)), 1e-30)), np.abs(d).max())
+    assert res["gray"][1] <= 2, res
+    assert res["bars"][0] > 43 and res["bars"][1] <= 8, res
+
+
 def test_native_chain_api(tmp_path):
     """エミュレータ向けの C ABI: パイプライン (submit + flush) の表示が、同期 (step) と同じになる。"""
     from compositesim.receiver import ReceiverConfig

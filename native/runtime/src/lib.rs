@@ -16,6 +16,7 @@ pub mod gpu;
 pub mod linear;
 pub mod link;
 pub mod receiver;
+pub mod light;
 pub mod ref1;
 
 pub use wgpu;
@@ -129,8 +130,8 @@ pub unsafe extern "C" fn csrt_linear_run(dir: *const c_char, name: *const c_char
 fn ref1_run(dir: &str, backend: &str, checked: bool, frames: usize, pix: Option<&[u8]>, output: &mut [f32]) -> Res<String> {
     let gpu = Gpu::new(backend, checked)?;
     let bd = Bundle::load(Path::new(dir))?;
-    let r = ref1::Ref1::load(&gpu, &bd)?;
-    let n = r.n as usize;
+    let r = ref1::Generator::load(&gpu, &bd)?;
+    let n = r.n() as usize;
     if output.len() != frames * n {
         return Err("出力の大きさが違います".into());
     }
@@ -163,12 +164,12 @@ fn ref1_run(dir: &str, backend: &str, checked: bool, frames: usize, pix: Option<
                 }
             }
         }
-        let y: Vec<f32> = gpu.read(&r.y, 0, n)?;
+        let y: Vec<f32> = gpu.read(r.y(), 0, n)?;
         output[f * n..(f + 1) * n].copy_from_slice(&y);
     }
     let w = if wall.is_empty() { 0.0 } else { wall.iter().cloned().fold(f64::INFINITY, f64::min) };
     Ok(format!("{{\"gpu\": \"{}\", \"times\": {}, \"wall_us\": {w:.1}, \"fused\": {}}}", gpu.info.replace('"', "'"),
-               json_times(&times), r.fused))
+               json_times(&times), r.fused()))
 }
 
 /// # Safety

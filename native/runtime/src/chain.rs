@@ -15,7 +15,7 @@ use crate::bundle::Bundle;
 use crate::channel::Channel;
 use crate::gpu::{Gpu, Pipelines, Profiler, Program, Res};
 use crate::receiver::Receiver;
-use crate::ref1::{lit, Ref1};
+use crate::ref1::{lit, Generator};
 
 /// G2 の後ろに、表示 → RGBA8 → 読み戻し用のバッファを足す。
 fn add_output(gpu: &Gpu, pipes: &mut Pipelines, prog: &mut Program, rx: &Receiver, rgba: &wgpu::Buffer, rb: &wgpu::Buffer, kc: [f64; 4]) -> Res<()> {
@@ -46,7 +46,7 @@ pub struct StepTiming {
 pub struct Chain {
     pub gpu: Arc<Gpu>,
     pipes: Pipelines,
-    ref1: Option<Ref1>,
+    ref1: Option<Generator>,
     ch: Option<Channel>,
     pub rx: Receiver,
     g1_first: Option<Program>,
@@ -74,11 +74,11 @@ impl Chain {
     /// 作ってある GPU で鎖を作る (窓に描くアプリは、窓に合うアダプタで作った GPU を渡す)。
     pub fn load_with(gpu: Arc<Gpu>, dir: &Path) -> Res<Chain> {
         let bd = Bundle::load(dir)?;
-        let ref1 = if bd.scalar("chain.ref1").unwrap_or(0.0) != 0.0 { Some(Ref1::load(&gpu, &bd)?) } else { None };
+        let ref1 = if bd.scalar("chain.ref1").unwrap_or(0.0) != 0.0 { Some(Generator::load(&gpu, &bd)?) } else { None };
         let ch = if bd.scalar("ch.n").is_ok() { Some(Channel::load(&gpu, &bd)?) } else { None };
         let rx = Receiver::load(&gpu, &bd)?;
         let n = rx.n();
-        if ref1.as_ref().is_some_and(|r| r.n != n) || ch.as_ref().is_some_and(|c| c.n != n) {
+        if ref1.as_ref().is_some_and(|r| r.n() != n) || ch.as_ref().is_some_and(|c| c.n != n) {
             return Err("鎖: ブロック長がそろっていません".into());
         }
         let (h2, w) = rx.shape();
@@ -118,8 +118,8 @@ impl Chain {
         if let Some(r) = &self.ref1 {
             prog.append(r.program(&gpu, &mut self.pipes, first)?);
             match &self.ch {
-                Some(c) if ch_on => prog.copy(&r.y, 0, &c.xin, 4 * c.h as u64, 4 * n),
-                _ => prog.copy(&r.y, 0, &self.rx.r1in, 4 * r1h as u64, 4 * n),
+                Some(c) if ch_on => prog.copy(r.y(), 0, &c.xin, 4 * c.h as u64, 4 * n),
+                _ => prog.copy(r.y(), 0, &self.rx.r1in, 4 * r1h as u64, 4 * n),
             }
         }
         if let (Some(c), true) = (&self.ch, ch_on) {
@@ -138,7 +138,7 @@ impl Chain {
         Ok(p)
     }
 
-    fn ref1(&self) -> Res<&Ref1> {
+    fn ref1(&self) -> Res<&Generator> {
         self.ref1.as_ref().ok_or_else(|| "鎖: Ref-1 の回路がありません (ホストの信号源)".into())
     }
 

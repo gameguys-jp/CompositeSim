@@ -789,6 +789,48 @@ def export_ref1(g, path: str | Path | None, seg: int | None = None, bw: BundleWr
     )
 
 
+def export_ref1_light(lm, path: str | Path | None, codes: np.ndarray | None = None, bw: BundleWriter | None = None,
+                      L: int | None = None) -> dict:  # fmt: skip
+    """Ref-1 の軽い版 (モード L、`circuit.ref1_light.build_light`) を書く (`native/runtime/src/light.rs`)。
+
+    codes: 最初の画素のコード (H, W, 3)。既定は基準の灰色。L: 遅いモードの漸化式のブロック `lt` のチャンク長。
+    `lt` の入力の行は [W0 + FIR, 遅いモードへの注入 (DS)]、出力は y = C x + (W0 + FIR)。
+    """
+    own = bw is None
+    bw = BundleWriter() if own else bw
+    n, ds, lf = lm.n, lm.ds, lm.lf
+    if lm.k0 > lm.s0:
+        raise ValueError("最初の画素の応答の起点がフレームの前にあります")
+    sys = TapSystem(lm.As, np.hstack([np.zeros((ds, 1)), np.eye(ds)]), lm.Cs[None, :],
+                    np.concatenate([[1.0], np.zeros(ds)])[None, :], [(j, 0) for j in range(1 + ds)])  # fmt: skip
+    L = int(L or divisor_near(n, NATIVE_CHUNK_B, mult=4))
+    dims = linear_block(bw, "lt", sys, n, L, lm.x_init, np.zeros((0, 1 + ds)), rec=True, max_terms=_terms(L))
+
+    def k(s_: str) -> str:
+        return f"ref1.{s_}"
+
+    ht = np.zeros((4, lf, 4))
+    ht[..., :3] = lm.h.transpose(0, 2, 1)
+    bw.array(k("HT"), ht.reshape(-1))
+    bw.array(k("GT"), np.concatenate([lm.G.reshape(-1), lm.tv.reshape(-1)]))
+    bw.array(k("w0"), lm.w0)
+    B = lm.dac_bits
+    codes = np.full((lm.height, lm.width, 3), lm.ref, dtype=np.int64) if codes is None else np.asarray(codes, dtype=np.int64)
+    if codes.shape != (lm.height, lm.width, 3):
+        raise ValueError("画素のコードの大きさが違います")
+    packed = (codes[..., 0] | (codes[..., 1] << B) | (codes[..., 2] << 2 * B)).reshape(-1)
+    p16 = np.append(packed, [0] * (len(packed) % 2)).astype(np.uint16)
+    bw.array(k("pix_raw"), p16.view(np.uint32).astype(np.int64), "u32")
+    sc = {"light": 1, "n": n, "LF": lf, "DS": ds, "A0": lm.s0 - lm.k0, "SPL": lm.spl, "DOT": lm.dot, "A8": (lm.a0 + lm.k0) % 8,
+          "pw": lm.width, "ph": lm.height, "dac_bits": B}  # fmt: skip
+    for nm, v in sc.items():
+        bw.scalar(k(nm), v)
+    if own:
+        bw.save(path)
+    dims.update(d=ds, d_full=ds)
+    return dict(sc, bound=lm.bound, dims={"lt": {a: b for a, b in dims.items() if not isinstance(b, np.ndarray)}})
+
+
 def export_receiver(path: str | Path | None, fs: float, config, n: int, lag: int = 4 * 910, L: int = 35, max_lines: int = 1024,
                     max_draw: int = 512, max_edges: int = 1 << 13, bw: BundleWriter | None = None, L_rec: int | None = None) -> dict:  # fmt: skip
     """受像機 (`ReceiverRuntime` と同じ分け方) を本番のランタイムのバンドルに書く。較正は NumPy 版の `Receiver` で済ませる。
@@ -901,17 +943,25 @@ def export_channel(path: str | Path | None, fs: float, config, n: int, digital=N
 
 
 def export_chain(path: str | Path, fs: float, n: int, channel=None, receiver=None, ref1=None, lag: int = 4 * 910,
-                 reduce: float | None = None, ref1_chunks: dict[str, int] | None = None, **kw) -> dict:  # fmt: skip
-    """信号源 (ref1 = `Ref1Gpu` (device="cpu") なら Ref-1 の回路、None ならホストから渡す) → 伝送路 → 受像機を 1 つのバンドルに書く。
+                 reduce: float | None = None, ref1_chunks: dict[str, int] | None = None, ref1_codes: np.ndarray | None = None,
+                 **kw) -> dict:  # fmt: skip
+    """信号源 → 伝送路 → 受像機を 1 つのバンドルに書く。
 
-    reduce: Ref-1 の線形ブロックを縮める (モード C、`export_ref1`)。
+    ref1: `Ref1Gpu` (device="cpu") なら Ref-1 の回路、`LightModel` なら軽い版 (モード L、最初の画素は ref1_codes)、
+    None ならホストから渡す。reduce: Ref-1 の線形ブロックを縮める (モード C、`export_ref1`)。
     """
+    from ..circuit.ref1_light import LightModel
+
     bw = BundleWriter()
     out = {"source": "ref1" if ref1 is not None else "host"}
     if ref1 is not None:
         if ref1.n != n:
             raise ValueError("Ref-1 のフレーム長が n と違います")
-        out["ref1"] = export_ref1(ref1, None, bw=bw, reduce=reduce, chunks=ref1_chunks)
+        if isinstance(ref1, LightModel):
+            out["source"] = "light"
+            out["ref1"] = export_ref1_light(ref1, None, codes=ref1_codes, bw=bw)
+        else:
+            out["ref1"] = export_ref1(ref1, None, bw=bw, reduce=reduce, chunks=ref1_chunks)
     out["ch"] = export_channel(None, fs, channel, n, bw=bw)
     out["rx"] = export_receiver(None, fs, receiver, n, lag=lag, bw=bw, **kw)
     bw.scalar("chain.ref1", float(ref1 is not None))
