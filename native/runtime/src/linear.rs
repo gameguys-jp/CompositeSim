@@ -1241,11 +1241,15 @@ fn rec_k_src(lb: &LinearBlock, rc: &RecCoef, row0: u32, c_base: u32, off: bool) 
     };
     let vin = !lb.bits
         && !stage_in
-        && (row0 as usize * nw) % 4 == 0
-        && (l * nw) % 4 == 0
+        && (row0 as usize * nw).is_multiple_of(4)
+        && (l * nw).is_multiple_of(4)
         && std::env::var("CSRT_REC_VEC").map(|v| v != "0").unwrap_or(true);
     let need = |u: usize| 64 * (if stage_in { pad(u * nw) } else { 0 } + if stage_out { pad(u * p) } else { 0 }) * 4;
-    let u = (1..=l).rev().filter(|u| l % u == 0 && (!vin || u % gv == 0)).find(|&u| need(u) <= 12 * 1024).unwrap_or(gv);
+    let u = (1..=l)
+        .rev()
+        .filter(|&u| l.is_multiple_of(u) && (!vin || u.is_multiple_of(gv)))
+        .find(|&u| need(u) <= 12 * 1024)
+        .unwrap_or(gv);
     let (is, os) = (if stage_in { pad(u * nw) } else { 0 }, if stage_out { pad(u * p) } else { 0 });
     let a_ty = if lb.bits { "u32" } else { "f32" };
     let zero = if lb.bits { "0u" } else { "0.0" };
@@ -1353,11 +1357,9 @@ fn rec_k_src(lb: &LinearBlock, rc: &RecCoef, row0: u32, c_base: u32, off: bool) 
         }
         for r in 0..gv {
             let _ = writeln!(s, "        {{\n        let jj = jg + {r}u;");
-            for g in 0..nw {
-                if used[g] {
-                    let e = r * nw + g;
-                    let _ = writeln!(s, "        let c{g} = va{}.{};", e / 4, ["x", "y", "z", "w"][e % 4]);
-                }
+            for (g, _) in used.iter().enumerate().filter(|(_, &u)| u) {
+                let e = r * nw + g;
+                let _ = writeln!(s, "        let c{g} = va{}.{};", e / 4, ["x", "y", "z", "w"][e % 4]);
             }
             s.push_str(&body);
             let _ = writeln!(s, "        }}");
