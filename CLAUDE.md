@@ -14,8 +14,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   鎖全体を動かした。GPU は Ref-1 込みで 1.5 ms / フィールド、パイプライン化した C ABI で CPU が止まるのは 0.8 ms (`docs/PLAN.md` §4.2・§4.3・§9)。
   エミュレータ組み込み API (毎フレームの画素の入力、表示の読み出し、C ヘッダ `native/runtime/include/compositesim_rt.h`) もある。
   低性能なエミュレータ機向けに、画素だけを TCP で送って PC 側で鎖全体を回す「リンク」のモード (`native/link` → `native/tv`) を作った
-  (PLAN §4.3 の動作モード)。忠実さを保った縮約 (モード C、`--reduce`) は線形ブロックまで済み (GPU 1.48 → 1.22 ms、
-  線形部の演算量は半分)。次は変調器・出力段の軽量化、Phase 7 の残り (Ref-2 / Ref-3 など)。
+  (PLAN §4.3 の動作モード)。忠実さを保った縮約 (モード C、`--reduce`) は線形ブロックと変調器の表まで済み
+  (GPU 1.48 → 1.13 ms、`--reduce 3e-6` で 1.07 ms)。次は出力段の軽量化、Phase 7 の残り (Ref-2 / Ref-3 など)。
 - 決定事項、根拠、ロードマップ、進捗は `docs/PLAN.md` にある。設計判断を変えたときは `docs/PLAN.md` も更新する。
 
 ## コマンド
@@ -63,7 +63,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   - `--native`: 本番のランタイム (Rust + wgpu) で回す。バンドルを `--out`/bundle に書き、GPU の時間 (G1 / G2)、同期の 1 フレーム、
     パイプライン (`--emu-ms`、既定 8 ms のエミュレータの時間をはさむ) で CPU が止まる時間を表示する。`--backend vulkan|dx12`。
   - `--anim`: Ref-1 の鎖で、動く四角の画素を毎フレーム渡し (`set_pixels`)、表示を読み (`read_rgba`)、`anim.gif` を出す。
-  - `--reduce [TOL]`: モード C。Ref-1 の線形ブロックを平衡化で縮めたバンドルにする (誤差の上限 TOL [V]、既定 1e-7)。
+  - `--reduce [TOL]`: モード C。Ref-1 の線形ブロックを平衡化で縮め、変調器の表の弱い記憶の項を落としたバンドルにする
+    (誤差の上限 TOL [V]、既定 1e-7)。
   - `native/runtime` も初回 (またはソースが新しいとき) に cargo で自動ビルドされる。動いている Python が DLL を読み込んでいるとビルドに失敗する。
 - C の組み込み例 (`native/runtime` で): `gcc -O2 -std=c11 -Iinclude examples/emu_demo.c target/release/compositesim_rt.dll -o emu_demo.exe`、
   実行は `emu_demo BUNDLE FRAMES OUT.ppm` (DLL を PATH に置く)。BUNDLE は Ref-1 の鎖 (`runtime --native` の `--out`/bundle でよい)。
@@ -208,6 +209,9 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
     チャンクの中はゼロ状態から回す。チャンクの先頭の状態による分は w · Pc (float64 で作った表) で足す (大きな状態から float32 で回さない)。
 - 縮約 (モード C、`export.ref1_reduced`、`lti.reduce_balanced`): 平衡化 + 特異摂動 (直流は元と同じ)。入力の重みは実行時に取りうる範囲の上限。
   遅いモード (|λ| > 0.99) は分けて平衡化する (まとめると数値の誤差が上限を超える)。縮めるのはオフラインだけで、ランタイムのコードは同じ。
+- 変調器の表は、項 (チャンネル t、成分 j: F か H_j) を vec4 に詰めた `ref1.mod_pk` と項の並び `ref1.mod_terms` (`export.mod_terms`)。
+  モード C では H の弱い項を、下流への L1 ノルム × 係数の最大 × 差の上限 (`_fac_bound`、画素は 6 サンプル一定) で落とす。
+  1 セルの vec4 の数は 4 の倍数にしない (バンクの衝突で遅くなる。詰め物を 1 個足す)。
 - 検証: `tests/test_native_rt.py` で NumPy 版 (受像機・伝送路) と CUDA 版 (雑音、Ref-1 の鎖) と描いた行で比べる。
   許容は Y 1e-3 IRE、U / V 2e-4 IRE (伝送路は、横の傾きに比例する分を足す)。
 - DX12 は FXC では行列積のシェーダのコンパイルに 14 分以上かかる。既定 (backend "") は Vulkan を先に探す。DX12 で使うなら DXC (`dxcompiler.dll`) にする (未検証)。

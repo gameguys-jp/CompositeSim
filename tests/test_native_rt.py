@@ -171,16 +171,16 @@ def test_ref1_native_matches_cuda(ref1_bundle):
     assert np.abs(y - yc).max() / np.ptp(y_ref) < 3e-6
 
 
-@pytest.fixture(scope="module")
-def ref1_reduced(ref1_bundle, tmp_path_factory):
-    """モード C: 線形ブロック a・b・n を平衡化で縮めたバンドル (b と n は漸化式のカーネル)。"""
+@pytest.fixture(scope="module", params=[1e-7, 3e-6], ids=["tol1e-7", "tol3e-6"])
+def ref1_reduced(ref1_bundle, tmp_path_factory, request):
+    """モード C: 線形ブロック a・b・n を平衡化で縮め (b と n は漸化式のカーネル)、変調器の表の弱い記憶の項を落としたバンドル。"""
     from compositesim.runtime.export import export_ref1
     from compositesim.runtime.ref1_gpu import Ref1Gpu
 
     model, codes, n, start = ref1_bundle[:4]
     path = tmp_path_factory.mktemp("ref1_red")
-    d = export_ref1(Ref1Gpu(model, n, codes, start=start, passes=2, device="cpu"), path, reduce=1e-7)
-    return path, d
+    d = export_ref1(Ref1Gpu(model, n, codes, start=start, passes=2, device="cpu"), path, reduce=request.param)
+    return path, d, request.param
 
 
 def test_ref1_reduced_matches_table(ref1_bundle, ref1_reduced):
@@ -188,14 +188,49 @@ def test_ref1_reduced_matches_table(ref1_bundle, ref1_reduced):
     from compositesim.runtime.ref1_gpu import LATENCY
 
     _, _, n, start, y_ref, _ = ref1_bundle
-    path, d = ref1_reduced
+    path, d, tol = ref1_reduced
     dims = d["dims"]
     assert dims["a"]["d"] < 0.6 * dims["a"]["d_full"] and dims["b"]["d"] <= 8 and dims["n"]["d"] <= 8
     assert dims["b"]["rec"] and dims["n"]["rec"] and not dims["a"]["rec"]
+    m = dims["mod"]
+    assert m["terms"] < m["terms_full"] and m["bound"] <= tol and m["nv"] % 4
     y, _ = native_rt.ref1_run(path, 1, n, checked=True)
     k = np.arange(start, start + n - LATENCY)
     err = np.abs(y[0][k - start + LATENCY] - y_ref[k - start])[2000:]
     assert err.max() / np.ptp(y_ref) < 2e-6
+
+
+def test_mod_fac_bound_covers_stress(ref1_bundle):
+    """変調器の記憶の差 s'[k−1−j] − s'[k−1] の上限 (`_fac_bound`) が、画素ごとに補色を交互にした縞で破れない。"""
+    from compositesim.circuit.ref1 import V_LOGIC
+    from compositesim.runtime.export import _fac_bound
+    from compositesim.runtime.ref1_gpu import Ref1Gpu
+
+    model, _, n, start = ref1_bundle[:4]
+    H, W = model.gen.timing.height, model.gen.cfg.width_px
+    cols = np.array([[1, 0, 0], [0, 1, 1], [0, 0, 1], [1, 1, 0], [0, 1, 0], [1, 0, 1]], float)
+    x = np.arange(W)
+    img = np.broadcast_to(cols[2 * ((x // 16) % 3) + (x % 2)], (H, W, 3))
+    g = Ref1Gpu(model, n, model.gen.quantize(img), start=start, passes=2, device="cpu")
+    fmax = _fac_bound(g)
+    m = 40 * 910  # 40 ライン
+    tb, pix, cb = (np.asarray(v.numpy(), dtype=np.int64) for v in (g.tbits[:m], g.pix[:m], g.cbits))
+    bits = tb | np.where(pix >= 0, cb[np.clip(pix, 0, None)], 0)
+    S = ((bits[:, None] >> np.arange(len(g.sig_names))) & 1).astype(float)
+    Sp = np.vstack([S[:1], S[:-1]])
+    sa = g.sys_a
+    V = np.stack([(S if lag == 0 else Sp)[:, sg] for sg, lag in sa.taps], axis=1) * V_LOGIC
+    xs = sa.steady_state(V[0])
+    BV = V @ sa.B.T
+    s = np.empty((m, 2))
+    for k in range(m):
+        s[k] = sa.C[:2] @ xs
+        xs = sa.A @ xs + BV[k]
+    s += V @ sa.D[:2].T
+    sp = s[1:-1] - (s[2:] - 2 * s[1:-1] + s[:-2]) / 12
+    for jj in range(1, len(fmax) + 1):
+        f = np.abs(sp[:-jj] - sp[jj:]).max()
+        assert 0.3 * fmax[jj - 1] < f <= fmax[jj - 1], (jj, f, fmax)
 
 
 @pytest.mark.skipif(not torch_cuda(), reason="CUDA がない")

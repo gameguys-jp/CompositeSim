@@ -259,6 +259,129 @@ def ref1_reduced(g, tol: float = 1e-7) -> dict[str, tuple[TapSystem, np.ndarray]
     return out
 
 
+def _impulse(sys: TapSystem, K: int) -> np.ndarray:
+    """インパルス応答 (K, 出力, タップ)。h[0] = D、h[k] = C A^{k−1} B。"""
+    A, B, C, D = (np.asarray(x, dtype=float) for x in (sys.A, sys.B, sys.C, sys.D))
+    h = np.zeros((K,) + D.shape)
+    h[0] = D
+    x = B.copy()
+    for k in range(1, K):
+        h[k] = C @ x
+        x = A @ x
+    return h
+
+
+def _tail_l1(sys: TapSystem, K: int) -> np.ndarray:
+    """Σ_{k≥K} |h[k]| の上限 (出力, タップ)。モードに分けて等比級数で足す (遅いモードの尾も厳密に押さえる)。"""
+    A = np.asarray(sys.A, dtype=float)
+    if not A.size:
+        return np.zeros(np.shape(sys.D))
+    lam, V = np.linalg.eig(A)
+    a = np.abs(lam)
+    if a.max() >= 1:
+        raise ValueError("安定でない系の L1 ノルムは求められません")
+    cv = np.abs(np.asarray(sys.C, dtype=float) @ V)
+    wb = np.abs(np.linalg.solve(V, np.asarray(sys.B, dtype=float)))
+    return np.einsum("om,m,mi->oi", cv, a ** (K - 1) / (1 - a), wb)
+
+
+def l1_gain(sys: TapSystem, K: int = 4096) -> np.ndarray:
+    """出力 o、タップ i の L1 ノルム Σ_k |h[k]| の上限 (出力, タップ): 最悪の入力 (|u| ≤ 1) に対する出力の振れの上限。"""
+    return np.abs(_impulse(sys, K)).sum(axis=0) + _tail_l1(sys, K)
+
+
+def _fac_bound(g, K: int = 2048) -> np.ndarray:
+    """変調器の記憶の項の差 s'[k − 1 − jj] − s'[k − 1] (jj = 1..J−1) の上限 [V] (U と V の大きい方)。
+
+    s' は線形ブロック a の出力 (s_u、s_v) に前置の補正 s − Δ²s/12 をかけたもの。ビット列の全体で厳密に押さえる:
+    画素のビットは 1 画素 (2·dot_div サンプル) の間一定、sync・bgate はカウント (2 サンプル) の間一定、電源 cc は一定。
+    区切りの位置は全通りで最大をとる (信号ごとに別々にとるので、さらに大きめ)。
+    """
+    from ..circuit.ref1 import V_LOGIC
+
+    sa = g.sys_a
+    sub = TapSystem(sa.A, sa.B, np.asarray(sa.C)[:2], np.asarray(sa.D)[:2], sa.taps)
+    h = _impulse(sub, K)  # (K, 2, タップ)
+    tail = _tail_l1(sub, K)
+    names = g.sig_names
+    spc = g.model.gen.timing.samples_per_cycle // 4  # 主クロック (4fsc) の 1 カウントのサンプル数
+    run = {nm: 0 if nm == "cc" else (spc if nm in ("sync", "bgate") else 2 * spc * int(g.digital.cfg.dot_div)) for nm in names}
+    nsig = len(names)
+    G = np.zeros((K + 4, 2, nsig))  # 前置の補正 (1 サンプルの非因果) のため前後に余白
+    for j, (sg, lag) in enumerate(sa.taps):
+        G[lag + 2 : lag + 2 + K, :, sg] += h[:, :, j][: K + 2 - lag]
+    Gp = G.copy()
+    Gp[1:-1] = G[1:-1] - (G[2:] - 2 * G[1:-1] + G[:-2]) / 12
+    J = g.mod_coef.shape[-1]
+    out = np.zeros(J - 1)
+    for jj in range(1, J):
+        dG = -Gp.copy()
+        dG[jj:] += Gp[:-jj]
+        tot = np.zeros(2)
+        for sg, nm in enumerate(names):
+            R = run[nm]
+            if R == 0:
+                continue
+            col = dG[:, :, sg]
+            best = np.zeros(2)
+            for ph in range(R):
+                idx = (np.arange(len(col)) + ph) // R
+                sums = np.zeros((idx[-1] + 1, 2))
+                np.add.at(sums, idx, col)
+                best = np.maximum(best, np.maximum(np.clip(sums, 0, None).sum(0), np.clip(-sums, 0, None).sum(0)))
+            tot += best
+        # 尾 (K 以降) は区切りを使わずに: 差の尾 ≤ 2 × 応答の尾 (前置の補正の係数の和 1 + 4/12 も掛ける)
+        tot += 2 * (1 + 4 / 12) * tail.sum(axis=1)
+        out[jj - 1] = V_LOGIC * tot.max()
+    return out
+
+
+def mod_terms(g, tol: float | None) -> tuple[list[tuple[int, int]], float]:
+    """変調器の表の項 (チャンネル t、成分 j) の選択 (モード C)。
+
+    表の成分は j = 0 が F (2 次元の主項)、j ≥ 1 が H_{j+1} (記憶の補正。差 s'[k−1−j] − s'[k−1] に掛かる)。
+    F は全チャンネル残す。H は、落としたときの誤差の上限 2 · L1_t · max|H_{t,j}| · fmax_j (U と V) の大きい順に、
+    落とした分の上限の和が tol [V] 以下になるまで残す (詰めた vec4 の数で切り上げ)。
+    L1_t は下流 (線形ブロック b の出力と F 群への駆動) へのチャンネル t の L1 ノルム (格子点は Q0 で全チャンネルに入る)、
+    max|H| は表の係数の最大 (B スプラインは係数の凸結合)、fmax は差の上限 (`_fac_bound`)。tol が None なら全部残す。
+    返り値: 項 (t, j) の並び (F を先に。長さは 4 の倍数 (vec4 の数は 4 の倍数にしない)、詰め物は (−1, 0))、落とした項の上限の和 [V]。
+    """
+    coef = g.mod_coef.double().cpu().numpy()  # (P, NS, NS, NT, J)
+    NT, J = coef.shape[-2:]
+    r = int(g.r_ext)
+    nF = r + 1  # チャンネル r は格子点の値。r + 1 以降は詰め物 (係数 0)
+    H = [(t, j) for t in range(nF) for j in range(1, J)]
+    if tol is None:
+        keep, bound = H, 0.0
+    else:
+        sb = g.lti_b.sys
+        Q0 = np.asarray(g.Q0, dtype=float)
+        WF = np.asarray(g.WF_ext, dtype=float)
+        Bx = np.column_stack([sb.B, sb.B @ Q0])
+        Cx = np.vstack([sb.C, np.zeros((WF.shape[0], sb.d))])
+        Dx = np.vstack([np.column_stack([sb.D, sb.D @ Q0]), np.column_stack([WF, WF @ Q0])])
+        L1 = l1_gain(TapSystem(sb.A, Bx, Cx, Dx, [(i, 0) for i in range(r + 1)])).max(axis=0)  # (r + 1,)
+        Hmax = np.abs(coef[..., 1:]).max(axis=(0, 1, 2))  # (NT, J − 1)
+        fmax = _fac_bound(g)
+        bnd = {(t, j): 2 * L1[t] * Hmax[t, j - 1] * fmax[j - 1] for t, j in H}
+        order = sorted(H, key=lambda tj: -bnd[tj])
+        keep, bound = H, 0.0
+        for K in range(len(H) + 1):
+            if (nF + K) % 4 and K < len(H):
+                continue
+            rest = sum(bnd[tj] for tj in order[K:])
+            if rest <= tol:
+                keep, bound = sorted(order[:K]), rest
+                break
+    terms = [(t, 0) for t in range(nF)] + list(keep)
+    terms += [(-1, 0)] * (-len(terms) % 4)
+    if len(terms) % 16 == 0:
+        # 1 セルが 64 B の倍数だと、隣のセルを読むスレッドの読み出しが同じバンクに重なって遅い
+        # (RTX 3090 Ti で vec4 8 個: 273 µs、詰め物 1 個で 9 個: 204 µs)。詰め物の読み出しはコンパイラが消す
+        terms += [(-1, 0)] * 4
+    return terms, float(bound)
+
+
 def export_ref1(g, path: str | Path | None, seg: int | None = None, bw: BundleWriter | None = None,
                 reduce: float | None = None, chunks: dict[str, int] | None = None) -> dict:  # fmt: skip
     """Ref-1 の生成側 (`Ref1Gpu`、device="cpu" で作ったもの) を、本番のランタイムのバンドルに書く。
@@ -266,7 +389,8 @@ def export_ref1(g, path: str | Path | None, seg: int | None = None, bw: BundleWr
     `Ref1Gpu` と違い、論理出力のビット (u32) をそのまま線形ブロック a の入力にする (タップを縮めない)。
     F 群への論理入力の駆動は変調器のカーネルでビットから作る。返り値は書いた次元。
 
-    reduce: 線形ブロック a・b・n の状態を平衡化で減らす (モード C、`ref1_reduced`)。値は誤差の上限 [V]。
+    reduce: 線形ブロック a・b・n の状態を平衡化で減らし (`ref1_reduced`)、変調器の表の弱い記憶の項を落とす (`mod_terms`)。
+    モード C。値は誤差の上限 [V] (ブロックごと)。
     chunks: 線形ブロックごとのチャンク長 (名前 → L、n の約数)。既定は `Ref1Gpu` と同じ (縮めたときの a は
     `REDUCED_CHUNK_A` に近い n の約数: 状態が減ると、テプリッツの分が軽くなる短いチャンクが速い)。
     """
@@ -305,11 +429,17 @@ def export_ref1(g, path: str | Path | None, seg: int | None = None, bw: BundleWr
     for nm in dims:
         dims[nm]["d"] = blocks[nm][0].d
         dims[nm]["d_full"] = full[nm]
-    # ---- 変調器 ----
-    coef = g.mod_coef.double().numpy()
-    coef = np.concatenate([coef, np.zeros(coef.shape[:-1] + (4 - J,))], axis=-1)
+    # ---- 変調器: 表の項 (チャンネル t、成分 j) を vec4 に詰める (モード C では弱い記憶の項を落とす) ----
+    coef = g.mod_coef.double().numpy()  # (P, NS, NS, NT, J)
+    terms, mod_bound = mod_terms(g, reduce)
+    pk = np.zeros(coef.shape[:3] + (len(terms),))
+    for i, (t, j) in enumerate(terms):
+        if t >= 0:
+            pk[..., i] = coef[..., t, j]
     k = lambda s: f"ref1.{s}"
-    bw.array(k("mod_coef"), coef)
+    bw.array(k("mod_pk"), pk)
+    bw.array(k("mod_terms"), np.array(terms, dtype=np.int64), "i32")
+    dims["mod"] = {"terms": sum(t >= 0 for t, _ in terms), "terms_full": (g.r_ext + 1) * J, "nv": len(terms) // 4, "bound": mod_bound}
     bw.array(k("Q0"), g.Q0)
     bw.array(k("ec"), g.ext_const)
     bw.array(k("WF"), g.WF_ext)  # (|F|, R)
@@ -350,7 +480,7 @@ def export_ref1(g, path: str | Path | None, seg: int | None = None, bw: BundleWr
     bw.array(k("pix_raw"), p16.view(np.uint32).astype(np.int64), "u32")
     bw.array(k("bits_hist"), np.full(HB, iv["b0"], dtype=np.int64), "u32")
     bw.array(k("ya_hist"), np.tile(yA0, (HY, 1)))
-    sc = {"n": n, "HB": HB, "HY": HY, "warm": warm, "seg": seg, "passes": g.passes, "latency": LATENCY, "P": P, "NS": NS, "J": J, "NT": NT, "R": R, "F": nF, "NN": NN,
+    sc = {"n": n, "HB": HB, "HY": HY, "warm": warm, "seg": seg, "passes": g.passes, "latency": LATENCY, "P": P, "NS": NS, "J": J, "NT": NT, "NV": len(terms) // 4, "R": R, "F": nF, "NN": NN,
               "lo": lo, "inv": inv, "ph0": (g.k - 1) % P, "y_op": g.y_op, "lo0": lo0, "inv0": inv0, "n0": n0s, "lo1": lo1, "inv1": inv1, "n1": n1s,
               "pw": codes.shape[1], "ph": codes.shape[0], "dac_bits": B, "pix_shift": shift}  # fmt: skip
     for nm, v in sc.items():

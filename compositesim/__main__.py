@@ -470,7 +470,9 @@ def _runtime_native(args, source, fs: float, n: int, channel, cfg, interlaced: b
     print(f"バンドル {bundle.resolve()} (準備 {time.perf_counter() - t0:.1f} s)")
     if "ref1" in d and args.reduce:
         dm = d["ref1"]["dims"]
-        print("モード C (誤差の上限 {:g} V): 状態 ".format(args.reduce) + "、".join(f"{nm} {v['d_full']} → {v['d']}" for nm, v in dm.items()))
+        lin = "、".join(f"{nm} {v['d_full']} → {v['d']}" for nm, v in dm.items() if nm != "mod")
+        m = dm["mod"]
+        print(f"モード C (誤差の上限 {args.reduce:g} V): 状態 {lin}、変調器の表の項 {m['terms_full']} → {m['terms']} (上限 {m['bound']:.1e} V)")
     # カーネルごとの時間 (同期で回し、最後のフレームを測る)
     _, info, _, _ = native_rt.chain_run(bundle, min(args.frames, 8), shape, source[:8] if host else None, backend=args.backend)
     g1, g2 = sum(info["g1"]["us"]), sum(info["g2"]["us"])
@@ -629,7 +631,7 @@ def main() -> None:
     ru.add_argument("--backend", default="", help="--native の GPU の API (vulkan | dx12 | 空なら既定)")
     ru.add_argument("--emu-ms", type=float, default=8.0, help="--native のパイプラインの計測で、エミュレータが 1 フレームに使う時間 (ms)")
     ru.add_argument("--reduce", type=float, nargs="?", const=1e-7, default=None, metavar="TOL",
-                    help="--native の Ref-1 の線形ブロックを平衡化で縮める (モード C、誤差の上限 TOL [V]、既定 1e-7)")
+                    help="--native の Ref-1 の線形ブロックを平衡化で縮め、変調器の表の弱い項を落とす (モード C、誤差の上限 TOL [V]、既定 1e-7)")
     ru.add_argument("--anim", action="store_true", help="--native の Ref-1 で、動く四角の画素を毎フレーム渡す (anim.gif を出す)")
     ru.add_argument("--scale", type=int, default=1)
     ru.add_argument("--out", default="out/runtime")

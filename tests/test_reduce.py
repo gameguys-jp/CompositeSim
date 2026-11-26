@@ -87,3 +87,27 @@ def test_reduce_time_domain():
 
     e = np.abs(sim(r.sys) - sim(sys)).max()
     assert e <= r.bound
+
+
+def test_l1_gain_with_slow_tail():
+    """L1 ノルム (`l1_gain`): 遅いモードの尾も等比級数で押さえ、長く足した値と一致する (尾の上限は下回らない)。"""
+    from compositesim.runtime.export import l1_gain
+
+    rng = np.random.default_rng(3)
+    lam = np.array([0.9995, -0.7, 0.3])
+    V = rng.normal(size=(3, 3))
+    A = V @ np.diag(lam) @ np.linalg.inv(V)
+    B = rng.normal(size=(3, 2))
+    C = rng.normal(size=(2, 3))
+    D = rng.normal(size=(2, 2))
+    sys = TapSystem(A, B, C, D, [(0, 0), (1, 0)])
+    h = np.zeros((60000, 2, 2))
+    h[0] = D
+    x = B.copy()
+    for k in range(1, len(h)):
+        h[k] = C @ x
+        x = A @ x
+    exact = np.abs(h).sum(0)
+    got = l1_gain(sys, K=256)
+    assert np.all(got >= exact * (1 - 1e-12))
+    assert np.all(got <= exact * 1.05 + 1e-12)

@@ -63,6 +63,7 @@ struct Consts {
     ns: u32,
     j: u32,
     nt: u32,
+    nv: u32,
     r: u32,
     nf: u32,
     lo: f32,
@@ -138,6 +139,7 @@ impl Ref1 {
             ns: u("NS")?,
             j: u("J")?,
             nt: u("NT")?,
+            nv: u("NV")?,
             r: u("R")?,
             nf: u("F")?,
             lo: s("lo")? as f32,
@@ -167,6 +169,11 @@ impl Ref1 {
         if a.n() != k.n || b.n() != k.n || nb.n() != k.n || a.p != 5 || b.p != 3 || nb.p != 3 || b.n_sig != k.r || nb.n_sig != 4 {
             return Err("ref1: 線形ブロックの次元が合いません".into());
         }
+        let pk = bd.shape("ref1.mod_pk")?;
+        if pk != [k.p as usize, k.ns as usize, k.ns as usize, 4 * k.nv as usize] {
+            return Err("ref1: 変調器の表の大きさが合いません".into());
+        }
+        mod_terms(&k, bd)?;
         let n = k.n as u64;
         let bits = gpu.storage("bits", 4 * (k.hb as u64 + n));
         gpu.write(&bits, 0, &bd.u32("ref1.bits_hist")?);
@@ -194,7 +201,7 @@ impl Ref1 {
             bits,
             ya,
             offa: gpu.upload("off_a", &f("off_a")?),
-            coef: gpu.upload("mod_coef", &f("mod_coef")?),
+            coef: gpu.upload("mod_pk", &f("mod_pk")?),
             ce: gpu.storage("ce", 4 * k.r as u64 * n),
             kw: gpu.storage("kw", 16 * (k.warm as u64 + n)),
             yb: gpu.storage("yb", 12 * n),
@@ -356,8 +363,23 @@ fn main(@builtin(local_invocation_id) lid: vec3<u32>) {{
 }
 
 /// 変調器: 1 ワークグループが 64 本 (63 行 + 前の 1 行の重なり)。レーンは位相ごとにまとめる (表の同じ場所を引くので)。
+/// 変調器の表の項 (チャンネル t、成分 jc)。4 個ずつ vec4 に詰めてある。t = −1 は詰め物。
+/// jc = 0 が F、jc ≥ 1 が記憶の補正 H (差 s'(k − 2 − jc) − s'(k − 2) に掛かる)。
+fn mod_terms(k: &Consts, bd: &Bundle) -> Res<Vec<(i32, u32)>> {
+    let raw = bd.i32("ref1.mod_terms")?;
+    if raw.len() != 8 * k.nv as usize {
+        return Err("ref1: 変調器の表の項の数が合いません".into());
+    }
+    let terms: Vec<(i32, u32)> = raw.chunks(2).map(|c| (c[0], c[1] as u32)).collect();
+    if terms.iter().any(|&(t, jc)| t >= k.nt as i32 || t < -1 || jc >= k.j) {
+        return Err("ref1: 変調器の表の項が範囲の外です".into());
+    }
+    Ok(terms)
+}
+
 fn mod_src(k: &Consts, bd: &Bundle) -> Res<String> {
     let (r, nt, nf, j) = (k.r as usize, k.nt as usize, k.nf as usize, k.j as usize);
+    let terms = mod_terms(k, bd)?;
     let q0 = bd.f32("ref1.Q0")?;
     let ec = bd.f32("ref1.ec")?;
     let wf = bd.f32("ref1.WF")?; // (F, R)
@@ -434,15 +456,22 @@ fn main(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) wid
       let wb = bw(clamp(u1 - f32(i1), 0.0, 1.0));
       for (var ia = 0; ia < 4; ia = ia + 1) {{
         for (var ib = 0; ib < 4; ib = ib + 1) {{
-          let wab = wa[ia] * wb[ib];
-          let base = u32(((i32(ph) * NS + i0 - 1 + ia) * NS + i1 - 1 + ib) * {nt});"#,
+          let wf = (wa[ia] * wb[ib]) * fac;
+          let base = u32(((i32(ph) * NS + i0 - 1 + ia) * NS + i1 - 1 + ib) * {nv});"#,
             jm = j - 1,
             f = fac.join(", "),
             ph0 = k.ph0,
-            w2 = 2 * w
+            w2 = 2 * w,
+            nv = k.nv
         );
-        for t in 0..nt {
-            let _ = writeln!(s, "          tot{t} = fma(wab, dot(COEF[base + {t}u], fac), tot{t});");
+        // 詰めた項 (チャンネル t、成分 jc): tot_t += (wab · fac_jc) · 係数。fac_0 = 1 (F)
+        for (v, quad) in terms.chunks(4).enumerate() {
+            let _ = writeln!(s, "          let c{v} = COEF[base + {v}u];");
+            for (e, &(t, jc)) in quad.iter().enumerate() {
+                if t >= 0 {
+                    let _ = writeln!(s, "          tot{t} = fma(wf[{jc}], c{v}[{e}], tot{t});");
+                }
+            }
         }
         let _ = writeln!(s, "        }}\n      }}\n    }}");
     }
