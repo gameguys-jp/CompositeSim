@@ -126,13 +126,18 @@ pub unsafe extern "C" fn csrt_linear_run(dir: *const c_char, name: *const c_char
 
 /// Ref-1 の生成側を frames フレーム流す (試験用)。output は frames·n (各フレームのコンポジット電圧)。
 /// info に JSON ({"gpu", "times": 最後のフレームの起動ごとの時間, "wall_us": 2 フレーム目以降の 1 フレームの壁時計の時間}) を書く。
-fn ref1_run(dir: &str, backend: &str, checked: bool, frames: usize, output: &mut [f32]) -> Res<String> {
+fn ref1_run(dir: &str, backend: &str, checked: bool, frames: usize, pix: Option<&[u8]>, output: &mut [f32]) -> Res<String> {
     let gpu = Gpu::new(backend, checked)?;
     let bd = Bundle::load(Path::new(dir))?;
     let r = ref1::Ref1::load(&gpu, &bd)?;
     let n = r.n as usize;
     if output.len() != frames * n {
         return Err("出力の大きさが違います".into());
+    }
+    let (pw, ph, _) = r.pixel_size();
+    let fsz = (pw * ph * 4) as usize;
+    if pix.is_some_and(|p| p.len() != frames * fsz) {
+        return Err("画素の大きさが違います".into());
     }
     let mut pipes = Pipelines::default();
     let mut p_first = r.program(&gpu, &mut pipes, true)?;
@@ -144,6 +149,9 @@ fn ref1_run(dir: &str, backend: &str, checked: bool, frames: usize, output: &mut
     let mut wall = Vec::new();
     for f in 0..frames {
         let prog = if f == 0 { &p_first } else { &p_next };
+        if let Some(p) = pix {
+            r.set_pixels(&gpu, &p[f * fsz..(f + 1) * fsz], ref1::PIX_RGBA8, pw, ph, 4 * pw as usize)?;
+        }
         let t0 = std::time::Instant::now();
         match (&prof, f + 1 == frames && f > 0) {
             (Some(pr), true) => times = pr.run(&gpu, prog)?,
@@ -159,16 +167,18 @@ fn ref1_run(dir: &str, backend: &str, checked: bool, frames: usize, output: &mut
         output[f * n..(f + 1) * n].copy_from_slice(&y);
     }
     let w = if wall.is_empty() { 0.0 } else { wall.iter().cloned().fold(f64::INFINITY, f64::min) };
-    Ok(format!("{{\"gpu\": \"{}\", \"times\": {}, \"wall_us\": {w:.1}}}", gpu.info.replace('"', "'"), json_times(&times)))
+    Ok(format!("{{\"gpu\": \"{}\", \"times\": {}, \"wall_us\": {w:.1}, \"fused\": {}}}", gpu.info.replace('"', "'"),
+               json_times(&times), r.fused))
 }
 
 /// # Safety
 /// ポインタは Python 側が確保した十分な大きさの配列。
 #[no_mangle]
-pub unsafe extern "C" fn csrt_ref1_run(dir: *const c_char, backend: *const c_char, checked: i32, frames: usize, output: *mut f32,
-                                       n_out: usize, info: *mut c_char, info_len: usize) -> i32 {
+pub unsafe extern "C" fn csrt_ref1_run(dir: *const c_char, backend: *const c_char, checked: i32, frames: usize, pix: *const u8,
+                                       pix_len: usize, output: *mut f32, n_out: usize, info: *mut c_char, info_len: usize) -> i32 {
     let out = std::slice::from_raw_parts_mut(output, n_out);
-    match guard(|| ref1_run(&cstr(dir), &cstr(backend), checked != 0, frames, out)) {
+    let pix = (!pix.is_null()).then(|| std::slice::from_raw_parts(pix, pix_len));
+    match guard(|| ref1_run(&cstr(dir), &cstr(backend), checked != 0, frames, pix, out)) {
         Ok(s) => {
             put(info, info_len, &s);
             0

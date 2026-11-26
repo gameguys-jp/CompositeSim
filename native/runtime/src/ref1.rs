@@ -9,6 +9,7 @@
 //! 4. 線形ブロック b (ce → yB)。
 //! 5. 固定点 (passes 回): OUT の F 群のカーネル (入力の和 yA + yB + qN を中で作る) → N → 線形ブロック n → qN。
 //!    1 回目の qN はフレームの先頭の状態からの一定値 (qconst)。線形ブロック n の状態は最後の回だけ進める。
+//!    n が漸化式のブロックでチャンク = 区間なら、n を F 群のカーネルに融合する (N と qN の行を読み書きしない。`out_src`)。
 //! 6. 履歴 (ビット、yA、kw、入力の和の最後の warm 行、N の最後の値) を次のフレームへ。
 //!
 //! 出力 y はサンプル [K − 2, K + n − 2) のコンポジット電圧 [V]。
@@ -17,7 +18,7 @@ use std::fmt::Write as _;
 
 use crate::bundle::Bundle;
 use crate::gpu::{Gpu, Pipelines, Program, Res};
-use crate::linear::{copy_within, LinearBlock};
+use crate::linear::{copy_within, LinearBlock, RecFuse};
 
 /// f32 の値を WGSL の定数に (最短で元に戻る表記)。
 pub fn lit(v: f32) -> String {
@@ -121,6 +122,8 @@ pub struct Ref1 {
     src_mod: String,
     src_out: [String; 4],
     pub out_wg: u32,
+    /// 線形ブロック n を F 群のカーネルに融合したか
+    pub fused: bool,
 }
 
 impl Ref1 {
@@ -181,16 +184,20 @@ impl Ref1 {
         gpu.write(&ya, 0, &f("ya_hist")?);
         let nl = gpu.upload("nl", &f("N0")?);
         let src_mod = mod_src(&k, bd)?;
+        // 線形ブロック n の融合: 漸化式のブロックで、チャンクが区間と同じ (行 0 から)、入力は遅れのない N、直達項は 0
+        let rf = if nb.l == k.seg && nb.s == k.n / k.seg && nb.h == 0 { nb.rec_fuse(4) } else { None };
+        let fz = rf.as_ref().map(|r| (r, nb.c));
         let mut src_out: [String; 4] = Default::default();
         let env = |nm: &str, d: u32| std::env::var(nm).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
         // 区間 35 で W 16・B 8 が最も速い (RTX 3090 Ti、2 回で 256 → 187 µs)。共有メモリは 52 B × W × (B | 1)
         let out_wg = env("CSRT_OUT_WG", 16);
         let out_blk = env("CSRT_OUT_B", 8);
-        if out_wg == 0 || out_blk == 0 || 52 * out_wg * (out_blk | 1) > OUT_SHARED_MAX {
+        let slot_b = if fz.is_some() { 36 } else { 52 };
+        if out_wg == 0 || out_blk == 0 || slot_b * out_wg * (out_blk | 1) > OUT_SHARED_MAX {
             return Err("ref1: 出力段のワークグループのメモリが 16 KB を超えます (CSRT_OUT_WG・CSRT_OUT_B)".into());
         }
         for (i, sv) in src_out.iter_mut().enumerate() {
-            *sv = out_src(&k, bd, i & 1 == 1, i & 2 == 2, out_wg, out_blk)?;
+            *sv = out_src(&k, bd, i & 1 == 1, i & 2 == 2, out_wg, out_blk, fz)?;
         }
         Ok(Ref1 {
             n: k.n,
@@ -211,7 +218,7 @@ impl Ref1 {
             ce: gpu.storage("ce", 4 * k.r as u64 * n),
             kw: gpu.storage("kw", 16 * (k.warm as u64 + n)),
             yb: gpu.storage("yb", 12 * n),
-            qn: gpu.storage("qn", 12 * n),
+            qn: gpu.storage("qn", if fz.is_some() { 16 } else { 12 * n }),
             qc: gpu.storage("qc", 16),
             qh: gpu.storage("qh", 12 * k.warm as u64),
             qt: gpu.storage("qt", 12 * k.warm as u64),
@@ -220,10 +227,12 @@ impl Ref1 {
             gz: gpu.upload("gz", &f("Gz")?),
             gn: gpu.upload("gn", &f("Gn")?),
             y: gpu.storage("y", 4 * n),
-            nout: gpu.storage("nout", 16 * n),
+            // 融合: チャンクの終端の値 (S × c) と最後の行の N (4)
+            nout: gpu.storage("nout", if fz.is_some() { 4 * ((k.n / k.seg * nb.c) as u64 + 4) } else { 16 * n }),
             src_mod,
             src_out,
             out_wg,
+            fused: fz.is_some(),
             a,
             b,
             nb,
@@ -251,20 +260,32 @@ impl Ref1 {
         prog.dispatch(gpu, "ref1.qconst", &p, &[&self.nb.z0, &self.gz, &self.gn, &self.nl, &self.qc], [1, 1, 1]);
         let nseg = n / k.seg;
         for it in 0..k.passes {
-            let idx = (first as usize) | (((it > 0) as usize) << 1);
-            let p = pipes.get(gpu, "ref1.out", &self.src_out[idx])?;
-            let q = if it > 0 { &self.qn } else { &self.qc };
+            let later = it > 0;
+            let p = pipes.get(gpu, "ref1.out", &self.src_out[(first as usize) | ((later as usize) << 1)])?;
+            // qN: 1 回目は一定 (qconst)。2 回目からは行ごと (融合ならチャンクの先頭の状態 w)
+            let q = match (later, self.fused) {
+                (false, _) => &self.qc,
+                (true, false) => &self.qn,
+                (true, true) => &self.nb.w,
+            };
+            let pc = if self.fused { self.nb.pc() } else { &self.qc };
             prog.dispatch(gpu, "ref1.out", &p,
-                          &[&self.kw, &self.ya, &self.yb, q, &self.qh, &self.tab, &self.nl, &self.y, &self.nout, &self.qt],
+                          &[&self.kw, &self.ya, &self.yb, q, &self.qh, &self.tab, &self.nl, &self.y, &self.nout, &self.qt, pc],
                           [nseg.div_ceil(self.out_wg), 1, 1]);
-            prog.append(self.nb.program_opt(gpu, pipes, &self.nout, 0, &self.qn, 0, None, it + 1 == k.passes)?);
+            let last = it + 1 == k.passes;
+            if self.fused {
+                prog.append(self.nb.program_scan(gpu, pipes, &self.nout, last)?);
+            } else {
+                prog.append(self.nb.program_opt(gpu, pipes, &self.nout, 0, &self.qn, 0, None, last)?);
+            }
         }
         // 6. 履歴
         copy_within(&mut prog, &self.bits, n, 0, k.hb)?;
         copy_within(&mut prog, &self.ya, 5 * n, 0, 5 * k.hy)?;
         copy_within(&mut prog, &self.kw, 4 * n, 0, 4 * k.warm)?;
         prog.defer(&self.qt, 0, &self.qh, 0, 3 * k.warm);
-        prog.defer(&self.nout, 4 * (n - 1), &self.nl, 0, 4);
+        let nl_off = if self.fused { nseg * self.nb.c } else { 4 * (n - 1) };
+        prog.defer(&self.nout, nl_off, &self.nl, 0, 4);
         Ok(prog)
     }
 
@@ -509,13 +530,19 @@ fn main(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) wid
 const OUT_SHARED_MAX: u32 = 16384;
 
 /// OUT の F 群 (区間ごとのウォームアップつきの漸化式、R3 の表)。入力の和 q = yA (2 サンプル遅れ) + yB + qN を中で作る。
-/// first: 最初のフレーム (前のフレームの行は先頭の行で代える)。later: 2 回目以降 (qN は行ごと。1 回目は一定の QC)。
+/// first: 最初のフレーム (前のフレームの行は先頭の行で代える)。later: 2 回目以降 (1 回目の qN は一定の QC)。
 ///
 /// 1 スレッド = 1 区間で、スレッドごとに SEG 行離れた行を順に読み書きする。そのままでは 1 回の読み出しが W 本の行に散らばり、
 /// キャッシュの行を使い切れない (表を引かなくても 2 回で 218 µs かかっていた)。そこで、ワークグループの W 区間の次の B 行ぶんの
 /// 入力 (q と kw) をまとめてワークグループのメモリに読み、出力 (y と N) もワークグループのメモリにためてからまとめて書く
 /// (隣のスレッドが同じ区間の続きの行を読み書きする)。共有メモリの 1 区間の行は B を奇数にした間隔で並べる (バンクに重ならない)。
-fn out_src(k: &Consts, bd: &Bundle, first: bool, later: bool, wg: u32, blk: u32) -> Res<String> {
+///
+/// fz: 線形ブロック n を融合する (漸化式のブロックで、チャンク = 区間のとき。`LinearBlock::rec_fuse`)。
+/// - N の行も qN の行も読み書きしない。区間 (= n のチャンク) の中で n の漸化式をゼロ状態から自分の N で回し、
+///   終端の値 b = x_end · X0 を NX[区間 · NC + 列] に書く (`LinearBlock::program_scan` がチャンクの先頭の状態 w にする)。
+/// - 2 回目からの qN は w[区間] · Pc[j] + C x_j (j は区間の中の行。ウォームアップの行は区間の先頭の値)。
+/// - 最後の行の N (次のフレームの nk の初期値) は NX[NSEG · NC ..] に書く。
+fn out_src(k: &Consts, bd: &Bundle, first: bool, later: bool, wg: u32, blk: u32, fz: Option<(&RecFuse, u32)>) -> Res<String> {
     let nf = k.nf as usize;
     let g = |nm: &str| bd.f32(&format!("ref1.{nm}"));
     let (ad, bn0, bn1, cv, dvn0, cy, dyn0, dyn1, xf0) =
@@ -527,6 +554,8 @@ fn out_src(k: &Consts, bd: &Bundle, first: bool, later: bool, wg: u32, blk: u32)
     let accv = comps("acc", 4);
     let t_len = k.warm + k.seg;
     let bp = blk | 1; // 共有メモリの 1 区間の間隔 (奇数)
+    let fused = fz.is_some();
+    let nc = fz.map(|f| f.1).unwrap_or(0);
     let mut s = String::new();
     let _ = write!(
         s,
@@ -538,8 +567,9 @@ fn out_src(k: &Consts, bd: &Bundle, first: bool, later: bool, wg: u32, blk: u32)
 @group(0) @binding(5) var<storage, read> TAB: array<vec4<f32>>;
 @group(0) @binding(6) var<storage, read> NL: array<f32>;
 @group(0) @binding(7) var<storage, read_write> Y: array<f32>;
-@group(0) @binding(8) var<storage, read_write> NOUT: array<vec4<f32>>;
+@group(0) @binding(8) var<storage, read_write> NOUT: array<{nout_ty}>;
 @group(0) @binding(9) var<storage, read_write> QT: array<f32>;
+@group(0) @binding(10) var<storage, read> PC: array<f32>;
 const N: i32 = {n};
 const WARM: i32 = {warm};
 const SEG: i32 = {seg};
@@ -548,14 +578,14 @@ const HY: u32 = {hy}u;
 const N0S: i32 = {n0};
 const N1S: i32 = {n1};
 const NSEG: u32 = {nseg}u;
+const NC: u32 = {nc}u;
 const W: u32 = {wg}u;
 const B: u32 = {blk}u;
 const BP: u32 = {bp}u;
 var<workgroup> QS: array<vec4<f32>, {sz}>;
 var<workgroup> KS: array<vec4<f32>, {sz}>;
 var<workgroup> YS: array<f32, {sz}>;
-var<workgroup> NS: array<vec4<f32>, {sz}>;
-{BSPLINE}
+{ns_decl}{BSPLINE}
 fn q_at(ii: u32) -> vec3<f32> {{
   let ra = (HY + ii - 2u) * 5u;
   let qn = {qn};
@@ -564,6 +594,7 @@ fn q_at(ii: u32) -> vec3<f32> {{
 // 行 i (区間の先頭の前のウォームアップは負になりうる) の入力を共有メモリの slot に
 fn fetch(i: i32, slot: u32) {{
 "#,
+        nout_ty = if fused { "f32" } else { "vec4<f32>" },
         n = k.n,
         warm = k.warm,
         seg = k.seg,
@@ -572,7 +603,14 @@ fn fetch(i: i32, slot: u32) {{
         n1 = k.n1,
         nseg = k.n / k.seg,
         sz = wg * bp,
-        qn = if later { "vec3<f32>(QN[ii * 3u], QN[ii * 3u + 1u], QN[ii * 3u + 2u])" } else { "vec3<f32>(QN[0], QN[1], QN[2])" },
+        ns_decl = if fused { String::new() } else { format!("var<workgroup> NS: array<vec4<f32>, {}>;\n", wg * bp) },
+        qn = if fused {
+            "vec3<f32>(0.0)"
+        } else if later {
+            "vec3<f32>(QN[ii * 3u], QN[ii * 3u + 1u], QN[ii * 3u + 2u])"
+        } else {
+            "vec3<f32>(QN[0], QN[1], QN[2])"
+        },
     );
     if first {
         // 前のフレームの行は使わない (先頭の行で代える)
@@ -589,6 +627,7 @@ fn fetch(i: i32, slot: u32) {{
 @compute @workgroup_size({wg})
 fn main(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) wid: vec3<u32>) {{
   _ = &QH;
+  _ = &PC;
   let l = lid.x;
   let sg0 = wid.x * W;
   let sg = sg0 + l;
@@ -598,11 +637,32 @@ fn main(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) wid
     for (r, v) in xf0.iter().enumerate().take(nf) {
         let _ = writeln!(s, "  var x{r} = {};", lit(*v));
     }
+    let _ = writeln!(s, "  var nk = vec4<f32>(NL[0], NL[1], NL[2], NL[3]);\n  var np = nk;");
+    // 融合: n の漸化式の状態 (区間の先頭でゼロ)、区間の先頭の状態 w、ウォームアップの行の qN
+    let (d, zv) = match fz {
+        Some((rf, _)) => (rf.d, names("z", rf.d)),
+        None => (0, Vec::new()),
+    };
+    if fused {
+        for zi in &zv {
+            let _ = writeln!(s, "  var {zi} = 0.0;");
+        }
+        let _ = writeln!(s, "  var nlast = nk;");
+        if later {
+            let _ = writeln!(s, "  let sgc = min(sg, NSEG - 1u);");
+            let mut qw = Vec::new();
+            for col in 0..nc as usize {
+                let _ = writeln!(s, "  let w{col} = QN[sgc * NC + {col}u];");
+                qw.push(format!("w{col} * vec3<f32>(PC[{o}u], PC[{o1}u], PC[{o2}u])", o = col * 3 * k.seg as usize, o1 = col * 3 * k.seg as usize + 1, o2 = col * 3 * k.seg as usize + 2));
+            }
+            let _ = writeln!(s, "  let qw = {};", qw.join(" + "));
+        } else {
+            let _ = writeln!(s, "  let qc = vec3<f32>(QN[0], QN[1], QN[2]);");
+        }
+    }
     let _ = writeln!(
         s,
-        r#"  var nk = vec4<f32>(NL[0], NL[1], NL[2], NL[3]);
-  var np = nk;
-  for (var it0 = 0; it0 < T; it0 = it0 + i32(B)) {{
+        r#"  for (var it0 = 0; it0 < T; it0 = it0 + i32(B)) {{
     // W 区間 × B 行の入力をまとめて読む: m = l + W j → 区間 m / B の B 行の m % B 番目 (隣のスレッドは続きの行)
     for (var j = 0u; j < B; j = j + 1u) {{
       let m = l + W * j;
@@ -620,12 +680,40 @@ fn main(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) wid
         break;
       }}
       let slot = l * BP + jj;
-      let q = QS[slot].xyz;
       let kw = KS[slot];
-      let i = base + it;
-      if (it >= WARM) {{
-        YS[slot] = {cy} + q.z + {yop} + ({dn1}) + ({dn0});
-        NS[slot] = nk;
+      let i = base + it;"#
+    );
+    if let Some((rf, _)) = fz {
+        // qN を足す (前のフレームの履歴の行は足してある)
+        let _ = writeln!(s, "      var qn = vec3<f32>(0.0);");
+        let cond = if first { "true" } else { "i >= 0" };
+        let _ = writeln!(s, "      if ({cond}) {{");
+        if later {
+            let mut terms = Vec::new();
+            for col in 0..nc as usize {
+                let o = col * 3 * k.seg as usize;
+                terms.push(format!("w{col} * vec3<f32>(PC[{o}u + jr * 3u], PC[{o}u + jr * 3u + 1u], PC[{o}u + jr * 3u + 2u])"));
+            }
+            let cz: Vec<String> = (0..3).map(|q| dot(&rf.cm[q * d..(q + 1) * d], &zv)).collect();
+            let _ = writeln!(
+                s,
+                "        if (it >= WARM) {{\n          let jr = u32(it - WARM);\n          qn = {} + vec3<f32>({}, {}, {});\n        }} else {{\n          qn = qw;\n        }}",
+                terms.join(" + "),
+                cz[0],
+                cz[1],
+                cz[2]
+            );
+        } else {
+            let _ = writeln!(s, "        qn = qc;");
+        }
+        let _ = writeln!(s, "      }}\n      let q = QS[slot].xyz + qn;");
+    } else {
+        let _ = writeln!(s, "      let q = QS[slot].xyz;");
+    }
+    let _ = writeln!(
+        s,
+        r#"      if (it >= WARM) {{
+        YS[slot] = {cy} + q.z + {yop} + ({dn1}) + ({dn0});{ns}
         if (valid && i >= N - WARM) {{
           let h = u32(i - (N - WARM));
           QT[h * 3u] = q.x;
@@ -636,7 +724,8 @@ fn main(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) wid
         cy = dot(&cy, &xv),
         yop = lit(k.y_op),
         dn1 = dot(&dyn1, &nkv),
-        dn0 = dot(&dyn0, &npv)
+        dn0 = dot(&dyn0, &npv),
+        ns = if fused { "" } else { "\n        NS[slot] = nk;" }
     );
     for r in 0..nf {
         let _ = writeln!(
@@ -680,6 +769,17 @@ fn main(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) wid
     for r in 0..nf {
         let _ = writeln!(s, "      x{r} = xt{r} + {};", dot(&bn1[r * 4..(r + 1) * 4], &accv));
     }
+    if let Some((rf, _)) = fz {
+        // n の漸化式 (この行の N = nk で 1 歩)
+        let _ = writeln!(s, "      if (it >= WARM) {{");
+        for i in 0..d {
+            let _ = writeln!(s, "        let zn{i} = {} + {};", dot(&rf.a[i * d..(i + 1) * d], &zv), dot(&rf.b[i * 4..(i + 1) * 4], &nkv));
+        }
+        for i in 0..d {
+            let _ = writeln!(s, "        z{i} = zn{i};");
+        }
+        let _ = writeln!(s, "        if (it == T - 1) {{\n          nlast = nk;\n        }}\n      }}");
+    }
     let _ = writeln!(
         s,
         r#"      np = nk;
@@ -694,12 +794,24 @@ fn main(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) wid
       let it = it0 + i32(jj);
       if (sg0 + t < NSEG && it < T && it >= WARM) {{
         let row = u32(i32(sg0 + t) * SEG - WARM + it);
-        Y[row] = YS[t * BP + jj];
-        NOUT[row] = NS[t * BP + jj];
+        Y[row] = YS[t * BP + jj];{nw}
       }}
     }}
-  }}
-}}"#
+  }}"#,
+        nw = if fused { "" } else { "\n        NOUT[row] = NS[t * BP + jj];" }
     );
+    if let Some((rf, _)) = fz {
+        // 区間 (= n のチャンク) の終端の値と、最後の行の N
+        let _ = writeln!(s, "  if (valid) {{");
+        for col in 0..nc as usize {
+            let x0c: Vec<f32> = (0..d).map(|i| rf.x0[i * nc as usize + col]).collect();
+            let _ = writeln!(s, "    NOUT[sg * NC + {col}u] = {};", dot(&x0c, &zv));
+        }
+        let _ = writeln!(
+            s,
+            "    if (sg == NSEG - 1u) {{\n      NOUT[NSEG * NC] = nlast.x;\n      NOUT[NSEG * NC + 1u] = nlast.y;\n      NOUT[NSEG * NC + 2u] = nlast.z;\n      NOUT[NSEG * NC + 3u] = nlast.w;\n    }}\n  }}"
+        );
+    }
+    let _ = writeln!(s, "}}");
     Ok(s)
 }

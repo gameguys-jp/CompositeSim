@@ -245,6 +245,30 @@ def test_ref1_reduced_matches_cuda(ref1_bundle, ref1_reduced):
     assert np.abs(y - yc).max() / np.ptp(y_ref) < 3e-6
 
 
+def test_ref1_fused_scene_cut(ref1_bundle, ref1_reduced, tmp_path):
+    """縮めた Ref-1 (線形ブロック n を出力段の F 群のカーネルに融合、固定点 2 回) を、場面の切り替わり
+    (カラーバー → 白 → 黒 → カラーバー。固定点の 1 回目の誤差が最も大きい) で、融合しない固定点 4 回と比べる。
+    画素はフレームごとに渡す (`set_pixels`)。"""
+    from compositesim.patterns import color_bars
+    from compositesim.runtime.export import export_ref1
+    from compositesim.runtime.ref1_gpu import Ref1Gpu
+
+    model, codes, n, start = ref1_bundle[:4]
+    path, _, tol = ref1_reduced
+    ref = tmp_path / "ref"
+    export_ref1(Ref1Gpu(model, n, codes, start=start, passes=4, device="cpu"), ref, reduce=tol, chunks={"n": 70})
+    H, W = model.gen.timing.height, model.gen.cfg.width_px
+    frames = [color_bars(W, H, 0.75)] * 2 + [np.ones((H, W, 3)), np.zeros((H, W, 3)), color_bars(W, H, 0.75)]
+    pix = np.zeros((len(frames), H, W, 4), np.uint8)
+    pix[..., :3] = np.round(np.stack(frames) * 255)
+    pix[..., 3] = 255
+    y, info = native_rt.ref1_run(path, len(frames), n, pixels=pix)
+    yr, info_r = native_rt.ref1_run(ref, len(frames), n, pixels=pix)
+    assert info["fused"] and not info_r["fused"]
+    assert np.ptp(yr[2]) > 0.9 and np.abs(yr[2] - yr[3]).max() > 0.5  # 絵が本当に切り替わっている
+    assert np.abs(y - yr).max() / np.ptp(yr) < 2e-6
+
+
 # ---- 受像機・伝送路・鎖 ----
 
 

@@ -85,6 +85,8 @@ def load() -> ctypes.CDLL:
         c_size,
         ctypes.c_void_p,
         c_size,
+        ctypes.c_void_p,
+        c_size,
         ctypes.c_char_p,
         c_size,
     ]
@@ -153,16 +155,25 @@ def linear_run(
     return out, _check(rc, info)
 
 
-def ref1_run(bundle: Path, frames: int, n: int, backend: str = "", checked: bool = False) -> tuple[np.ndarray, dict]:
-    """Ref-1 の生成側 (`export.export_ref1` のバンドル) を frames フレーム流す。返り値 (frames, n) [V]。"""
+def ref1_run(bundle: Path, frames: int, n: int, backend: str = "", checked: bool = False,
+             pixels: np.ndarray | None = None) -> tuple[np.ndarray, dict]:  # fmt: skip
+    """Ref-1 の生成側 (`export.export_ref1` のバンドル) を frames フレーム流す。返り値 (frames, n) [V]。
+
+    pixels: フレームごとの画素 (frames, 行, 横, 4) の RGBA8。なければバンドルの画素のまま。
+    """
     lib = load()
     out = np.zeros((frames, n), dtype=np.float32)
     info = _info()
+    pix = None if pixels is None else np.ascontiguousarray(pixels, dtype=np.uint8)
+    if pix is not None and (pix.ndim != 4 or len(pix) != frames or pix.shape[-1] != 4):
+        raise ValueError("pixels は (frames, 行, 横, 4) の RGBA8")
     rc = lib.csrt_ref1_run(
         str(bundle).encode(),
         backend.encode(),
         int(checked),
         frames,
+        None if pix is None else pix.ctypes.data,
+        0 if pix is None else pix.size,
         out.ctypes.data,
         out.size,
         info,

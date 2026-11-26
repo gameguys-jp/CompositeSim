@@ -416,7 +416,60 @@ pub struct RecCoef {
     x0: Vec<f32>,
 }
 
+/// 漸化式のブロックを外のカーネルに融合するための係数 (`ref1` の出力段の F 群に線形ブロック n を入れる)。
+/// 入力はすべて遅れなしで信号の番号 < n_in、直達項は 0 のときだけ作る。
+/// a: d×d、b: d×n_in (信号ごと)、cm: p×d (出力 = cm · x)、x0: d×c (チャンクの終端の状態 → 列の座標)。
+pub struct RecFuse {
+    pub d: usize,
+    pub a: Vec<f32>,
+    pub b: Vec<f32>,
+    pub cm: Vec<f32>,
+    pub x0: Vec<f32>,
+}
+
 impl LinearBlock {
+    /// 融合用の係数 (`RecFuse`)。漸化式のブロックでなければ、または条件に合わなければ None。
+    pub fn rec_fuse(&self, n_in: usize) -> Option<RecFuse> {
+        let rc = self.rec.as_ref()?;
+        if self.bits || rc.dm.iter().any(|&v| v != 0.0) || rc.taps.chunks(2).any(|t| t[1] != 0 || t[0] as usize >= n_in) {
+            return None;
+        }
+        let mut b = vec![0f32; rc.d * n_in];
+        for q in 0..rc.m {
+            let sig = rc.taps[2 * q] as usize;
+            for i in 0..rc.d {
+                b[i * n_in + sig] += rc.b[i * rc.m + q];
+            }
+        }
+        Some(RecFuse { d: rc.d, a: rc.a.clone(), b, cm: rc.cm.clone(), x0: rc.x0.clone() })
+    }
+
+    /// 自由応答の表 Pc (列 col、チャンクの中の行 j、出力 q → PC[col · L · p + j · p + q]。float64 で作って丸めたもの)。
+    pub fn pc(&self) -> &wgpu::Buffer {
+        &self.tp
+    }
+
+    /// 融合したカーネルが書いたチャンクの終端の値 b[s] = x_end · X0 (S × c、ゼロ状態から L サンプル回した状態) から、
+    /// 局所のスキャン (rec_k の後半と同じ)、繰り上がりと修正 (scan_fix) をして、チャンクの先頭の状態 w[s] (`w`) を作る。
+    /// commit なら次のフレームの z0 = w[S] · MM も書く (rec_free の z0 と同じ)。
+    pub fn program_scan(&self, gpu: &Gpu, pipes: &mut Pipelines, bs: &wgpu::Buffer, commit: bool) -> Res<Program> {
+        if self.rec.is_none() {
+            return Err(format!("{}: 融合は漸化式のブロックだけ", self.name));
+        }
+        let nm = &self.name;
+        let mut prog = Program::default();
+        let p1 = pipes.get(gpu, &format!("{nm}.tile_scan"), &tile_scan_src(self))?;
+        prog.dispatch(gpu, &format!("{nm}.tile_scan"), &p1, &[bs, &self.w, &self.e, &self.units, &self.mu], [self.t, 1, 1]);
+        let pf = pipes.get(gpu, "scan_fix", &scan_fix_src(self.s, self.c, self.r, self.t, self.n_scan, self.n_units))?;
+        prog.dispatch(gpu, &format!("{nm}.scan_fix"), &pf, &[&self.w, &self.e, &self.z0, &self.units, &self.mu, &self.mur],
+                      [self.t, 1, 1]);
+        if commit {
+            let pc = pipes.get(gpu, &format!("{nm}.commit"), &commit_src(self))?;
+            prog.dispatch(gpu, &format!("{nm}.commit"), &pc, &[&self.w, &self.mm, &self.z0], [1, 1, 1]);
+        }
+        Ok(prog)
+    }
+
     pub fn load(gpu: &Gpu, bd: &Bundle, name: &str) -> Res<LinearBlock> {
         let k = |s: &str| format!("{name}.{s}");
         let (l, s, n_sig, h, p, c, r) = (
@@ -750,6 +803,45 @@ fn lin(terms: &[(f32, String)]) -> String {
     e
 }
 
+/// 局所のスキャン (rec_k と tile_scan の後半): ワークグループの 64 チャンクの終端の値 Bw を、走査の単位ごとに順に足し込み、
+/// w[s + 1] と タイルの終端 E を書く。
+const TILE_SCAN_EPI: &str = r#"  workgroupBarrier();
+  let tile = wid.x;
+  for (var u = t; u < NU; u = u + 64u) {
+    let col = U[u * 3u];
+    let r0 = tile * 64u;
+    if (U[u * 3u + 1u] == 0u) {
+      let mu = MU[C + col];
+      var v = 0.0;
+      for (var j = 0u; j < 64u; j = j + 1u) {
+        let sj = r0 + j;
+        if (sj >= S) { break; }
+        v = fma(mu, v, Bw[j * CS + col]);
+        Wt[(sj + 1u) * C + col] = v;
+      }
+      E[tile * C + col] = v;
+    } else {
+      let mr = MU[C + col];
+      let mi = MU[C + col + 1u];
+      var vr = 0.0;
+      var vi = 0.0;
+      for (var j = 0u; j < 64u; j = j + 1u) {
+        let sj = r0 + j;
+        if (sj >= S) { break; }
+        let nr = fma(mr, vr, fma(-mi, vi, Bw[j * CS + col]));
+        let ni = fma(mr, vi, fma(mi, vr, Bw[j * CS + col + 1u]));
+        vr = nr;
+        vi = ni;
+        Wt[(sj + 1u) * C + col] = vr;
+        Wt[(sj + 1u) * C + col + 1u] = vi;
+      }
+      E[tile * C + col] = vr;
+      E[tile * C + col + 1u] = vi;
+    }
+  }
+}
+"#;
+
 /// 漸化式の 1 回目: 1 スレッド = 1 チャンク、1 ワークグループ = 1 タイル (64 チャンク)。
 /// ゼロ状態から L サンプル回し、強制応答 C x + D v (+ OFF) を出力に書く。終端の状態 x から b = x X0 を作り、
 /// 走査の列はワークグループのメモリで局所のスキャンをして w と E に (行列積の後処理と同じ値)、写す列は w[s + h] に書く。
@@ -890,46 +982,71 @@ fn rec_k_src(lb: &LinearBlock, rc: &RecCoef, row0: u32, c_base: u32, off: bool) 
             );
         }
     }
-    s.push_str(
-        r#"  }
-  workgroupBarrier();
-  let tile = wid.x;
-  for (var u = t; u < NU; u = u + 64u) {
-    let col = U[u * 3u];
-    let r0 = tile * 64u;
-    if (U[u * 3u + 1u] == 0u) {
-      let mu = MU[C + col];
-      var v = 0.0;
-      for (var j = 0u; j < 64u; j = j + 1u) {
-        let sj = r0 + j;
-        if (sj >= S) { break; }
-        v = fma(mu, v, Bw[j * CS + col]);
-        Wt[(sj + 1u) * C + col] = v;
-      }
-      E[tile * C + col] = v;
-    } else {
-      let mr = MU[C + col];
-      let mi = MU[C + col + 1u];
-      var vr = 0.0;
-      var vi = 0.0;
-      for (var j = 0u; j < 64u; j = j + 1u) {
-        let sj = r0 + j;
-        if (sj >= S) { break; }
-        let nr = fma(mr, vr, fma(-mi, vi, Bw[j * CS + col]));
-        let ni = fma(mr, vi, fma(mi, vr, Bw[j * CS + col + 1u]));
-        vr = nr;
-        vi = ni;
-        Wt[(sj + 1u) * C + col] = vr;
-        Wt[(sj + 1u) * C + col + 1u] = vi;
-      }
-      E[tile * C + col] = vr;
-      E[tile * C + col + 1u] = vi;
-    }
-  }
-}
-"#,
-    );
+    s.push_str("  }\n");
+    s.push_str(TILE_SCAN_EPI);
     s
+}
+
+/// 融合したときの局所のスキャン: 1 スレッド = 1 チャンク、1 ワークグループ = 1 タイル (64 チャンク)。
+/// 終端の値 b[s] を外のバッファ BS (S × C) から読む (rec_k の後半と同じ)。
+fn tile_scan_src(lb: &LinearBlock) -> String {
+    let (c, cs) = (lb.c, lb.c_scan);
+    let mut s = format!(
+        r#"@group(0) @binding(0) var<storage, read> BS: array<f32>;
+@group(0) @binding(1) var<storage, read_write> Wt: array<f32>;
+@group(0) @binding(2) var<storage, read_write> E: array<f32>;
+@group(0) @binding(3) var<storage, read> U: array<u32>;
+@group(0) @binding(4) var<storage, read> MU: array<f32>;
+const S: u32 = {s}u;
+const C: u32 = {c}u;
+const CS: u32 = {csm}u;
+const NU: u32 = {nu}u;
+var<workgroup> Bw: array<f32, {bw}>;
+@compute @workgroup_size(64)
+fn main(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) wid: vec3<u32>) {{
+  let t = lid.x;
+  let s = wid.x * 64u + t;
+  if (s < S) {{
+    for (var col = 0u; col < C; col = col + 1u) {{
+      let v = BS[s * C + col];
+      if (col < {cs}u) {{
+        Bw[t * CS + col] = v;
+      }} else {{
+        let h = U[(NU + col - {cs}u) * 3u + 2u];
+        if (s + h <= S) {{ Wt[(s + h) * C + col] = v; }}
+      }}
+    }}
+  }}
+"#,
+        s = lb.s,
+        csm = cs.max(1),
+        nu = lb.n_scan,
+        bw = 64 * cs.max(1),
+    );
+    s.push_str(TILE_SCAN_EPI);
+    s
+}
+
+/// 融合したときの次のフレームの z0 = w[S] · MM (rec_free の z0 と同じ)。
+fn commit_src(lb: &LinearBlock) -> String {
+    format!(
+        r#"@group(0) @binding(0) var<storage, read> Wst: array<f32>;
+@group(0) @binding(1) var<storage, read> MM: array<f32>;
+@group(0) @binding(2) var<storage, read_write> Z0: array<f32>;
+const S: u32 = {s}u;
+const C: u32 = {c}u;
+@compute @workgroup_size(64)
+fn main(@builtin(local_invocation_id) lid: vec3<u32>) {{
+  for (var col = lid.x; col < C; col = col + 64u) {{
+    var acc = 0.0;
+    for (var i = 0u; i < C; i = i + 1u) {{ acc = fma(Wst[S * C + i], MM[i * C + col], acc); }}
+    Z0[col] = acc;
+  }}
+}}
+"#,
+        s = lb.s,
+        c = lb.c
+    )
 }
 
 /// 漸化式の 2 回目: 1 スレッド = 1 サンプル。自由応答 w[s] · Pc[:, j·p + q] を出力に足す。

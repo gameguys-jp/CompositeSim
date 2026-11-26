@@ -15,8 +15,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   エミュレータ組み込み API (毎フレームの画素の入力、表示の読み出し、C ヘッダ `native/runtime/include/compositesim_rt.h`) もある。
   低性能なエミュレータ機向けに、画素だけを TCP で送って PC 側で鎖全体を回す「リンク」のモード (`native/link` → `native/tv`) を作った
   (PLAN §4.3 の動作モード)。忠実さを保った縮約 (モード C、`--reduce`) は線形ブロックと変調器の表まで済み
-  (GPU 1.48 → 1.13 ms、`--reduce 3e-6` で 1.07 ms)。出力段の F 群のカーネルの読み書きの並びを直して 1.05 ms (1.00 ms)。
-  次は出力段の固定点の回数を減らすこと、Phase 7 の残り (Ref-2 / Ref-3 など)。
+  (GPU 1.48 → 1.13 ms、`--reduce 3e-6` で 1.07 ms)。出力段の F 群のカーネルの読み書きの並びを直し、縮めた線形ブロック n を
+  F 群のカーネルに融合して 0.95 ms (0.91 ms)。次は Phase 7 の残り (Ref-2 / Ref-3 など)。
 - 決定事項、根拠、ロードマップ、進捗は `docs/PLAN.md` にある。設計判断を変えたときは `docs/PLAN.md` も更新する。
 
 ## コマンド
@@ -216,6 +216,11 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 - 出力段の F 群 (`ref1.out`、1 スレッド = 1 区間) は、ワークグループの区間の次の B 行の入出力をワークグループのメモリにまとめて
   読み書きする (スレッドごとに離れた行を読むと遅い)。本番の区間は 35 (`export.NATIVE_OUT_SEG`)、W 16・B 8
   (`CSRT_OUT_WG`・`CSRT_OUT_B`)。ワークグループのメモリは 16 KB 以内 (wgpu の既定の下限)。
+- 線形ブロック n の直達項は、書き出しで F 群の DvN0・DyN1 に畳み込む (n の出力は C x だけ)。n が漸化式のブロックで、チャンクが
+  区間と同じなら (モード C の既定)、n を F 群のカーネルに融合する (`LinearBlock::rec_fuse`・`program_scan`、`Ref1::fused`)。
+  N と qN の行は読み書きせず、F 群が区間の終端の値を書き、2 回目は qN = w[s] · Pc[j] + C x_j をその場で作る。固定点は 2 回のまま
+  (1 回目を前のフレームから予測して 1 回で終える案は、結合コンデンサの過渡と場面の切り替わりで誤差が大きく、使わない。PLAN §9)。
+- 試験用の `native_rt.ref1_run(pixels=…)` で、Ref-1 の生成側にフレームごとの画素 (RGBA8) を渡せる。
 - 検証: `tests/test_native_rt.py` で NumPy 版 (受像機・伝送路) と CUDA 版 (雑音、Ref-1 の鎖) と描いた行で比べる。
   許容は Y 1e-3 IRE、U / V 2e-4 IRE (伝送路は、横の傾きに比例する分を足す)。
 - DX12 は FXC では行列積のシェーダのコンパイルに 14 分以上かかる。既定 (backend "") は Vulkan を先に探す。DX12 で使うなら DXC (`dxcompiler.dll`) にする (未検証)。

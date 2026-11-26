@@ -421,7 +421,13 @@ def export_ref1(g, path: str | Path | None, seg: int | None = None, bw: BundleWr
     else:
         blocks = {"a": (g.sys_a, xA), "b": (g.lti_b.sys, np.zeros(g.lti_b.sys.d)), "n": (g.lti_n.sys, np.asarray(iv["zN"], dtype=float))}
     (sa, xa), (sb, xb), (sn, xn) = blocks["a"], blocks["b"], blocks["n"]
-    ch = {"a": divisor_near(n, REDUCED_CHUNK_A)} if reduce else {}
+    # 線形ブロック n の直達項 (その行の N = 前のサンプルの N に掛かる) は F 群の DvN0・DyN1 に畳み込む (厳密。同じ行の N を使う
+    # ので固定点の 1 回目からこの分は正しい)。n の出力は状態だけ (C x) になり、本番では F 群のカーネルに融合できる
+    Dn = np.asarray(sn.D, dtype=float)  # (3, NN)
+    sn = TapSystem(sn.A, sn.B, sn.C, np.zeros_like(Dn), sn.taps)
+    blocks["n"] = (sn, xn)
+    # 縮めたとき: n は漸化式のブロックになるので、チャンクを F 群の区間にそろえて融合する
+    ch = {"a": divisor_near(n, REDUCED_CHUNK_A), "n": seg} if reduce else {}
     ch.update(chunks or {})
     Lb = {nm: int(ch.get(nm, L)) for nm in ("a", "b", "n")}
     dims = {"a": linear_block(bw, "a", sa, n, Lb["a"], xa, np.full(1, iv["b0"], np.uint32), bits=True, scale=V_LOGIC, max_terms=_terms(Lb["a"]))}
@@ -451,8 +457,8 @@ def export_ref1(g, path: str | Path | None, seg: int | None = None, bw: BundleWr
     bw.array(k("off_a"), g.off_a)
     # ---- 出力段の F 群 ----
     F, oi = g.F, g.oi
-    for nm, M in {"Ad": dk.Ad[np.ix_(F, F)], "BN0": dk.BN0[F], "BN1": dk.BN1[F], "Cv": dk.Cv[:, F], "DvN0": dk.DvN0, "Cy": dk.Cy[oi, F],
-                      "DyN0": dk.DyN0[oi], "DyN1": dk.DyN1[oi], "xF0": iv["xF"], "N0": iv["N0"]}.items():  # fmt: skip
+    for nm, M in {"Ad": dk.Ad[np.ix_(F, F)], "BN0": dk.BN0[F], "BN1": dk.BN1[F], "Cv": dk.Cv[:, F], "DvN0": dk.DvN0 + Dn[:2], "Cy": dk.Cy[oi, F],
+                      "DyN0": dk.DyN0[oi], "DyN1": dk.DyN1[oi] + Dn[2], "xF0": iv["xF"], "N0": iv["N0"]}.items():  # fmt: skip
         bw.array(k(nm), M)
     bw.array(k("tab"), g.tab_coef.double().numpy())  # (n0, n1, 4)
     lo0, inv0, n0s, lo1, inv1, n1s = g.tab_par
