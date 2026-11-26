@@ -16,7 +16,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   低性能なエミュレータ機向けに、画素だけを TCP で送って PC 側で鎖全体を回す「リンク」のモード (`native/link` → `native/tv`) を作った
   (PLAN §4.3 の動作モード)。忠実さを保った縮約 (モード C、`--reduce`) は線形ブロックと変調器の表まで済み
   (GPU 1.48 → 1.13 ms、`--reduce 3e-6` で 1.07 ms)。出力段の F 群のカーネルの読み書きの並びを直し、縮めた線形ブロック n を
-  F 群のカーネルに融合して 0.95 ms (0.91 ms)。次は Phase 7 の残り (Ref-2 / Ref-3 など)。
+  F 群のカーネルに融合して 0.95 ms (0.91 ms)。線形ブロック a の窓を 2 サンプルのスロットにまとめて 0.86 ms (0.84 ms、
+  モード A は 1.22 ms)。次は Phase 7 の残り (Ref-2 / Ref-3 など)。
 - 決定事項、根拠、ロードマップ、進捗は `docs/PLAN.md` にある。設計判断を変えたときは `docs/PLAN.md` も更新する。
 
 ## コマンド
@@ -204,6 +205,9 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   - 送り手の RGBA8 → DAC のコードは、GPU の `ref1.bits` と同じ式 ((v·2top + 255) / 510)。
   - 画素の形式の定数 (`CSRT_PIX_*`) は 2 つのヘッダで共通 (`CSRT_PIX_DEFINED` で 1 回だけ定義する)。
   - 切れ目は映像チップの出力 (画素)。波形を送る形にはしない (帯域と、生成回路の重さがエミュ機に残るため。PLAN §4.3)。
+- 線形ブロック a の入力 (論理出力のビット) は 2 サンプルの組の中で一定なので、チャンク長を偶数 (`export.NATIVE_CHUNK_A` = 20) にして
+  窓の 2 行を 1 つのスロットにまとめる (`linear_block(hold=(P, φ))`、`{blk}.hold_p`・`hold_c0`、`GemmSpec::hold`)。
+  書き出しが `tbits` と `pix` で組を確かめる。
 - 線形ブロックは 2 通り (`export.linear_block` が選ぶ。`linear.rs`):
   - 行列積 (gemm_k → scan_fix → gemm_y): 窓 · Kc、テプリッツ Tw。
   - 漸化式 (rec_k → scan_fix → rec_free): 状態 ≤ `REC_MAX_D` (8) のとき。係数 (rA・rB・rC・rD・rX0) をシェーダに焼き込み、
@@ -222,7 +226,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   (1 回目を前のフレームから予測して 1 回で終える案は、結合コンデンサの過渡と場面の切り替わりで誤差が大きく、使わない。PLAN §9)。
 - 試験用の `native_rt.ref1_run(pixels=…)` で、Ref-1 の生成側にフレームごとの画素 (RGBA8) を渡せる。
 - 検証: `tests/test_native_rt.py` で NumPy 版 (受像機・伝送路) と CUDA 版 (雑音、Ref-1 の鎖) と描いた行で比べる。
-  許容は Y 1e-3 IRE、U / V 2e-4 IRE (伝送路は、横の傾きに比例する分を足す)。
+  許容は Y 1e-3 IRE、U / V 2e-4 IRE (伝送路は、横の傾きに比例する分を足す。縮めた鎖は縮約の上限 × 3 × 受像機の利得 5 を足す)。
 - DX12 は FXC では行列積のシェーダのコンパイルに 14 分以上かかる。既定 (backend "") は Vulkan を先に探す。DX12 で使うなら DXC (`dxcompiler.dll`) にする (未検証)。
 
 ## 最優先の制約

@@ -102,10 +102,13 @@ REC_MAX_D = 8  # 状態がこれ以下のブロックは、チャンクの中を
 
 def linear_block(bw: BundleWriter, name: str, sys: TapSystem, n: int, L: int, x0: np.ndarray, hist: np.ndarray,
                  bits: bool = False, scale: float = 1.0, R: int = 64, max_cond: float = 100.0, max_terms: int = 3,
-                 rec: bool | None = None) -> dict:  # fmt: skip
+                 rec: bool | None = None, hold: tuple[int, int] | None = None) -> dict:  # fmt: skip
     """線形ブロックを書く。x0: 先頭の状態 (実数形)、hist: 前の H サンプルの信号 (H, n_sig) (bits なら u32 の語 (H,))。
 
     bits: 入力は u32 のビット (信号 i = ビット i) で、値は scale 倍 (論理の電圧) として係数に掛けておく。
+    hold: (P, φ) なら、入力はサンプル [P·c + φ, P·c + φ + P) の中で一定 (論理出力がクロックのエッジでだけ変わる)。
+    窓の行をこの組 (スロット) にまとめ、窓 · Tw・窓 · Kc の K を減らす (厳密)。スロット q の先頭の行は
+    max(q·P − c0, 0) (c0 = `{name}.hold_c0`)。チャンク長は P の倍数。
     rec: チャンクの中の応答を、テプリッツの行列積の代わりに漸化式 (ゼロ状態から、係数はシェーダに焼き込む) で求める。
     チャンクの先頭の状態による分 (自由応答) は w · Pc で足す (`native/runtime/src/linear.rs` の rec)。
     None なら状態が REC_MAX_D 以下のとき。返り値は書いた次元 (L, S, n_sig, H, p, c, terms, rec)。
@@ -118,6 +121,21 @@ def linear_block(bw: BundleWriter, name: str, sys: TapSystem, n: int, L: int, x0
     n_sig, H = cm["n_sig"], cm["H"]
     Tw, K, P = cm["Tw"] * scale, cm["K"] * scale, cm["P"]
     S = n // L
+    if hold is not None:
+        Ph, ph = hold
+        if L % Ph:
+            raise ValueError(f"{name}: チャンク長 {L} が一定の区間 {Ph} の倍数ではありません")
+        # 窓の行 w (サンプル s·L − H + w) のスロット: floor((w − H − φ) / P)。s·L は P の倍数なのでチャンクによらない
+        key = (np.arange(L + H) - H - ph) // Ph
+        nq = key[-1] - key[0] + 1
+        c0 = -(Ph * key[0] + H + ph)  # スロット q の先頭の行 = max(q·P − c0, 0)
+        first = np.maximum(np.arange(nq) * Ph - c0, 0)
+        if not np.array_equal(first, [np.nonzero(key == key[0] + q)[0][0] for q in range(nq)]):
+            raise AssertionError("スロットの先頭の行")
+        G = np.zeros((nq, L + H))
+        G[key - key[0], np.arange(L + H)] = 1.0
+        Tw = np.einsum("qw,wsk->qsk", G, Tw.reshape(L + H, n_sig, -1)).reshape(nq * n_sig, -1)
+        K = np.einsum("qw,wsk->qsk", G, K.reshape(L + H, n_sig, -1)).reshape(nq * n_sig, -1)
     terms = 0
     Kc, Pc, X0, Xe, mu, units = [], [], [], [], [], []
     col = 0
@@ -186,6 +204,9 @@ def linear_block(bw: BundleWriter, name: str, sys: TapSystem, n: int, L: int, x0
         bw.array(k("hist"), np.asarray(hist).reshape(H), "u32")
     else:
         bw.array(k("hist"), np.asarray(hist, dtype=float).reshape(H, n_sig))
+    if hold is not None:
+        bw.scalar(k("hold_p"), Ph)
+        bw.scalar(k("hold_c0"), int(c0))
     for nm, v in {
         "L": L,
         "S": S,
@@ -210,19 +231,22 @@ def linear_block(bw: BundleWriter, name: str, sys: TapSystem, n: int, L: int, x0
         bw.array(k("rD"), np.asarray(sys.D, dtype=float) * scale)
         bw.array(k("rtaps"), np.array(sys.taps, dtype=np.int64).reshape(-1, 2), "u32")
         bw.array(k("rX0"), X0m)
-    out = {"L": L, "S": S, "n_sig": n_sig, "H": H, "p": p, "c": c, "terms": terms, "rec": int(rec)}
+    out = {"L": L, "S": S, "n_sig": n_sig, "H": H, "p": p, "c": c, "terms": terms, "rec": int(rec),
+           "slots": Tw.shape[0] // n_sig}
     if c:
         out.update(X0=X0m, Xe=Xem)  # 実の状態 x ↔ 列の座標 z: z = x X0、x = z Xe
     return out
 
 
-REDUCED_CHUNK_A = 20  # モード C の線形ブロック a のチャンク長の目安 (RTX 3090 Ti で 35 より 12 % 速い)
+NATIVE_CHUNK_A = 20  # 線形ブロック a のチャンク長の目安 (偶数で窓の 2 行をまとめられる。RTX 3090 Ti でモード A・C とも最速の近く)
 NATIVE_OUT_SEG = 35  # 出力段の F 群の区間長 (共有メモリにまとめて読み書きするカーネルで 70 より速い。n の約数でなければ `Ref1Gpu` の値)
 
 
-def divisor_near(n: int, target: int, lo: int = 8, hi: int = 64) -> int:
-    """n の約数で [lo, hi] にあり、target に最も近いもの (同じ近さなら大きい方)。"""
+def divisor_near(n: int, target: int, lo: int = 8, hi: int = 64, even: bool = False) -> int:
+    """n の約数で [lo, hi] にあり、target に最も近いもの (同じ近さなら大きい方)。even なら偶数のもの (なければ奇数も)。"""
     cand = [L for L in range(lo, hi + 1) if n % L == 0]
+    if even and any(L % 2 == 0 for L in cand):
+        cand = [L for L in cand if L % 2 == 0]
     if not cand:
         raise ValueError(f"n = {n} に [{lo}, {hi}] の約数がありません")
     return min(cand, key=lambda L: (abs(L - target), -L))
@@ -393,8 +417,8 @@ def export_ref1(g, path: str | Path | None, seg: int | None = None, bw: BundleWr
     reduce: 線形ブロック a・b・n の状態を平衡化で減らし (`ref1_reduced`)、変調器の表の弱い記憶の項を落とす (`mod_terms`)。
     モード C。値は誤差の上限 [V] (ブロックごと)。
     seg: 出力段の F 群の区間長。既定は `NATIVE_OUT_SEG`。
-    chunks: 線形ブロックごとのチャンク長 (名前 → L、n の約数)。既定は `Ref1Gpu` と同じ (縮めたときの a は
-    `REDUCED_CHUNK_A` に近い n の約数: 状態が減ると、テプリッツの分が軽くなる短いチャンクが速い)。
+    chunks: 線形ブロックごとのチャンク長 (名前 → L、n の約数)。既定は `Ref1Gpu` と同じ。a は `NATIVE_CHUNK_A` に近い
+    偶数の約数 (論理出力が変わらない 2 サンプルの組を 1 つのスロットにまとめ、テプリッツの分が軽くなる短いチャンクが速い)。
     """
     from ..circuit.ref1 import V_LOGIC
     from .ref1_gpu import LATENCY
@@ -411,7 +435,7 @@ def export_ref1(g, path: str | Path | None, seg: int | None = None, bw: BundleWr
         raise NotImplementedError("n は位相の数と区間長の倍数、表の記憶 J ≤ 4、|F| ≤ 4、NN = 4、信号 ≤ 32 本")
     iv = g.init_vals
     L = g.lti_a.chunk
-    HB, HY = 4, max(J + 3, LATENCY)
+    HB, HY = 4, -(-max(J + 3, LATENCY) // 4) * 4  # HY は 4 の倍数 (a の出力の行列積が vec4 で書ける)
     # ---- 線形ブロック ----
     v0 = np.asarray(iv["v0"], dtype=float)
     xA = g.sys_a.steady_state(v0)
@@ -427,10 +451,21 @@ def export_ref1(g, path: str | Path | None, seg: int | None = None, bw: BundleWr
     sn = TapSystem(sn.A, sn.B, sn.C, np.zeros_like(Dn), sn.taps)
     blocks["n"] = (sn, xn)
     # 縮めたとき: n は漸化式のブロックになるので、チャンクを F 群の区間にそろえて融合する
-    ch = {"a": divisor_near(n, REDUCED_CHUNK_A), "n": seg} if reduce else {}
+    ch = {"a": divisor_near(n, NATIVE_CHUNK_A, even=True)}
+    if reduce:
+        ch["n"] = seg
     ch.update(chunks or {})
     Lb = {nm: int(ch.get(nm, L)) for nm in ("a", "b", "n")}
-    dims = {"a": linear_block(bw, "a", sa, n, Lb["a"], xa, np.full(1, iv["b0"], np.uint32), bits=True, scale=V_LOGIC, max_terms=_terms(Lb["a"]))}
+    # 論理出力 (画素の番号と論理信号) は主クロック (2 サンプル) の組 [2c + φ, 2c + φ + 2) の中で変わらない。
+    # a のチャンクが偶数なら、窓の 2 行を 1 つのスロットにまとめる (実行時の画素もこの組で変わる: 画素の番号で決まるので)
+    tb, px = g.tbits.numpy(), g.pix.numpy()
+    hold = next(((2, ph) for ph in (0, 1) if n % 2 == 0 and Lb["a"] % 2 == 0
+                 and np.array_equal(np.roll(tb, -ph)[0::2], np.roll(tb, -ph)[1::2])
+                 and np.array_equal(np.roll(px, -ph)[0::2], np.roll(px, -ph)[1::2])), None)  # fmt: skip
+    if hold is not None and hold[1] == 1 and int(iv["b0"]) != (int(tb[0]) | (int(g.cbits[int(px[0])]) if px[0] >= 0 else 0)):
+        raise ValueError("最初のフレームの前の履歴 (b0) が行 0 と組になりません")
+    dims = {"a": linear_block(bw, "a", sa, n, Lb["a"], xa, np.full(1, iv["b0"], np.uint32), bits=True, scale=V_LOGIC,
+                              max_terms=_terms(Lb["a"]), hold=hold)}  # fmt: skip
     dims["b"] = linear_block(bw, "b", sb, n, Lb["b"], xb, np.zeros((0, 1 + max(s for s, _ in sb.taps))), max_terms=_terms(Lb["b"]))
     dims["n"] = linear_block(bw, "n", sn, n, Lb["n"], xn, np.zeros((0, NN)), max_terms=_terms(Lb["n"]))
     full = {"a": g.sys_a.d, "b": g.lti_b.sys.d, "n": g.lti_n.sys.d}

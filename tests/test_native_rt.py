@@ -98,22 +98,29 @@ def test_linear_block_matches_sequential(tmp_path, kind, L):
     assert err < 5e-6, (err, dims, info.get("gpu"))
 
 
-def test_linear_block_bits(tmp_path):
-    """入力が u32 のビット (信号 i = ビット i、値は scale 倍) の窓。"""
+@pytest.mark.parametrize("hold,L,H", [(None, 35, 1), ((2, 0), 20, 1), ((2, 1), 20, 1), ((3, 2), 30, 2)])
+def test_linear_block_bits(tmp_path, hold, L, H):
+    """入力が u32 のビット (信号 i = ビット i、値は scale 倍) の窓。
+
+    hold = (P, φ): 入力がサンプル [P·c + φ, P·c + φ + P) の中で一定 (論理出力がクロックで変わる) とし、窓の行をスロットにまとめる。
+    """
     rng = np.random.default_rng(6)
-    A, B, C, D = _test_system(rng, m=6)
-    sys = TapSystem(A, B, C, D, [(0, 0), (1, 0), (2, 0), (0, 1), (1, 1), (2, 1)])
-    L, n, scale = 35, 35 * 300, 5.0
+    taps = [(s, lag) for lag in range(H + 1) for s in range(3)]
+    A, B, C, D = _test_system(rng, m=len(taps))
+    sys = TapSystem(A, B, C, D, taps)
+    n, scale, frames = L * 300, 5.0, 2
     x0 = rng.standard_normal(A.shape[0])
+    ext = rng.integers(0, 8, size=H + frames * n).astype(np.uint32)  # 行 −H から (履歴 + フレーム)
+    if hold is not None:
+        grp = (np.arange(-H, frames * n) - hold[1]) // hold[0]
+        ext = ext[grp - grp[0]]  # 組の中は同じ語
     bw = BundleWriter()
-    h0 = np.array([5], dtype=np.uint32)
-    dims = linear_block(bw, "blk", sys, n, L, x0, h0, bits=True, scale=scale, R=64)
+    dims = linear_block(bw, "blk", sys, n, L, x0, ext[:H], bits=True, scale=scale, R=64, hold=hold)
+    assert dims["slots"] == (L + H if hold is None else len(np.unique(grp[: L + H])))
     path = bw.save(tmp_path / "b")
-    frames = 2
-    words = rng.integers(0, 8, size=frames * n).astype(np.uint32)
-    y, _ = native_rt.linear_run(path, "blk", words.reshape(frames, n), dims["p"], checked=True)
-    bits = ((np.concatenate([h0, words])[:, None] >> np.arange(3)) & 1).astype(float) * scale
-    y_ref, _ = _sequential(A, B, C, D, _taps_values(sys, bits[1:], bits[:1]), x0)
+    y, _ = native_rt.linear_run(path, "blk", ext[H:].reshape(frames, n), dims["p"], checked=True)
+    bits = ((ext[:, None] >> np.arange(3)) & 1).astype(float) * scale
+    y_ref, _ = _sequential(A, B, C, D, _taps_values(sys, bits[H:], bits[:H]), x0)
     err = np.abs(y.reshape(-1, dims["p"]) - y_ref).max() / np.abs(y_ref).max()
     assert err < 5e-6, err
 
@@ -368,16 +375,22 @@ def _ref1_chain(model, codes, path, reduce=None):
 @pytest.mark.skipif(not torch_cuda(), reason="CUDA がない")
 @pytest.mark.parametrize("reduce", [None, 1e-7], ids=["full", "reduced"])
 def test_ref1_chain_native_matches_cuda(ref1_bundle, tmp_path, reduce):
-    """Ref-1 の回路 → 伝送路 → 受像機の鎖全体を、CUDA 版の ChainRuntime (Ref1Source、縮めない) と比べる。"""
+    """Ref-1 の回路 → 伝送路 → 受像機の鎖全体を、CUDA 版の ChainRuntime (Ref1Source、縮めない) と比べる。
+
+    縮めたときは、縮約の誤差 (線形ブロック a・b・n でそれぞれ上限 reduce [V]) が受像機 (色の BPF・検波・ACC) で数倍になる分を
+    許容に足す (5 倍とする。TOL 1e-7 での実測は、縮めない本番との差が U 1.0e-4 IRE、float32 の差と合わせて CUDA 版と 2.1e-4 IRE)。
+    """
     from compositesim.runtime.chain import ChainRuntime, Ref1Source
     from compositesim.runtime.ref1_gpu import Ref1Gpu
+    from compositesim.timing import VOLTS_PER_IRE
 
     model, codes = ref1_bundle[:2]
     n, start, fs, rcfg, d = _ref1_chain(model, codes, tmp_path, reduce=reduce)
     _, info, rows, idx = native_rt.chain_run(tmp_path, 3, (d["rx"]["H2"], d["rx"]["W"]), max_rows=2000)
     assert info["late"] == 0
     rt = ChainRuntime(Ref1Source(Ref1Gpu(model, n, codes, start=start, passes=2)), fs, n, receiver=rcfg, collect=True)
-    _check_rows(rows, idx, *_fields_rows([f for _ in range(3) for f in rt.step()]))
+    extra = 0.0 if reduce is None else 5 * 3 * reduce / VOLTS_PER_IRE
+    _check_rows(rows, idx, *_fields_rows([f for _ in range(3) for f in rt.step()]), tol=tuple(t + extra for t in (1e-3, 2e-4, 2e-4)))
 
 
 def _moving_box(codes, f):
