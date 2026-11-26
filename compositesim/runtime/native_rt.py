@@ -38,15 +38,32 @@ def build(quiet: bool = True) -> Path:
     return CRATE / "target" / "release" / LIB_NAME
 
 
-def _sources_newer(lib: Path) -> bool:
+def _sources_newer(lib: Path, extra: tuple[Path, ...] = ()) -> bool:
     t = lib.stat().st_mtime
     src = [
         *CRATE.glob("src/**/*.rs"),
         *CRATE.glob("src/**/*.wgsl"),
         CRATE / "Cargo.toml",
     ]
-    src += [*CRATE.parent.glob("slowpath/src/*.rs")]
+    src += [*CRATE.parent.glob("slowpath/src/*.rs"), *extra]
     return any(p.stat().st_mtime > t for p in src)
+
+
+# 「送信だけ」のモード: 受像側の PC のアプリ (native/tv) と、エミュレータの機械の送り手 (native/link、C)
+TV_CRATE = CRATE.parent / "tv"
+TV_EXE = TV_CRATE / "target" / "release" / ("csrt_tv.exe" if sys.platform == "win32" else "csrt_tv")
+LINK_DIR = CRATE.parent / "link"
+
+
+def tv_exe(quiet: bool = True) -> Path:
+    """受像側のアプリ (csrt_tv)。無いか、ソース (ランタイムを含む) の方が新しければ cargo でビルドする。"""
+    extra = (*TV_CRATE.glob("src/**/*.rs"), TV_CRATE / "Cargo.toml")
+    if not TV_EXE.exists() or _sources_newer(TV_EXE, extra):
+        cargo = shutil.which("cargo")
+        if cargo is None:
+            raise RuntimeError("cargo が見つかりません (Rust のツールチェインが要ります)")
+        subprocess.run([cargo, "build", "--release", "--quiet" if quiet else "-v"], cwd=TV_CRATE, check=True)
+    return TV_EXE
 
 
 def load() -> ctypes.CDLL:

@@ -222,6 +222,11 @@ impl Receiver {
         (self.k.h2, self.k.w)
     }
 
+    /// 1 ブロックのライン数 (n / 公称のライン周期)
+    pub fn lines(&self) -> u32 {
+        (self.k.n as f64 / self.k.p_nom).round() as u32
+    }
+
     /// 段 1 (入力は r1in の行 H 以降に書いてあること)。読み戻し用のバッファへのコピーを含む。
     pub fn stage1(&self, gpu: &Gpu, pipes: &mut Pipelines) -> Res<Program> {
         let k = &self.k;

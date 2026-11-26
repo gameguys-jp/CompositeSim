@@ -68,7 +68,11 @@ pub struct Chain {
 
 impl Chain {
     pub fn load(dir: &Path, backend: &str, checked: bool) -> Res<Chain> {
-        let gpu = Gpu::new(backend, checked)?;
+        Self::load_with(Gpu::new(backend, checked)?, dir)
+    }
+
+    /// 作ってある GPU で鎖を作る (窓に描くアプリは、窓に合うアダプタで作った GPU を渡す)。
+    pub fn load_with(gpu: Arc<Gpu>, dir: &Path) -> Res<Chain> {
         let bd = Bundle::load(dir)?;
         let ref1 = if bd.scalar("chain.ref1").unwrap_or(0.0) != 0.0 { Some(Ref1::load(&gpu, &bd)?) } else { None };
         let ch = if bd.scalar("ch.n").is_ok() { Some(Channel::load(&gpu, &bd)?) } else { None };
@@ -159,6 +163,11 @@ impl Chain {
 
     pub fn n(&self) -> u32 {
         self.rx.n()
+    }
+
+    /// 1 ブロックのライン数 (240p は 262、480i は 525)。奇数ならインタレース (表示の行は 2 つのフィールドが交互)。
+    pub fn lines(&self) -> u32 {
+        self.rx.lines()
     }
 
     /// 1 ブロック。input はホストの信号源のとき (n 個、生成側の 75 Ω 終端の電圧)。

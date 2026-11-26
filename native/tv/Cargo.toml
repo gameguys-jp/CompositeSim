@@ -1,0 +1,16 @@
+[package]
+name = "csrt_tv"
+version = "0.1.0"
+edition = "2021"
+description = "受像側の PC のアプリ (「送信だけ」のモード): エミュレータの機械から画素を受け、鎖全体を回して窓に表示する"
+
+[dependencies]
+compositesim_rt = { path = "../runtime" }
+winit = "0.30"
+pollster = "0.4"
+bytemuck = "1"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4

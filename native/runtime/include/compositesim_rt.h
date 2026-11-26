@@ -30,12 +30,15 @@ extern "C" {
 
 typedef struct CsrtChain CsrtChain;
 
-/* csrt_chain_set_pixels の画素の形式 */
+#ifndef CSRT_PIX_DEFINED
+#define CSRT_PIX_DEFINED
+/* csrt_chain_set_pixels の画素の形式 (「送信だけ」のモードの native/link/csrt_link.h と共通) */
 enum {
     CSRT_PIX_RGBA8 = 0,  /* uint32_t / 画素、R が下位のバイト。DAC のビット数に丸める (rint(v / 255 * top)) */
     CSRT_PIX_CODE16 = 1, /* uint16_t / 画素、DAC のコード r | g << B | b << 2B (B = DAC のビット数) */
     CSRT_PIX_INDEX8 = 2  /* uint8_t / 画素、パレット番号 (csrt_chain_set_palette の RGBA8 を引く) */
 };
+#endif
 
 /* バンドルのディレクトリから鎖を作る。backend は "" (既定: Vulkan、なければ Metal / DX12)、"vulkan"、"dx12"、"metal"。失敗なら NULL。
    DX12 は既定のシェーダコンパイラ (FXC) だとシェーダのコンパイルに十数分かかる。dxcompiler.dll を PATH に置くと DXC になる (未検証)。 */

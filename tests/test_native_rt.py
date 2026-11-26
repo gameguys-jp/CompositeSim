@@ -420,10 +420,7 @@ def test_c_header_demo(ref1_bundle, tmp_path):
         env[key] = str(dll.parent) + os.pathsep + env.get(key, "")
     frames = 5
     subprocess.run([str(exe), str(tmp_path / "b"), str(frames), str(tmp_path / "c.ppm")], check=True, env=env, capture_output=True)
-    raw = (tmp_path / "c.ppm").read_bytes()
-    magic, size, _, data = raw.split(b"\n", 3)
-    w, h = map(int, size.split())
-    img = np.frombuffer(data, np.uint8).reshape(h, w, 3)
+    img = _read_ppm(tmp_path / "c.ppm")
     nc = native_rt.NativeChain(tmp_path / "b")
     pw, ph, _ = nc.pixel_size()
     for f in range(frames):
@@ -432,4 +429,68 @@ def test_c_header_demo(ref1_bundle, tmp_path):
     nc.flush()
     ref = nc.rgba(0, 2)[..., :3]
     nc.close()
-    assert magic == b"P6" and img.shape == ref.shape and np.array_equal(img, ref)
+    assert img.shape == ref.shape and np.array_equal(img, ref)
+
+
+def _read_ppm(path: Path) -> np.ndarray:
+    magic, size, _, data = path.read_bytes().split(b"\n", 3)
+    assert magic == b"P6"
+    w, h = map(int, size.split())
+    return np.frombuffer(data, np.uint8).reshape(h, w, 3)
+
+
+def _index_frame(w: int, h: int, f: int) -> np.ndarray:
+    """`native/link/emu_send.c` の make_index と同じ画素 (INDEX8)。"""
+    x, y = np.meshgrid(np.arange(w), np.arange(h))
+    return (((x >> 4) + 3 * (y >> 4) + f) & 15).astype(np.uint8)
+
+
+def _link_palette(reversed_: bool) -> np.ndarray:
+    """`native/link/emu_send.c` の make_palette と同じ 16 色。"""
+    k = np.arange(16, dtype=np.uint32)
+    k = 15 - k if reversed_ else k
+    return (k * 17) | ((255 - k * 17) << 8) | (((k * 53) & 255) << 16) | np.uint32(0xFF000000)
+
+
+@pytest.mark.skipif(shutil.which("gcc") is None or shutil.which("cargo") is None, reason="gcc か cargo がない")
+@pytest.mark.parametrize("fmt", ["rgba", "index8"])
+def test_link_tv_matches_local(ref1_bundle, tmp_path, fmt):
+    """「送信だけ」のモード: C の送り手 (`native/link`) から受像側のアプリ (`csrt_tv`、窓なし) に TCP で画素を送り、
+    ローカルで同じ画素を渡した鎖とビット単位で同じ表示になる (RGBA8 → DAC のコード、行の差分、パレットの切り替え)。"""
+    import subprocess
+    import sys
+
+    model, codes = ref1_bundle[:2]
+    _ref1_chain(model, codes, tmp_path / "b")
+    tv = native_rt.tv_exe()
+    link, exe = native_rt.LINK_DIR, tmp_path / "emu_send.exe"
+    libs = ["-lws2_32"] if sys.platform == "win32" else []
+    subprocess.run(["gcc", "-O2", "-std=c11", "-Wall", "-Wextra", "-Werror", str(link / "emu_send.c"), str(link / "csrt_link.c"), *libs,
+                    "-o", str(exe)], check=True)  # fmt: skip
+    frames = 8
+    cmd = [str(tv), str(tmp_path / "b"), "--listen", "127.0.0.1:0", "--headless", str(frames), str(tmp_path / "tv.ppm")]
+    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8")
+    try:
+        line = p.stdout.readline().strip()
+        assert line.startswith("listening "), (line, p.stderr.read())
+        port = line.rsplit(":", 1)[1]
+        subprocess.run([str(exe), "127.0.0.1", port, str(frames), fmt], check=True, capture_output=True, timeout=120)
+        _, err = p.communicate(timeout=120)
+    finally:
+        if p.poll() is None:
+            p.kill()
+    assert p.returncode == 0, err
+    img = _read_ppm(tmp_path / "tv.ppm")
+    nc = native_rt.NativeChain(tmp_path / "b")
+    pw, ph, _ = nc.pixel_size()
+    for f in range(frames):
+        if fmt == "index8":
+            if f in (0, frames // 2):
+                nc.set_palette(_link_palette(f != 0))
+            nc.set_pixels(_index_frame(pw, ph, f))
+        else:
+            nc.set_pixels(_demo_frame(pw, ph, f))
+        nc.step()
+    ref = nc.rgba(0, 2)[..., :3]
+    nc.close()
+    assert img.shape == ref.shape and np.array_equal(img, ref)

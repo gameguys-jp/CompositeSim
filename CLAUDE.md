@@ -13,7 +13,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 - 現状 (2026-11-24): Phase 6 (実時間ランタイム、PyTorch / Triton のプロトタイプ) の後、本番のランタイム (Rust + wgpu、`native/runtime`) で
   鎖全体を動かした。GPU は Ref-1 込みで 1.5 ms / フィールド、パイプライン化した C ABI で CPU が止まるのは 0.8 ms (`docs/PLAN.md` §4.2・§4.3・§9)。
   エミュレータ組み込み API (毎フレームの画素の入力、表示の読み出し、C ヘッダ `native/runtime/include/compositesim_rt.h`) もある。
-  次は Phase 7 の残り (エミュレータ側の組み込み、Ref-2 / Ref-3 など)。
+  低性能なエミュレータ機向けに、画素だけを TCP で送って PC 側で鎖全体を回す「リンク」のモード (`native/link` → `native/tv`) を作った
+  (PLAN §4.3 の動作モード)。次は忠実さを保った縮約 (モード C)、Phase 7 の残り (Ref-2 / Ref-3 など)。
 - 決定事項、根拠、ロードマップ、進捗は `docs/PLAN.md` にある。設計判断を変えたときは `docs/PLAN.md` も更新する。
 
 ## コマンド
@@ -25,7 +26,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   - Ref-1 のテスト (`test_ref1.py`) は変調器の表を `out/cache` に保存して使い回す。表がなければ作成に 5 分ほどかかる。
   - ngspice との比較を除く: `python -m pytest -q -m "not ngspice"` (ngspice が見つからなければ自動でスキップ)
   - GPU のテストは CUDA がなければスキップ
-  - 本番のランタイムのテスト (`test_native_rt.py`) は 25 秒ほど (cargo がなく DLL もなければスキップ。CUDA 版との比較は CUDA がなければスキップ)。
+  - 本番のランタイムのテスト (`test_native_rt.py`) は 40 秒ほど (cargo がなく DLL もなければスキップ。CUDA 版との比較は CUDA がなければスキップ)。
+    リンクの試験は `native/tv` を初回に cargo でビルドする (数分)。gcc がなければ C の例とリンクの試験はスキップ。
   - ランタイムのテスト (`test_runtime.py`) は 15 秒ほど。受像機のテストは Rust の遅いパスを使う (cargo がなく DLL もなければスキップ)。
     Ref-1 のテストは表の参照の 1 フィールドを `out/cache` に保存して使い回す。
 - 1 件だけ: `python -m pytest -q "tests/test_roundtrip.py::test_bar_vectors"`
@@ -63,6 +65,11 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   - `native/runtime` も初回 (またはソースが新しいとき) に cargo で自動ビルドされる。動いている Python が DLL を読み込んでいるとビルドに失敗する。
 - C の組み込み例 (`native/runtime` で): `gcc -O2 -std=c11 -Iinclude examples/emu_demo.c target/release/compositesim_rt.dll -o emu_demo.exe`、
   実行は `emu_demo BUNDLE FRAMES OUT.ppm` (DLL を PATH に置く)。BUNDLE は Ref-1 の鎖 (`runtime --native` の `--out`/bundle でよい)。
+- リンク (「送信だけ」のモード):
+  - 受像側の PC: `native/tv` で `cargo build --release`、`csrt_tv BUNDLE [--listen 0.0.0.0:5730] [--headless FRAMES OUT.ppm]`
+    (窓に表示、F11 で全画面。待ち受けを始めると標準出力に `listening ADDR`)。
+  - エミュレータの機械の例: `native/link` で `gcc -O2 -std=c11 emu_send.c csrt_link.c [-lws2_32] -o emu_send`、
+    `emu_send HOST PORT FRAMES [rgba|index8] [HZ]` (HZ = 59.94 でエミュレータの速さで送る)。
 
 ## コードの規約 (全モジュール共通)
 
@@ -186,6 +193,13 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   - 画素は `set_pixels` (RGBA8 / DAC のコード u16 / パレット番号 u8)。GPU の `ref1.bits` が DAC のコード → 論理出力のビットにする
     (画素のビットは論理信号の並びで連続 (`ref1.pix_shift` から r0..rB−1, g…, b…) を前提とし、`export_ref1` が確かめる)。
   - 表示は G2 の最後で読み戻し用のバッファに写す。`read_rgba` は最後の G2 の送信 (`g2_sub`) だけを待つ。G2 と G1 は別の送信にする。
+- リンク (「送信だけ」のモード): 送り手は C だけ (`native/link/csrt_link.{h,c}`、エミュレータの機械に GPU も Rust も要らない)、
+  受け手は `native/runtime/src/link.rs` (通信の形式の説明もここ) と `native/tv` (窓のアプリ、ランタイムを rlib で使う)。
+  - 通信の形式を変えたら、`link.rs`、`csrt_link.c`、`emu_send.c` をそろえ、版 (`VERSION`) を上げる
+    (`test_link_tv_matches_local` が C の送り手 → `csrt_tv --headless` とローカルの鎖をビット単位で突き合わせる)。
+  - 送り手の RGBA8 → DAC のコードは、GPU の `ref1.bits` と同じ式 ((v·2top + 255) / 510)。
+  - 画素の形式の定数 (`CSRT_PIX_*`) は 2 つのヘッダで共通 (`CSRT_PIX_DEFINED` で 1 回だけ定義する)。
+  - 切れ目は映像チップの出力 (画素)。波形を送る形にはしない (帯域と、生成回路の重さがエミュ機に残るため。PLAN §4.3)。
 - 検証: `tests/test_native_rt.py` で NumPy 版 (受像機・伝送路) と CUDA 版 (雑音、Ref-1 の鎖) と描いた行で比べる。
   許容は Y 1e-3 IRE、U / V 2e-4 IRE (伝送路は、横の傾きに比例する分を足す)。
 - DX12 は FXC では行列積のシェーダのコンパイルに 14 分以上かかる。既定 (backend "") は Vulkan を先に探す。DX12 で使うなら DXC (`dxcompiler.dll`) にする (未検証)。

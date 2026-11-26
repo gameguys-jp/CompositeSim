@@ -25,15 +25,8 @@ impl Gpu {
     /// DX12 は既定のシェーダコンパイラ (FXC) だと行列積のシェーダのコンパイルに十数分かかるので、既定では後回しにする
     /// (DX12 を使うときは dxcompiler.dll を PATH に置くと DXC になる)。
     pub fn new(backend: &str, checked: bool) -> Res<Arc<Gpu>> {
-        let order: &[wgpu::Backends] = match backend {
-            "vulkan" => &[wgpu::Backends::VULKAN],
-            "dx12" => &[wgpu::Backends::DX12],
-            "metal" => &[wgpu::Backends::METAL],
-            "" => &[wgpu::Backends::VULKAN, wgpu::Backends::PRIMARY],
-            b => return Err(format!("不明なバックエンド {b}")),
-        };
         let mut found = None;
-        for &b in order {
+        for &b in Self::backend_order(backend)? {
             let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
             desc.backends = b;
             let instance = wgpu::Instance::new(desc);
@@ -47,7 +40,22 @@ impl Gpu {
                 break;
             }
         }
-        let adapter = found.ok_or("GPU のアダプタがありません")?;
+        Self::from_adapter(&found.ok_or("GPU のアダプタがありません")?, checked)
+    }
+
+    /// バックエンドを探す順番 (`new` の backend と同じ指定)。窓に描くアプリが自分でインスタンスを作るときに使う。
+    pub fn backend_order(backend: &str) -> Res<&'static [wgpu::Backends]> {
+        Ok(match backend {
+            "vulkan" => &[wgpu::Backends::VULKAN],
+            "dx12" => &[wgpu::Backends::DX12],
+            "metal" => &[wgpu::Backends::METAL],
+            "" => &[wgpu::Backends::VULKAN, wgpu::Backends::PRIMARY],
+            b => return Err(format!("不明なバックエンド {b}")),
+        })
+    }
+
+    /// 選んだアダプタからデバイスを作る (窓に描くアプリは、窓の surface に合うアダプタを渡す)。
+    pub fn from_adapter(adapter: &wgpu::Adapter, checked: bool) -> Res<Arc<Gpu>> {
         let ai = adapter.get_info();
         let features = adapter.features() & wgpu::Features::TIMESTAMP_QUERY;
         let limits = adapter.limits();

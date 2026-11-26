@@ -4,16 +4,21 @@
 //! - `bundle`: オフライン (Python) が書き出した係数・表・初期状態の読み込み
 //! - `linear`: 線形ブロックのチャンク並列の厳密評価 (チャンク行列積 + モードのスキャン)
 //! - `ref1`: Ref-1 の生成側 (論理出力 → 線形部 → 変調器 → 出力段)
+//! - `link`: 「送信だけ」のモードの受け手側 (エミュレータの機械から TCP で画素を受ける)
 //!
 //! C ABI (`csrt_*`) は Python (ctypes) の試験と、エミュレータへの組み込みに使う。
+//! 受像側の PC のアプリ (`native/tv`) は rlib として使う (同じ wgpu を `compositesim_rt::wgpu` で使う)。
 
 pub mod bundle;
 pub mod chain;
 pub mod channel;
 pub mod gpu;
 pub mod linear;
+pub mod link;
 pub mod receiver;
 pub mod ref1;
+
+pub use wgpu;
 
 use std::ffi::{c_char, CStr};
 use std::path::Path;
