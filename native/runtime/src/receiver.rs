@@ -52,6 +52,14 @@ struct Consts {
     ml: u32,
     md: u32,
     me: u32,
+    /// 段 2 の間引き (1: 8fsc、2: 軽い受像機の 4fsc)。段 2 の行 m = 内部の番号 S2 + dec·m
+    dec: u32,
+    /// 段 2 の行の数 n / dec、表示のリングの行の数 cap / dec
+    n2: u32,
+    cap2: u32,
+    /// 段 2 のくし形 (dec の格子の 1H): Σ_j f2[j] c[m − off2 − j]、履歴 hc2 行
+    off2: u32,
+    hc2: u32,
 }
 
 pub struct Receiver {
@@ -60,6 +68,10 @@ pub struct Receiver {
     pub r2: LinearBlock,
     pub rd: LinearBlock,
     comb_f: Vec<f32>,
+    /// 段 2 のくし形の係数 (dec の格子)
+    comb2_f: Vec<f32>,
+    /// 軽い受像機の表示: 輝度の半サンプルの補間 (位置 p − 1/2 の値 = Σ_j hb[j] x[p − j]、j = −H+1 … H)
+    hb: Vec<f32>,
     th: Vec<f64>,
     // 段 1
     pub r1in: wgpu::Buffer,
@@ -143,13 +155,27 @@ impl Receiver {
             ml: u("ML")?,
             md: u("MD")?,
             me: u("max_edges")?,
+            dec: bd.uint("rx.dec").unwrap_or(1),
+            n2: 0,
+            cap2: 0,
+            off2: 0,
+            hc2: 0,
         };
+        let mut k = k;
+        let old = !bd.has("rx.comb2_f"); // 前の版のバンドル (段 2 のくし形は段 1 と同じ)
+        k.n2 = k.n / k.dec;
+        k.cap2 = k.cap / k.dec;
+        k.off2 = if old { k.off } else { u("comb2_off")? };
+        k.hc2 = if old { k.hc } else { u("hc2")? };
+        if k.dec != 1 && k.dec != 2 || k.n % (2 * k.dec) != 0 || k.cap % (2 * k.dec) != 0 {
+            return Err("rx: 段 2 の間引きが合いません".into());
+        }
         let r1 = LinearBlock::load(gpu, bd, "r1")?;
         let r2 = LinearBlock::load(gpu, bd, "r2")?;
         let rd = LinearBlock::load(gpu, bd, "rd")?;
         let n = k.n as u64;
-        if r1.n() != k.n || r2.n() != k.n || rd.n() != k.n || r1.p != 3 || r2.p != 2 || rd.p != 2 || r1.n_sig != 1 || r2.n_sig != 1
-            || rd.n_sig != 2 || r1.bits || !k.ml.is_power_of_two()
+        if r1.n() != k.n || r2.n() != k.n2 || rd.n() != k.n2 || r1.p != 3 || !(r2.p == 2 || k.dec == 2 && r2.p == 3) || rd.p != 2
+            || r1.n_sig != 1 || r2.n_sig != k.dec || rd.n_sig != 2 || r1.bits || !k.ml.is_power_of_two()
         {
             return Err("rx: 線形ブロックの次元が合いません".into());
         }
@@ -182,12 +208,12 @@ impl Receiver {
             rb_hc: gpu.readback("rb_hc", 8 * (k.hh as u64 + n)),
             rb_e: gpu.readback("rb_e", 4 * (1 + 3 * k.me as u64)),
             tab: gpu.storage("tab", 4 * (TAB_HEAD + 11 * k.ml + 5 * k.md) as u64),
-            r2in: f32b("r2in", r2.h as u64 + n, 1),
-            y2: f32b("y2", k.hc as u64 + n, 2),
-            rdin: f32b("rdin", rd.h as u64 + n, 2),
-            d: f32b("d", n, 2),
-            // 表示のリング: 面ごと (Y、U、V の順に cap ずつ)。輝度は stage2_mid、色は rd が書く
-            b2: f32b("b2", 3 * k.cap as u64, 1),
+            r2in: f32b("r2in", r2.h as u64 * r2.n_sig as u64 + n, 1),
+            y2: f32b("y2", k.hc2 as u64 + k.n2 as u64, r2.p as u64),
+            rdin: f32b("rdin", rd.h as u64 + k.n2 as u64, 2),
+            d: f32b("d", k.n2 as u64, 2),
+            // 表示のリング: 面ごと (Y、U、V の順に cap2 行ずつ)。輝度は stage2_mid、色は rd が書く
+            b2: f32b("b2", 3 * k.cap2 as u64, 1),
             thb: gpu.upload("th", &th_words(&bd.f64("rx.th")?, s("P_nom")?)),
             disp: f32b("disp", (k.h2 as u64 + 1) * k.w as u64, 3),
             rows: f32b("rows", k.md as u64 * k.w as u64, 3),
@@ -204,6 +230,8 @@ impl Receiver {
             draw_rows: Vec::new(),
             cpu_us: [0.0; 3],
             comb_f: bd.f32("rx.comb_f")?,
+            comb2_f: if bd.has("rx.comb2_f") { bd.f32("rx.comb2_f")? } else { bd.f32("rx.comb_f")? },
+            hb: if k.dec == 2 { bd.f32("rx.hb")? } else { Vec::new() },
             th: bd.f64("rx.th")?,
             r1,
             r2,
@@ -261,11 +289,11 @@ impl Receiver {
         let mut prog = Program::default();
         let p = pipes.get(gpu, "rx.lookup", &self.lookup_src())?;
         prog.dispatch(gpu, "rx.lookup", &p, &[&self.tab, &self.b1, &self.r2in], [n.div_ceil(256), 1, 1]);
-        prog.append(self.r2.program(gpu, pipes, &self.r2in, self.r2.h, &self.y2, k.hc, None)?);
+        prog.append(self.r2.program(gpu, pipes, &self.r2in, self.r2.h, &self.y2, k.hc2, None)?);
         let p = pipes.get(gpu, "rx.stage2_mid", &self.stage2_mid_src())?;
-        prog.dispatch(gpu, "rx.stage2_mid", &p, &[&self.y2, &self.tab, &self.b2, &self.rdin], [n.div_ceil(256), 1, 1]);
-        // 色 (検波の後の LPF): 最後の書き手 (rec_free) が倍率 S をかけて表示のリングの面 1・2 に書く
-        let ring = RingOut { buf: &self.b2, pos: &self.tab, cap: k.cap, plane0: 1, scale: k.s };
+        prog.dispatch(gpu, "rx.stage2_mid", &p, &[&self.y2, &self.tab, &self.b2, &self.rdin], [k.n2.div_ceil(256), 1, 1]);
+        // 色 (検波の後の LPF): 最後の書き手 (rec_free) が倍率 S をかけて表示のリングの面 1・2 に書く (行の位置は表の語 1)
+        let ring = RingOut { buf: &self.b2, pos: &self.tab, word: 1, cap: k.cap2, plane0: 1, scale: k.s };
         prog.append(self.rd.program_ring(gpu, pipes, &self.rdin, self.rd.h, &self.d, &ring)?);
         let p = pipes.get(gpu, if collect { "rx.render_c" } else { "rx.render" }, &self.render_src(collect, kc))?;
         let mut bufs = vec![&self.tab, &self.thb, &self.b2, &self.disp, rgba];
@@ -273,11 +301,12 @@ impl Receiver {
             bufs.push(&self.rows);
         }
         prog.dispatch(gpu, "rx.render", &p, &bufs, [k.w.div_ceil(64), k.md, 1]);
-        copy_within(&mut prog, &self.r2in, n, 0, self.r2.h)?;
+        copy_within(&mut prog, &self.r2in, n, 0, self.r2.h * self.r2.n_sig)?;
         if k.comb {
-            copy_within(&mut prog, &self.y2, 2 * n, 0, 2 * k.hc)?;
+            let p2 = self.r2.p;
+            copy_within(&mut prog, &self.y2, p2 * k.n2, 0, p2 * k.hc2)?;
         }
-        copy_within(&mut prog, &self.rdin, 2 * n, 0, 2 * self.rd.h)?;
+        copy_within(&mut prog, &self.rdin, 2 * k.n2, 0, 2 * self.rd.h)?;
         Ok(prog)
     }
 
@@ -360,6 +389,8 @@ impl Receiver {
         let tab = &mut self.tabv;
         tab.fill(0);
         tab[0] = s2.rem_euclid(self.k.cap as i64) as u32;
+        // 段 2 の行 0 の表示のリングの位置 (S2 と cap は dec の倍数)
+        tab[1] = tab[0] / self.k.dec;
         let rel = |t: f64| -> (i32, f32, i32) {
             let r = t - s2f;
             let fl = r.floor();
@@ -424,10 +455,12 @@ impl Receiver {
         let o = o + 4 * ml;
         let th_last = *self.th.last().unwrap();
         let d_out = self.k.d_out;
+        // 表示の補間が読む範囲 (8fsc のサンプル): 3 次補間の後ろ 2 点 (+ 軽い受像機は輝度の半サンプルの補間の窓)
+        let margin = self.hb.len() as f64;
         let n_ready = self
             .pend
             .iter()
-            .position(|p| p[2] >= 0.0 && (p[0] + th_last * p[1] + d_out).ceil() + 3.0 > (s2 + n) as f64)
+            .position(|p| p[2] >= 0.0 && (p[0] + th_last * p[1] + d_out).ceil() + 3.0 + margin > (s2 + n) as f64)
             .unwrap_or(self.pend.len());
         let mut m = 0;
         for p in self.pend.drain(..n_ready) {
@@ -439,7 +472,7 @@ impl Receiver {
             }
             let ts = p[0] + d_out;
             let (ti, tf, _) = rel(ts);
-            let gone = (ts + self.th[0] * p[1]).floor() - 1.0 < 0.0;
+            let gone = (ts + self.th[0] * p[1]).floor() - 1.0 - margin < 0.0;
             let row = if p[2] < self.k.h2 as f64 { p[2] as u32 } else { self.k.h2 };
             tab[o + m] = ti as u32;
             tab[o + md + m] = tf.to_bits();
@@ -459,16 +492,7 @@ impl Receiver {
     // ---- WGSL ----
 
     fn comb_expr(&self, buf: &str, stride: u32, col: u32) -> String {
-        // 1H 遅らせた c: Σ_j f[j] c[i − OFF − j] (c[i] = buf[(HC + i)·stride + col])
-        let k = &self.k;
-        let t: Vec<String> = self
-            .comb_f
-            .iter()
-            .enumerate()
-            .filter(|(_, f)| **f != 0.0)
-            .map(|(j, f)| format!("{} * {buf}[(i + {}u) * {stride}u + {col}u]", lit(*f), k.hc - k.off - j as u32))
-            .collect();
-        if t.is_empty() { "0.0".into() } else { t.join(" + ") }
+        comb_terms(&self.comb_f, self.k.hc, self.k.off, buf, stride, col)
     }
 
     /// 同期分離の 1 本目: ブロックの先端の保持の集約と、段 1 の後処理 (くし形 → リング B1 と読み戻し用の [hp, c])。
@@ -553,7 +577,7 @@ fn main(@builtin(global_invocation_id) g: vec3<u32>) {{
             n = k.n,
             cap = k.cap,
             last_le = self.last_le_src(),
-            h2in = self.r2.h
+            h2in = self.r2.h * self.r2.n_sig
         )
     }
 
@@ -576,11 +600,23 @@ fn last_le(o: u32, x: i32) -> u32 {{
 
     fn stage2_mid_src(&self) -> String {
         let k = &self.k;
-        let comb = if k.comb {
-            format!("  c = 0.5 * (c - ({}));\n  y = y - {} * c;\n", self.comb_expr("Y2", 2, 1), lit(k.comb_gain))
-        } else {
+        let p2 = self.r2.p;
+        let cterm = |col: u32| comb_terms(&self.comb2_f, k.hc2, k.off2, "Y2", p2, col);
+        let comb = if !k.comb {
             String::new()
+        } else if p2 == 3 {
+            // 輝度は奇数の相: 引く色もその相 (列 2) のくし形の出力
+            format!(
+                "  c = 0.5 * (c - ({}));\n  let cy = 0.5 * (Y2[({}u + i) * 3u + 2u] - ({}));\n  y = y - {} * cy;\n",
+                cterm(1),
+                k.hc2,
+                cterm(2),
+                lit(k.comb_gain)
+            )
+        } else {
+            format!("  c = 0.5 * (c - ({}));\n  y = y - {} * c;\n", cterm(1), lit(k.comb_gain))
         };
+        let xc = if k.dec == 1 { "i32(i)".to_string() } else { format!("i32(i * {}u)", k.dec) };
         let ml = k.ml;
         format!(
             r#"@group(0) @binding(0) var<storage, read> Y2: array<f32>;
@@ -592,29 +628,29 @@ fn last_le(o: u32, x: i32) -> u32 {{
 fn main(@builtin(global_invocation_id) g: vec3<u32>) {{
   let i = g.x;
   if (i >= {n}u) {{ return; }}
-  // 副搬送波の位相とキラーの利得 (時刻 k − CL の表の行)
-  let xc = i32(i) - {cl};
+  // 副搬送波の位相とキラーの利得 (時刻 k − CL の表の行、k = dec·i)
+  let xc = {xc} - {cl};
   let j = last_le({h}u, xc);
   let m = xc - bitcast<i32>(TAB[{h}u + {ml}u + j]);
   let cyc = TAB[{h}u + {o3}u + j] + TAB[{h}u + {o4}u + j] * bitcast<u32>(m);
   let fr = f32(cyc >> 8u) * 5.9604644775390625e-8 - bitcast<f32>(TAB[{h}u + {o5}u + j]) * bitcast<f32>(TAB[{h}u + {o2}u + j]);
   let ph = 6.283185307179586 * fr + {hue};
   let gon = bitcast<f32>(TAB[{h}u + {o6}u + j]);
-  var y = Y2[({hc}u + i) * 2u];
-  var c = Y2[({hc}u + i) * 2u + 1u];
-{comb}  // 輝度の遅延線 (NY サンプル): 表示のリングの面 0 の i + NY に書く (次のブロックの先頭の NY サンプルはこのブロックが書く)
-  B2[(TAB[0] + i + {ny}u) % {cap}u] = {s} * y + {br};
+  var y = Y2[({hc}u + i) * {p2}u];
+  var c = Y2[({hc}u + i) * {p2}u + 1u];
+{comb}  // 輝度の遅延線 (NY 行): 表示のリングの面 0 の i + NY に書く (次のブロックの先頭の NY 行はこのブロックが書く)
+  B2[(TAB[1] + i + {ny}u) % {cap}u] = {s} * y + {br};
   let cg = {sat2} * gon * c;
   DIN[({hd}u + i) * 2u] = cg * sin(ph);
   DIN[({hd}u + i) * 2u + 1u] = cg * cos(ph);
 }}
 "#,
-            n = k.n,
-            hc = k.hc,
+            n = k.n2,
+            hc = k.hc2,
             ny = k.ny,
             sat2 = lit(k.sat2),
             hd = self.rd.h,
-            cap = k.cap,
+            cap = k.cap2,
             s = lit(k.s),
             br = lit(k.br),
             last_le = self.last_le_src(),
@@ -630,6 +666,9 @@ fn main(@builtin(global_invocation_id) g: vec3<u32>) {{
     }
 
     fn render_src(&self, collect: bool, kc: [f64; 4]) -> String {
+        if self.k.dec == 2 {
+            return self.render_light_src(collect, kc);
+        }
         let k = &self.k;
         let o = TAB_HEAD + 11 * k.ml;
         let md = k.md;
@@ -693,6 +732,99 @@ fn main(@builtin(global_invocation_id) g: vec3<u32>, @builtin(workgroup_id) wid:
     }
 }
 
+impl Receiver {
+    /// 軽い受像機 (dec = 2) の表示: 輝度は 8fsc の 4 点 (奇数は半サンプルの補間) の 3 次補間、色は 4fsc の行の 3 次補間
+    /// (`receiver/light.py` の `LightReceiver._render` と同じ式)。
+    fn render_light_src(&self, collect: bool, kc: [f64; 4]) -> String {
+        let k = &self.k;
+        let o = TAB_HEAD + 11 * k.ml;
+        let md = k.md;
+        // 輝度: t = I + mu、I = 2a + od。行 b = a − H + od から 2H+1 行 v0 … v2H を読む。奇数の点 (位置 p − 1/2) の値は
+        // S(c) = Σ_j hb[j] v[c − j] (c = p − b、j = −H+1 … H) で、2 つの奇数の点は c = H と H + 1。
+        // I が偶数: 点 I−1 … I+2 = S(H)、v[H]、S(H+1)、v[H+1]。奇数: v[H−1]、S(H)、v[H]、S(H+1)
+        let hh = (self.hb.len() / 2) as i32;
+        let loads: String = (0..=2 * hh).map(|t| format!("  let v{t} = B2[wr(qy + {t}u)];\n")).collect();
+        let ssum = |c: i32| -> String {
+            (-hh + 1..=hh).zip(&self.hb).map(|(j, h)| format!("{} * v{}", lit(*h), c - j)).collect::<Vec<_>>().join(" + ")
+        };
+        let (s_lo, s_hi) = (ssum(hh), ssum(hh + 1));
+        let (vm, v0, vp) = (format!("v{}", hh - 1), format!("v{hh}"), format!("v{}", hh + 1));
+        format!(
+            r#"@group(0) @binding(0) var<storage, read> TAB: array<u32>;
+@group(0) @binding(1) var<storage, read> TH: array<u32>;
+@group(0) @binding(2) var<storage, read> B2: array<f32>;
+@group(0) @binding(3) var<storage, read_write> DISP: array<f32>;
+@group(0) @binding(4) var<storage, read_write> RGBA: array<u32>;
+{rows_decl}{rgb}
+// 段 2 の行 r (S2 からの相対) の表示のリングの位置
+fn pos(r: i32) -> u32 {{
+  var p = (i32(TAB[1]) + r) % {cap};
+  if (p < 0) {{ p = p + {cap}; }}
+  return u32(p);
+}}
+// リングの位置 q (< 2·cap) を折り返す
+fn wr(q: u32) -> u32 {{ return select(q, q - {cap}u, q >= {cap}u); }}
+fn keys(mu: f32) -> vec4<f32> {{
+  return vec4<f32>(((-0.5 * mu + 1.0) * mu - 0.5) * mu, (1.5 * mu - 2.5) * mu * mu + 1.0, ((-1.5 * mu + 2.0) * mu + 0.5) * mu,
+                   (0.5 * mu - 0.5) * mu * mu);
+}}
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) g: vec3<u32>, @builtin(workgroup_id) wid: vec3<u32>) {{
+  let ln = wid.y;
+  let row = TAB[{o}u + {o3}u + ln];
+  let x = g.x;
+  if (row >= {h2}u || x >= {w}u) {{ return; }}
+  let th = bitcast<f32>(TH[x * 3u + 2u]);
+  let fs = bitcast<f32>(TAB[{o}u + {md}u + ln]) + bitcast<f32>(TH[x * 3u + 1u]) + th * bitcast<f32>(TAB[{o}u + {o2}u + ln]);
+  let fl = floor(fs);
+  let mu = fs - fl;
+  // 時刻 t = I + mu (8fsc、S2 からの相対)
+  let ii = bitcast<i32>(TAB[{o}u + ln]) + bitcast<i32>(TH[x * 3u]) + i32(fl);
+  let wy = keys(mu);
+  let od = ii & 1;
+  let jj = (ii - od) >> 1u;
+  var yuv: array<f32, 3>;
+  let qy = pos(jj - {hh} + od);
+{loads}  let s0 = {s_lo};
+  let s1 = {s_hi};
+  if (od == 0) {{
+    yuv[0] = wy.x * s0 + wy.y * {v0} + wy.z * s1 + wy.w * {vp};
+  }} else {{
+    yuv[0] = wy.x * {vm} + wy.y * s0 + wy.z * {v0} + wy.w * s1;
+  }}
+  // 色: t / 2 = J + mu2 (段 2 の行)
+  let wc = keys(0.5 * (f32(od) + mu));
+  let q0 = pos(jj - 1);
+  let q1 = wr(q0 + 1u);
+  let q2 = wr(q0 + 2u);
+  let q3 = wr(q0 + 3u);
+  for (var c = 1u; c < 3u; c = c + 1u) {{
+    let pl = c * {cap}u;
+    yuv[c] = wc.x * B2[pl + q0] + wc.y * B2[pl + q1] + wc.z * B2[pl + q2] + wc.w * B2[pl + q3];
+  }}
+  let gone = TAB[{o}u + {o4}u + ln] != 0u;
+  let base = (row * {w}u + x) * 3u;
+  for (var c = 0u; c < 3u; c = c + 1u) {{
+    if (gone) {{ yuv[c] = 0.0; }}
+    let acc = yuv[c];
+    DISP[base + c] = acc;
+{rows_store}  }}
+  RGBA[row * {w}u + x] = rgb8(yuv[0], yuv[1], yuv[2]);
+}}
+"#,
+            rgb = rgb8_src(kc),
+            rows_decl = if collect { "@group(0) @binding(5) var<storage, read_write> ROWS: array<f32>;\n" } else { "" },
+            rows_store = if collect { format!("    ROWS[(ln * {}u + x) * 3u + c] = acc;\n", k.w) } else { String::new() },
+            cap = k.cap2,
+            o2 = 2 * md,
+            o3 = 3 * md,
+            o4 = 4 * md,
+            h2 = k.h2,
+            w = k.w
+        )
+    }
+}
+
 /// 表示の YUV (IRE) → R′G′B′ (0..1 で切る) → RGBA8 の WGSL の関数 rgb8 (`chain.ChainRuntime.rgb` と同じ式)。
 pub fn rgb8_src(k: [f64; 4]) -> String {
     let (kr, kb, us, vs) = (k[0], k[1], k[2], k[3]);
@@ -725,6 +857,17 @@ fn th_words(th: &[f64], p_nom: f64) -> Vec<u32> {
         w.extend_from_slice(&[(fl as i32) as u32, ((v - fl) as f32).to_bits(), (t as f32).to_bits()]);
     }
     w
+}
+
+/// 1H 遅らせた c: Σ_j f[j] c[i − OFF − j] (c[i] = buf[(HC + i)·stride + col])
+fn comb_terms(f: &[f32], hc: u32, off: u32, buf: &str, stride: u32, col: u32) -> String {
+    let t: Vec<String> = f
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| **f != 0.0)
+        .map(|(j, f)| format!("{} * {buf}[(i + {}u) * {stride}u + {col}u]", lit(*f), hc - off - j as u32))
+        .collect();
+    if t.is_empty() { "0.0".into() } else { t.join(" + ") }
 }
 
 // ---- 同期分離 (`compositesim/runtime/sync_gpu.py` と同じ式。ブロック 2048 = 256 スレッド × 8) ----

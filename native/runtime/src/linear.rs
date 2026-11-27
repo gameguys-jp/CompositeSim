@@ -970,7 +970,7 @@ impl LinearBlock {
                 return Ok(prog);
             }
             // 3. 自由応答 w[s] · Pc を足す (と次のフレームの z0)。ring ならリングの面に書く
-            let fs = rec_free_src(self, out_row0 * self.p, commit, ring.map(|r| (r.cap, r.plane0, r.scale)));
+            let fs = rec_free_src(self, out_row0 * self.p, commit, ring.map(|r| (r.cap, r.plane0, r.scale, r.word)));
             let p2 = pipes.get(gpu, &format!("{nm}.rec_free"), &fs)?;
             let mut bufs: Vec<&wgpu::Buffer> = vec![&self.w, &self.tp, out];
             if commit {
@@ -1273,11 +1273,12 @@ fn tile_scan_epi(ts: &TileScan, rd: &dyn Fn(&str) -> String) -> String {
 /// 出力は U サンプルずつワークグループのメモリを通して書く (チャンクの中は連続なので、隣のスレッドが隣の語に書く。
 /// 直接書くより 3090 Ti で 1.5〜2 倍速い)。入力も通せる (CSRT_REC_STAGE) が、L1 に乗るので通さない方が速い。
 /// 遅れたタップは、信号ごとに前の値をレジスタで持ち回す (チャンクの頭で前の行から読む)。
-/// 漸化式のブロックの最後の出力の書き先 (リングの面): RING[(plane0 + q) · cap + (POS[0] + i) mod cap] = scale · y[i, q]。
-/// POS[0] はサンプル 0 のリングの位置 (受像機の段 2 の表の先頭)。
+/// 漸化式のブロックの最後の出力の書き先 (リングの面): RING[(plane0 + q) · cap + (POS[word] + i) mod cap] = scale · y[i, q]。
+/// POS[word] はサンプル 0 のリングの位置 (受像機の段 2 の表の頭)。
 pub struct RingOut<'a> {
     pub buf: &'a wgpu::Buffer,
     pub pos: &'a wgpu::Buffer,
+    pub word: u32,
     pub cap: u32,
     pub plane0: u32,
     pub scale: f32,
@@ -1605,8 +1606,9 @@ fn main(@builtin(local_invocation_id) lid: vec3<u32>) {{
 
 /// 漸化式の 2 回目: 1 スレッド = 1 サンプル。自由応答 w[s] · Pc[:, j·p + q] を出力に足す。
 /// z0 なら、ワークグループ 0 が次のフレームの z0 = w[S] · MM を書く (このディスパッチで Z0 を読むものはない)。
-/// ring = (cap, plane0, scale): 出力 y[i, q] を Y に書き戻さず、RING[(plane0 + q) · cap + (POS[0] + i) mod cap] = scale · y に書く。
-fn rec_free_src(lb: &LinearBlock, c_base: u32, z0: bool, ring: Option<(u32, u32, f32)>) -> String {
+/// ring = (cap, plane0, scale, word): 出力 y[i, q] を Y に書き戻さず、RING[(plane0 + q) · cap + (POS[word] + i) mod cap] = scale · y
+/// に書く。
+fn rec_free_src(lb: &LinearBlock, c_base: u32, z0: bool, ring: Option<(u32, u32, f32, u32)>) -> String {
     let (c, l, p) = (lb.c, lb.l, lb.p);
     let mut s = format!(
         "@group(0) @binding(0) var<storage, read> Wst: array<f32>;\n@group(0) @binding(1) var<storage, read> PC: array<f32>;\n@group(0) @binding(2) var<storage, {}> Y: array<f32>;\n",
@@ -1629,12 +1631,12 @@ fn rec_free_src(lb: &LinearBlock, c_base: u32, z0: bool, ring: Option<(u32, u32,
         s.push_str("  if (wid.x == 0u) {\n    for (var col = lid.x; col < C; col = col + 256u) {\n      var acc = 0.0;\n      for (var i = 0u; i < C; i = i + 1u) { acc = fma(Wst[S * C + i], MM[i * C + col], acc); }\n      Z0[col] = acc;\n    }\n  }\n");
     }
     s.push_str("  let i = wid.x * 256u + lid.x;\n  if (i < S * L) {\n    let s = i / L;\n    let j = i % L;\n");
-    if let Some((cap, _, _)) = ring {
-        let _ = writeln!(s, "    let r = (POS[0] + i) % {cap}u;");
+    if let Some((cap, _, _, w)) = ring {
+        let _ = writeln!(s, "    let r = (POS[{w}] + i) % {cap}u;");
     }
     for q in 0..p {
         let store = match ring {
-            Some((cap, pl0, sc)) => format!("RING[{}u + r] = {} * (Y[o] + acc);", (pl0 + q) * cap, crate::ref1::lit(sc)),
+            Some((cap, pl0, sc, _)) => format!("RING[{}u + r] = {} * (Y[o] + acc);", (pl0 + q) * cap, crate::ref1::lit(sc)),
             None => "Y[o] = Y[o] + acc;".to_string(),
         };
         let _ = writeln!(

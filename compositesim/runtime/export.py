@@ -848,24 +848,35 @@ def export_ref1_light(lm, path: str | Path | None, codes: np.ndarray | None = No
 
 
 def export_receiver(path: str | Path | None, fs: float, config, n: int, lag: int = 4 * 910, L: int = 35, max_lines: int = 1024,
-                    max_draw: int = 512, max_edges: int = 1 << 13, bw: BundleWriter | None = None, L_rec: int | None = None) -> dict:  # fmt: skip
+                    max_draw: int = 512, max_edges: int = 1 << 13, bw: BundleWriter | None = None, L_rec: int | None = None,
+                    light_rx: bool = False) -> dict:  # fmt: skip
     """受像機 (`ReceiverRuntime` と同じ分け方) を本番のランタイムのバンドルに書く。較正は NumPy 版の `Receiver` で済ませる。
 
     線形ブロック r1 (段 1: [hp, vs, c])、r2 (段 2: [輝度, 色])、rd (検波: [U, V]) と、くし形・表示・同期分離の定数、
     遅いパスのパラメータ (`slowpath.PARAMS` の順)、表の最初の行を書く。返り値は書いた次元。
     L: 行列積のブロック (r2) のチャンク長。L_rec: 漸化式のブロック (r1・rd) のチャンク長 (既定は `NATIVE_CHUNK_RX` に近い 4 の倍数)。
+    light_rx: 軽い受像機 (`receiver.light.LightReceiver`、段 2 を 4fsc)。r2 は 2 サンプルを 1 行にまとめた系 (`lift2`、
+    出力 [輝度 (相 phy), 色 (相 0)] と、くし形で輝度が奇数の相なら [色 (相 1)])、rd は 2T で離散化した系、
+    段 2 のくし形は 4fsc の遅延 (comb2_*)。n_y は 4fsc の行、d_out は補償の FIR の遅れを足した値。
     """
     from ..color import KB, KR, U_SCALE, V_SCALE
     from ..receiver.filters import COMP_LATENCY, foh_compensator
     from ..receiver.receiver import Receiver
     from ..timing import VOLTS_PER_IRE
-    from .lti import fold_fir, foh_system, stack
+    from ..receiver.light import LightReceiver
+    from .lti import fold_fir, foh_system, lift2, stack
     from .receiver_rt import HOST_HIST, comb_taps
     from .slowpath import params_from_receiver
 
-    rx = Receiver(fs, config)
+    rx = LightReceiver(fs, config) if light_rx else Receiver(fs, config)
     cfg = rx.config
-    if n % L:
+    dec = 2 if light_rx else 1
+    if n % (2 * dec) or lag % 2:
+        raise ValueError("n は 2·dec の倍数、lag は偶数")
+    n2 = n // dec
+    if light_rx:
+        L = divisor_near(n2, L)
+    if n2 % L:
         raise ValueError("n はチャンク長の倍数")
     own = bw is None
     bw = BundleWriter() if own else bw
@@ -875,25 +886,34 @@ def export_receiver(path: str | Path | None, fs: float, config, n: int, lag: int
     one = np.ones(1)
     s1 = fold_fir(stack([foh_system(f.model, 0, 1) for f in (rx.f_hp, rx.f_sync, rx.f_chroma)]), {0: (0, h), 1: (0, dl)})
     s2 = fold_fir(stack([foh_system(rx.f_luma.model, 0, 1), foh_system(rx.f_chroma2.model, 0, 1)]), {0: (0, h), 1: (0, dl)})
-    sd = fold_fir(stack([foh_system(rx.f_u.model, 0, 1), foh_system(rx.f_v.model, 2, 3)]), {0: (0, h), 1: (0, one), 2: (1, h), 3: (1, one)})
+    fu, fv = (rx.f_u4, rx.f_v4) if light_rx else (rx.f_u, rx.f_v)
+    sd = fold_fir(stack([foh_system(fu.model, 0, 1), foh_system(fv.model, 2, 3)]), {0: (0, h), 1: (0, one), 2: (1, h), 3: (1, one)})
+    comb = cfg.yc == "comb"
+    phy = rx.ph_y if light_rx else 0
+    if light_rx:
+        s2 = lift2(s2, [(0, phy), (1, 0)] + ([(1, 1)] if comb and phy else []))
     x0 = float(cfg.dc_init)
     H = lambda s: max(lag for _, lag in s.taps)  # noqa: E731
     # 漸化式のブロック (r1・rd) は、入力の履歴を 4 行の倍数に、チャンクを 4 の倍数にして、rec_k が入力を vec4 で読めるようにする
     Lr = L_rec or divisor_near(n, NATIVE_CHUNK_RX, mult=4)
+    Lr2 = Lr if dec == 1 else divisor_near(n2, NATIVE_CHUNK_RX, mult=4)
     s1, sd = (_pad_hist(s) if s.d <= REC_MAX_D else s for s in (s1, sd))
     dims = {
         "r1": linear_block(bw, "r1", s1, n, Lr if s1.d <= REC_MAX_D else L, s1.steady_state(np.full(len(s1.taps), x0)),
                            np.full((H(s1), 1), x0)),
-        "r2": linear_block(bw, "r2", s2, n, L, np.zeros(s2.d), np.zeros((H(s2), 1))),
-        "rd": linear_block(bw, "rd", sd, n, Lr if sd.d <= REC_MAX_D else L, np.zeros(sd.d), np.zeros((H(sd), 2))),
+        "r2": linear_block(bw, "r2", s2, n2, L, np.zeros(s2.d), np.zeros((H(s2), dec))),
+        "rd": linear_block(bw, "rd", sd, n2, Lr2 if sd.d <= REC_MAX_D else L, np.zeros(sd.d), np.zeros((H(sd), 2))),
     }  # fmt: skip
-    comb = cfg.yc == "comb"
     off, f = comb_taps(cfg.comb_delay * fs) if comb else (0, np.zeros(1))
+    off2, f2 = comb_taps(cfg.comb_delay * fs / dec) if comb else (0, np.zeros(1))
     W = int(cfg.width)
     xf = (np.arange(W) + 0.5) / W
     ct = rx.carrier
     k = lambda s: f"rx.{s}"  # noqa: E731
     bw.array(k("comb_f"), f)
+    bw.array(k("comb2_f"), f2)
+    if light_rx:
+        bw.array(k("hb"), rx.hb)
     bw.array(k("th"), (rx.h_sample0 + xf * rx.h_span) / rx.P_nom, "f64")
     bw.array(k("sp_params"), params_from_receiver(rx), "f64")
     bw.array(k("ct0"), [ct.t[0], ct.phi[0], ct.omega[0], ct.gain[0], float(ct.on[0])], "f64")
@@ -902,7 +922,9 @@ def export_receiver(path: str | Path | None, fs: float, config, n: int, lag: int
         "n": n, "lag": lag, "cap": 2 * n + 2 * lag, "host_hist": HOST_HIST, "comp_lat": COMP_LATENCY, "comb": int(comb), "comb_off": off,
         "nf": len(f), "hc": off + len(f) - 1 if comb else 1, "comb_gain": rx.comb_gain, "sat2": 2.0 * cfg.saturation,
         "s": cfg.contrast / VOLTS_PER_IRE, "br": cfg.brightness, "hue": np.radians(cfg.hue_deg), "clamp": int(cfg.clamp),
-        "inv_tau_clamp": 1.0 / rx.tau_clamp, "n_y": rx.n_y, "d_out": rx.d_out, "P_nom": rx.P_nom, "KR": KR, "KB": KB, "U_SCALE": U_SCALE,
+        "inv_tau_clamp": 1.0 / rx.tau_clamp, "n_y": rx.ny_rows if light_rx else rx.n_y,
+        "d_out": rx.d_out4 if light_rx else rx.d_out, "dec": dec, "phy": phy, "comb2_off": off2, "nf2": len(f2),
+        "hc2": off2 + len(f2) - 1 if comb else 1, "P_nom": rx.P_nom, "KR": KR, "KB": KB, "U_SCALE": U_SCALE,
         "V_SCALE": V_SCALE, "W": W, "H2": 2 * int(cfg.height),
         "lnr": -1.0 / (cfg.sync_tip_tau * fs), "slice": cfg.sync_slice, "hyst": cfg.sync_hyst, "ML": max_lines, "MD": max_draw,
         "max_edges": max_edges,

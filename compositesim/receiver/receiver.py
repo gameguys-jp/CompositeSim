@@ -287,7 +287,7 @@ class Receiver:
         ss_slpf = compile_circuit(rc_lowpass(r=r_s, c=1.0 / (2 * np.pi * cfg.sync_fc * r_s)))
         ss_bpf = _scaled(compile_circuit(chroma_bpf(cfg.f_sc, cfg.chroma_bw)), 2.0)
         ss_trap = _scaled(compile_circuit(luma_trap(cfg.f_sc, cfg.trap_q)), 2.0)
-        ss_lpf = _scaled(compile_circuit(rx_demod_lpf(cfg.demod_bw)), 2.0)
+        ss_lpf = self.ss_lpf = _scaled(compile_circuit(rx_demod_lpf(cfg.demod_bw)), 2.0)
         # 速いパス 1: 入力 → 結合 (hp)、同期の路、色の路 (バーストの比較用)
         x0 = cfg.dc_init
         self.f_hp = FohFilter(ss_in, T, x0)

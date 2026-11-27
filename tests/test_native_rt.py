@@ -485,6 +485,23 @@ def test_receiver_native_matches_numpy(tmp_path, yc):
     _check_rows(rows, idx, *_fields_rows([f for x in xs for f in ref.feed(x.astype(np.float64))]))
 
 
+@pytest.mark.parametrize("yc", ["comb", "trap"])
+def test_receiver_light_native_matches_numpy(tmp_path, yc):
+    """軽い受像機 (段 2 を 4fsc) を NumPy 版の LightReceiver と描いた行で比べる。くし形は輝度が奇数の相 (r2 の出力 3 つ)。"""
+    from compositesim.receiver import ReceiverConfig
+    from compositesim.receiver.light import LightReceiver
+    from compositesim.runtime.export import export_receiver
+
+    tm, xs = _bars_l0(3)
+    cfg = ReceiverConfig.for_timing(tm, width=640, yc=yc)
+    d = export_receiver(tmp_path, tm.fs, cfg, xs.shape[1], light_rx=True)
+    assert d["dec"] == 2
+    _, info, rows, idx = native_rt.chain_run(tmp_path, len(xs), (d["H2"], d["W"]), xs, max_rows=2000)
+    assert info["late"] == 0
+    ref = LightReceiver(tm.fs, cfg)
+    _check_rows(rows, idx, *_fields_rows([f for x in xs for f in ref.feed(x.astype(np.float64))]))
+
+
 def test_channel_native_matches_numpy(tmp_path):
     """伝送路 (ケーブルの反射、クロストーク、ハム) → 受像機を、NumPy 版の Channel + Receiver と比べる。"""
     from compositesim.channel import Channel, ChannelConfig
@@ -520,7 +537,7 @@ def test_channel_noise_matches_cuda(tmp_path):
     _check_rows(rows, idx, *_fields_rows([f for _ in xs for f in rt.step()]))
 
 
-def _ref1_chain(model, codes, path, reduce=None):
+def _ref1_chain(model, codes, path, reduce=None, light_rx=False):
     """Ref-1 の回路 → 受像機 (くし形) の鎖のバンドルを書く。返り値: (n, start, fs, 受像機の設定, export_chain の返り値)。"""
     from compositesim.receiver import ReceiverConfig
     from compositesim.runtime.export import export_chain
@@ -530,8 +547,29 @@ def _ref1_chain(model, codes, path, reduce=None):
     vt = model.gen.video_timing(fsc)
     n, start, fs = vt.samples_per_frame, vt.frame_offset(0) + LATENCY, 1.0 / model.T
     rcfg = ReceiverConfig.for_timing(vt, width=640, picture=model.gen.picture_window(fsc), yc="comb")
-    d = export_chain(path, fs, n, receiver=rcfg, ref1=Ref1Gpu(model, n, codes, start=start, passes=2, device="cpu"), reduce=reduce)
+    d = export_chain(path, fs, n, receiver=rcfg, ref1=Ref1Gpu(model, n, codes, start=start, passes=2, device="cpu"), reduce=reduce,
+                     light_rx=light_rx)  # fmt: skip
     return n, start, fs, rcfg, d
+
+
+@pytest.mark.skipif(not torch_cuda(), reason="CUDA がない")
+def test_ref1_chain_light_rx_matches_numpy(ref1_bundle, tmp_path):
+    """Ref-1 の鎖 + 軽い受像機を、CUDA 版の Ref-1 の出力を NumPy 版の LightReceiver に通したものと比べる
+    (Ref-1 の格子では 4fsc の 1H が整数でなく、段 2 のくし形が小数の遅延になる)。"""
+    import torch
+
+    from compositesim.receiver.light import LightReceiver
+    from compositesim.runtime.ref1_gpu import Ref1Gpu
+
+    model, codes = ref1_bundle[:2]
+    n, start, fs, rcfg, d = _ref1_chain(model, codes, tmp_path, light_rx=True)
+    assert d["rx"]["nf2"] > 1
+    _, info, rows, idx = native_rt.chain_run(tmp_path, 3, (d["rx"]["H2"], d["rx"]["W"]), max_rows=2000)
+    assert info["late"] == 0
+    g = Ref1Gpu(model, n, codes, start=start, passes=2)
+    ref = LightReceiver(fs, rcfg)
+    fields = [f for _ in range(3) for f in ref.feed(g.step().detach().to("cpu", torch.float64).numpy())]
+    _check_rows(rows, idx, *_fields_rows(fields))
 
 
 @pytest.mark.skipif(not torch_cuda(), reason="CUDA がない")

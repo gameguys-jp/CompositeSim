@@ -139,6 +139,46 @@ def stack(systems: list[TapSystem]) -> TapSystem:
     return TapSystem(A, B, C, D, taps)
 
 
+def lift2(sys: TapSystem, outs: list[tuple[int, int]]) -> TapSystem:
+    """2 サンプルを 1 行にまとめた系 (半分の速さで回す。結果は元の系と同じ)。
+
+    行 m の入力の語 2s + w は、元の信号 s のサンプル 2m + w。状態は X[m] = x[2m]。
+    outs[q] = (元の出力の番号, 相 e): 行 m の出力 q は、元の出力の サンプル 2m + e の値。
+    X[m+1] = A² X[m] + A B v[2m] + B v[2m+1]、y[2m] = C X[m] + D v[2m]、y[2m+1] = C A X[m] + C B v[2m] + D v[2m+1]。
+    """
+    A, B, C, D = sys.A, sys.B, sys.C, sys.D
+    taps: list[tuple[int, int]] = []
+    cols = []  # (元の列 j, 相 e, 新しいタップの番号)
+    for j, (s, lag) in enumerate(sys.taps):
+        for e in (0, 1):
+            q = e - lag
+            w = q % 2
+            t = (2 * s + w, (w - q) // 2)
+            if t not in taps:
+                taps.append(t)
+            cols.append((j, e, taps.index(t)))
+    d = A.shape[0]
+    Bl = np.zeros((d, len(taps)))
+    Cl = np.zeros((len(outs), d))
+    Dl = np.zeros((len(outs), len(taps)))
+    AB = A @ B
+    for j, e, t in cols:
+        Bl[:, t] += AB[:, j] if e == 0 else B[:, j]
+    for r, (o, ph) in enumerate(outs):
+        if ph == 0:
+            Cl[r] = C[o]
+            for j, e, t in cols:
+                if e == 0:
+                    Dl[r, t] += D[o, j]
+        else:
+            Cl[r] = C[o] @ A
+            CB = C[o] @ B
+            for j, e, t in cols:
+                Dl[r, t] += CB[j] if e == 0 else D[o, j]
+    order = sorted(range(len(taps)), key=lambda i: (taps[i][1], taps[i][0]))
+    return TapSystem(A @ A, Bl[:, order], Cl, Dl[:, order], [taps[i] for i in order])
+
+
 @dataclass
 class Reduced:
     """`reduce_balanced` の結果。sys は縮めた系、Ti は元の状態 → 縮めた状態の写像 (定常でない初期状態用)。"""

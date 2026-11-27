@@ -24,6 +24,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   (表示はモード C と PSNR 41〜54 dB。実機での計測はまだ)。遅いモードを出力のカーネルに融合して GPU 0.33 ms (生成側は 4 起動で、
   DRAM に書くのは出力だけ)。受像機の DRAM の読み書きを結果を変えない融合で 1 フィールド 125 → 80 MB ほどにして、
   GPU はモード C 0.68 ms (`--reduce 3e-6` で 0.67 ms、モード A 1.11 ms)、モード L 0.29 ms (PLAN §9)。
+  モード L の既定を、段 2 を 4fsc で回す軽い受像機 (`receiver/light.py`) にして、G2 0.147 → 0.113 ms、GPU 計 0.24 ms (表示はモード C と PSNR 41〜46 dB)。
   次は Phase 7 の残り (Ref-2 / Ref-3 など)。
 - 決定事項、根拠、ロードマップ、進捗は `docs/PLAN.md` にある。設計判断を変えたときは `docs/PLAN.md` も更新する。
 
@@ -37,7 +38,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   - ngspice との比較を除く: `python -m pytest -q -m "not ngspice"` (ngspice が見つからなければ自動でスキップ)
   - GPU のテストは CUDA がなければスキップ
   - モード L (`test_ref1_light.py`) は係数を `out/cache` に保存して使い回す。なければ作成に 2 分ほど (非線形の鎖を数フレーム)。
-  - 縮約の単体 (`test_reduce.py`) は数秒。本番のランタイムのテスト (`test_native_rt.py`) は 1 分ほど (cargo がなく DLL もなければスキップ。CUDA 版との比較は CUDA がなければスキップ)。
+  - 軽い受像機 (`test_receiver_light.py`) は 10 秒ほど。縮約の単体 (`test_reduce.py`) は数秒。本番のランタイムのテスト (`test_native_rt.py`) は 1 分ほど (cargo がなく DLL もなければスキップ。CUDA 版との比較は CUDA がなければスキップ)。
     リンクの試験は `native/tv` を初回に cargo でビルドする (数分)。gcc がなければ C の例とリンクの試験はスキップ。
   - ランタイムのテスト (`test_runtime.py`) は 15 秒ほど。受像機のテストは Rust の遅いパスを使う (cargo がなく DLL もなければスキップ)。
     Ref-1 のテストは表の参照の 1 フィールドを `out/cache` に保存して使い回す。
@@ -76,6 +77,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   - `--reduce [TOL]`: モード C。Ref-1 の線形ブロックを平衡化で縮め、変調器の表の弱い項を 16 ビットにするか落としたバンドルにする
     (誤差の上限 TOL [V]、既定 1e-7)。
   - `--light [DS]`: モード L。生成側を灰色の絵のまわりで線形化したバンドルにする (遅いモードの数 DS、既定 10)。
+  - `--light-rx` / `--no-light-rx`: 受像機を軽い版 (段 2 を 4fsc) にするか。既定は `--light` のときだけ軽い版。
   - `native/runtime` も初回 (またはソースが新しいとき) に cargo で自動ビルドされる。動いている Python が DLL を読み込んでいるとビルドに失敗する。
 - C の組み込み例 (`native/runtime` で): `gcc -O2 -std=c11 -Iinclude examples/emu_demo.c target/release/compositesim_rt.dll -o emu_demo.exe`、
   実行は `emu_demo BUNDLE FRAMES OUT.ppm` (DLL を PATH に置く)。BUNDLE は Ref-1 の鎖 (`runtime --native` の `--out`/bundle でよい)。
@@ -174,6 +176,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   - 段 2 の表は float64 の 1 本の配列 (`receiver_rt.py` / `rx_kernels.py` の冒頭に並び)。時刻は昇順で、後ろは +inf で埋める。
 - `ReceiverRuntime` は NumPy 版の `Receiver` を継承する。回路・較正・定数は共有し、GPU 版は同じフィルタを FOH のタップ系 (`lti.foh_system`) にする。
   受像機の式を変えたら、`Receiver._slow_step` と `native/slowpath/src/lib.rs` の両方を直す (`slowpath.py` の PARAMS / RECORD の順番も)。
+  段 2 や表示の式を変えたら、軽い受像機 (`receiver/light.py` の `LightReceiver`) と `receiver.rs` の dec = 2 の形もそろえる。
 - 線形部 (`ChunkedLinear`、`StreamLti`):
   - `scan="auto"` (CUDA の float32) は、チャンクをまたぐ伝搬をモーダル形でスキャンする (`DiagScan`)。遅いモード (|λ|^{J·L} ≥ 1e-10) だけ走らせ、
     それより速いモードは射影で前の J チャンクの寄与だけを持つ (J = 1〜`max_terms`、低ランクの群をスキャンの「写す列」で)。
@@ -238,6 +241,14 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
     (THR はブロックの最後のサンプルの値だけ)。
   - 段 1 → 段 2 のリング B1 は hp だけ。副搬送波の位相とキラーの利得は stage2_mid が表から作る (lookup は r2 の入力だけ書く)。
   - 表示のリング B2 は面ごと (Y・U・V に cap ずつ)。輝度は stage2_mid がリングの位置 i + ny に、色は rd の rec_free が倍率 S をかけて書く。
+- 軽い受像機 (`LightReceiver`、`export_receiver(light_rx=True)`、バンドルの `rx.dec` = 2。PLAN §4.3):
+  - 段 2 の行 m = 内部の番号 S2 + 2m。r2 は 2 サンプルを 1 行にまとめた系 (`lti.lift2`、入力は 8fsc の並びのまま 1 行 2 語)。
+    出力は [輝度 (相 `phy`)、色 (相 0)] (くし形で phy = 1 なら [色 (相 1)] を足して 3 つ)。
+  - くし形 (`comb2_*`、4fsc の 1H)・検波・LPF (2T で離散化) と表示のリング (cap / 2 行、位置は表の語 1) は 4fsc。
+    `n_y` は 4fsc の行、`d_out` は補償の FIR の遅れ (2 倍) を足した値。
+  - 表示: 輝度は 8fsc の 3 次補間 (奇数の点は半サンプルの補間 `rx.hb`、片側 `HB_HALF` = 8)、色は 4fsc の 3 次補間。
+    描く行がそろう判定と `gone` は窓の分 (2·HB_HALF サンプル) を足す。
+  - 元の受像機 (dec = 1) の表示は前とビット単位で同じ (段 2 のくし形は `comb2_*`。前の版のバンドルは段 1 の値を使う)。
 - 縮約 (モード C、`export.ref1_reduced`、`lti.reduce_balanced`): 平衡化 + 特異摂動 (直流は元と同じ)。入力の重みは実行時に取りうる範囲の上限。
   遅いモード (|λ| > 0.99) は分けて平衡化する (まとめると数値の誤差が上限を超える)。縮めるのはオフラインだけで、ランタイムのコードは同じ。
 - 変調器の表は、項 (チャンネル t、成分 j: F か H_j) を u32 の枠に詰めた `ref1.mod_pk` と枠の並び `ref1.mod_slots`

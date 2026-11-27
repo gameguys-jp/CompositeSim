@@ -477,8 +477,12 @@ def _runtime_native(args, source, fs: float, n: int, channel, cfg, interlaced: b
     outdir = Path(args.out)
     bundle = outdir / "bundle"
     host = isinstance(source, np.ndarray)
-    d = export_chain(bundle, fs, n, channel=channel, receiver=cfg, ref1=None if host else source, reduce=args.reduce, ref1_codes=codes)
+    light_rx = args.light_rx if args.light_rx is not None else args.light is not None
+    d = export_chain(bundle, fs, n, channel=channel, receiver=cfg, ref1=None if host else source, reduce=args.reduce, ref1_codes=codes,
+                     light_rx=light_rx)  # fmt: skip
     shape = (d["rx"]["H2"], d["rx"]["W"])
+    if light_rx:
+        print("受像機: 軽い版 (段 2 を 4fsc、receiver/light.py)")
     print(f"バンドル {bundle.resolve()} (準備 {time.perf_counter() - t0:.1f} s)")
     if "ref1" in d and args.reduce:
         dm = d["ref1"]["dims"]
@@ -647,6 +651,8 @@ def main() -> None:
                     help="--native の Ref-1 の線形ブロックを平衡化で縮め、変調器の表の弱い項を落とす (モード C、誤差の上限 TOL [V]、既定 1e-7)")
     ru.add_argument("--light", type=int, nargs="?", const=10, default=None, metavar="DS",
                     help="--native の Ref-1 を軽い版にする (モード L: 灰色の絵のまわりで線形化、遅いモード DS 個、既定 10)")
+    ru.add_argument("--light-rx", action=argparse.BooleanOptionalAction, default=None,
+                    help="--native の受像機を軽い版にする (段 2 を 4fsc。既定は --light のときだけ)")
     ru.add_argument("--anim", action="store_true", help="--native の Ref-1 で、動く四角の画素を毎フレーム渡す (anim.gif を出す)")
     ru.add_argument("--scale", type=int, default=1)
     ru.add_argument("--out", default="out/runtime")
