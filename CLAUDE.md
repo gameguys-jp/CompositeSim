@@ -31,6 +31,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   1 フレームの CPU の仕事 (プロセス全体) が 1.1〜1.2 → 0.6〜0.65 ms (表示はビット単位で同じ)。
   参照回路 Ref-2 (デジタル位相選択型: 6fsc の両エッジで 12 相、2 レベルの切り替え) の Python 側を作り、ngspice・L0・受像機と比べた
   (PLAN §6.1)。Ref-2 を本番のランタイムに移した (生成側の GPU 0.18 ms、Ref2Model と 4.5e-6 V。PLAN §6.1・§9)。
+  実機 (Snapdragon G3x Gen 2、AYANEO Pocket S) で測った: Ref-2 とモード L は 59.94 Hz に間に合う (1 GHz に換算した GPU の計
+  6.3・4.0 ms)、モード C は間に合わない (16.5 ms)。携帯機の調速器は GPU が空く時間があるとクロックを上げない (PLAN §9)。
   次は Phase 7 の残り (Ref-3 など)。
 - 決定事項、根拠、ロードマップ、進捗は `docs/PLAN.md` にある。設計判断を変えたときは `docs/PLAN.md` も更新する。
 
@@ -94,6 +96,14 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 - C の組み込み例 (`native/runtime` で): `gcc -O2 -std=c11 -Iinclude examples/emu_demo.c target/release/compositesim_rt.dll -o emu_demo.exe`、
   実行は `emu_demo BUNDLE FRAMES OUT.ppm [EMU_MS]` (DLL を PATH に置く)。BUNDLE は Ref-1 の鎖 (`runtime --native` の `--out`/bundle でよい)。
   EMU_MS (例 8) でエミュレータの 1 フレームの仕事の代わりに回り続け、1 フレームで CPU が止まる時間を測る。
+- 実機 (Android) での計測 (`native/runtime/examples/bench.rs`。PLAN §9):
+  - ビルド: `native/runtime` で `cargo ndk -t arm64-v8a -P 33 build --release --example bench` (`ANDROID_NDK_HOME` に NDK
+    (`%LOCALAPPDATA%\Android\Sdk\ndk\28.2.13676358`)。`aarch64-linux-android` のターゲットと cargo-ndk は入れてある)。
+    adb は `%LOCALAPPDATA%\Android\Sdk\platform-tools\adb.exe`。
+  - バンドル (`runtime --native` の `--out`/bundle) とバイナリを adb で `/data/local/tmp/csrt` に送り (送った後に chmod 755)、
+    `csrt_bench BUNDLE --pix random --warm 10 --emu-ms 0` (Git Bash では `MSYS_NO_PATHCONV=1`。端末のパスが Windows のパスに化ける)。
+  - 携帯機の GPU は負荷が続かないとクロックが上がらない (`--warm`)。時間はクロックにほぼ反比例するので、出力のクロックと一緒に見る。
+    端末の性能モードで CPU・GPU の上限が変わる。adb のシェルから起動したプロセスは小さいコアに置かれやすい。
 - Vulkan の検証レイヤー (Vulkan SDK 1.4.363.1 を入れてある): 環境変数 `VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation`、
   同期の検証は `VK_KHRONOS_VALIDATION_VALIDATE_SYNC=1`・`VK_KHRONOS_VALIDATION_SYNCVAL_FULL_VALIDATION=1`、
   出力は `VK_KHRONOS_VALIDATION_DEBUG_ACTION=VK_DBG_LAYER_ACTION_LOG_MSG` で標準出力に (`..._LOG_FILENAME` はインスタンスを作るたびに
