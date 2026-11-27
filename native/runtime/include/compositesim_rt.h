@@ -21,6 +21,8 @@
  *   - 遅延 0 にしたいときは submit の後に csrt_chain_flush を呼ぶ (そのフレームの仕事が終わるまで待つ)。
  *   - csrt_chain_step は 1 フレームを呼び出し側のスレッドで同期で済ませる (検証用。submit の後で使うときは先に flush する)。
  *   - 環境変数 CSRT_WORKER=0 なら作業のスレッドを使わない (submit が前のフレームの遅いパスと段 2、このフレームの段 1 を送る)。
+ *   - Vulkan では、段 1・段 2 のコマンドバッファを最初に 1 回だけ記録して毎フレーム送り直す (wgpu を通さない。1 フレームの CPU の
+ *     仕事が 0.4 ms ほど減る)。環境変数 CSRT_VK=0 なら wgpu で毎フレーム記録して送る (表示はビット単位で同じ)。
  *
  * 戻り値が int32_t の関数は、成功で 0、失敗で 0 以外を返し、err (err_len バイト、NUL 終端の UTF-8) に理由を書く。
  * 同じ鎖を複数のスレッドから同時に呼ばないこと。
@@ -86,7 +88,8 @@ int32_t csrt_chain_map_rgba(const CsrtChain *c, const uint32_t **pix, char *err,
 /* 表示の YUV (IRE、2H · W · 3 個)。GPU の完了をすべて待つ (検証用)。 */
 int32_t csrt_chain_read_yuv(const CsrtChain *c, float *out, size_t n_out, char *err, size_t err_len);
 
-/* 状態と最後のフレームの CPU の時間 (JSON): gpu, frames, late, lines, worker (作業のスレッドなら 1), encode1_us, wait1_us, slow_us,
+/* 状態と最後のフレームの CPU の時間 (JSON): gpu, frames, late, lines, worker (作業のスレッドなら 1),
+   vk (Vulkan を直接使う経路なら 1。記録しておいたコマンドバッファを送る), encode1_us, wait1_us, slow_us,
    tables_us, encode2_us (ここまでは作業のスレッドの時間), total_us (submit / step の呼び出し), wait_worker_us (submit が前のフレームを待った時間) */
 void csrt_chain_info(const CsrtChain *c, char *info, size_t info_len);
 

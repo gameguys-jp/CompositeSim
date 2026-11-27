@@ -800,6 +800,39 @@ def test_native_chain_worker(tmp_path, monkeypatch):
         o.close()
 
 
+def test_native_chain_vk_matches_wgpu(ref1_bundle, tmp_path, monkeypatch):
+    """Vulkan を直接使う経路 (既定。記録しておいたコマンドバッファを送る) と wgpu の経路 (CSRT_VK=0) で、鎖の表示が
+    ビット単位で同じ (同じ SPIR-V と起動の順。画素の書き込み、パイプライン、同期、読み戻し、YUV の読み出し)。"""
+    model, codes = ref1_bundle[:2]
+    _ref1_chain(model, codes, tmp_path)
+    frames = [_moving_box(codes, f) for f in range(4)]
+    out = {}
+    for vk in ("1", "0"):
+        monkeypatch.setenv("CSRT_VK", vk)
+        c = native_rt.NativeChain(tmp_path)
+        bits = c.pixel_size()[2]
+        got = []
+        for f in frames:
+            c.set_pixels(_code16(f, bits))
+            c.submit()
+            got.append(c.rgba().copy())
+        c.flush()
+        got.append(c.rgba_mapped().copy())
+        for f in frames[:2]:
+            c.set_pixels(_code16(f, bits))
+            c.step()
+            got.append(c.rgba(0, 2))
+        got.append(c.yuv())
+        out[vk] = (c.info()["vk"], got)
+        c.close()
+    if out["1"][0] == 0:
+        pytest.skip("Vulkan を直接使う経路が使えない (Vulkan でない)")
+    assert out["0"][0] == 0
+    for i, (x, y) in enumerate(zip(out["1"][1], out["0"][1])):
+        assert np.array_equal(x, y), i
+    assert not np.array_equal(out["1"][1][0], out["1"][1][3])
+
+
 def _demo_frame(w: int, h: int, f: int) -> np.ndarray:
     """`examples/emu_demo.c` の make_frame と同じ画素 (RGBA8、(h, w) の uint32)。"""
     x, y = np.meshgrid(np.arange(w, dtype=np.uint32), np.arange(h, dtype=np.uint32))

@@ -27,6 +27,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   モード L の既定を、段 2 を 4fsc で回す軽い受像機 (`receiver/light.py`) にして、G2 0.147 → 0.113 ms、GPU 計 0.24 ms (表示はモード C と PSNR 41〜46 dB)。
   CPU 側: 遅いパスを 1 フィールド 0.26〜0.30 → 0.14 ms に。1 フレームの GPU の仕事 (記録・送信・遅いパス・読み戻しの map) を鎖の中の
   作業のスレッドに移し、エミュレータのスレッドが止まるのは 1 フレーム 0.77〜0.93 → 0.15〜0.20 ms (`read_rgba`)、0.05 ms (`map_rgba`)。
+  Vulkan では wgpu を通さずに、記録しておいたコマンドバッファを毎フレーム送る経路 (`native/runtime/src/vk.rs`) にして、
+  1 フレームの CPU の仕事 (プロセス全体) が 1.1〜1.2 → 0.6〜0.65 ms (表示はビット単位で同じ)。
   次は Phase 7 の残り (Ref-2 / Ref-3 など)。
 - 決定事項、根拠、ロードマップ、進捗は `docs/PLAN.md` にある。設計判断を変えたときは `docs/PLAN.md` も更新する。
 
@@ -200,12 +202,22 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   受像機・伝送路・Ref-1 の式や較正を変えたら、書き出し (`export_*`) と WGSL の生成 (`receiver.rs`、`channel.rs`、`ref1.rs`) の両方を直す。
 - WGSL は Rust の文字列で定数を焼き込んで生成する。シェーダの中では float64 を使わない:
   - 段 2 の表の時刻は S2 (段 2 の先頭) からの相対値 (整数部 + f32 の小数部)。位相は u32 の固定小数点の周期 (wrap で足す)。
-- 起動の列は `Program` (計算パスは 1 つ)。毎フレーム記録し直して送る (CUDA Graph はない)。
+- 起動の列は `Program` (計算パスは 1 つ)。Vulkan では最初の `run` で 1 本のコマンドバッファに記録し (`Baked`)、毎回それを送る
+  (下の「Vulkan を直接使う経路」)。ほかのバックエンドは毎フレーム wgpu で記録し直して送る。
   - 同じバッファの中の履歴の写しは `copy_within` / `prog.defer` で集め、最後に `prog.finish(gpu, pipes)` で 1 起動にまとめる
     (`finish` を呼ばずに `encode` すると assert で止まる)。
   - 自動レイアウトはシェーダで使わない束縛を落とす。条件で使わない束縛は `_ = &X;` で残す。1 次元の起動は 65535 グループまで。
   - フレームをまたぐ小さな状態 (同期分離など) は、フレームの偶奇で二重にする (読む側と書く側を分ける)。
-- 起動の数を増やさない: CPU の記録は 1 起動 4〜5 µs、送信は 1 回 40〜50 µs。新しい処理は前後のカーネルに融合する。
+- 起動の数を増やさない (GPU の時間。wgpu の経路では CPU の記録も 1 起動 4〜5 µs、送信は 1 回 40〜50 µs)。新しい処理は前後のカーネルに融合する。
+- Vulkan を直接使う経路 (`vk.rs`。`Gpu::new` で既定。`CSRT_VK=0`、`checked`、窓のアプリ (`Gpu::from_adapter`) は wgpu。PLAN §4.3):
+  - wgpu が作ったデバイス・キュー・バッファの生のハンドルを借り、パイプラインと記述子セットは自前で作る。SPIR-V は wgpu-hal と
+    同じ naga の設定 (範囲検査なし、束縛は使うものを順に詰めた番号) で作り、wgpu の経路と表示がビット単位で同じ
+    (`test_native_chain_vk_matches_wgpu`)。wgpu を上げたら wgpu-hal の `naga_options`・`compile_stage`・`create_pipeline_layout` と見比べる。
+  - `Program` の操作は `dispatch`・`copy`・`append` で足す (記録したコマンドバッファを捨てる)。`ops` を直接いじらない。
+  - 書き込み (`Gpu::write`) はステージングの区画に写してコピー (区画とコピーの並びが前と同じなら、コピーのコマンドバッファも使い回す)。
+    読み戻し用のバッファ (`Gpu::readback`) は作ったときから map したまま。`Gpu::map_wait_sub`・`Gpu::unmap` を使う (直接 `unmap` しない)。
+  - バッファは作るときに 0 を書く (wgpu の遅延の 0 初期化が効かない)。wgpu で送るとき (`Gpu::read`) は `Direct::quiesce` のロックを持つ。
+  - 同期: 記録の先頭と最後に全体のバリア。中は、前のバリアの後に書いたバッファを読む・書く、または読んだバッファを書く操作の前だけ。
 - 雑音は WGSL の Philox4x32-10 で、Triton の `tl.randn` と同じ列 (CUDA 版と一致する。シードは [0, 2^31))。
 - エミュレータ向けは `csrt_chain_*` の C ABI。`submit` (パイプライン、表示は 1 フレーム遅れる) の後で `step` を使うときは `flush` する。
   - `submit` は 1 フレームの GPU の仕事を鎖の中の作業のスレッド (`chain.rs` の `Worker`、`Back::frame`) に渡すだけ。GPU の側

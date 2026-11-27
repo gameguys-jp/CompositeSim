@@ -261,6 +261,7 @@ dependencies = [
 name = "compositesim_rt"
 version = "0.1.0"
 dependencies = [
+ "ash",
  "bytemuck",
  "compositesim_slow",
  "pollster",

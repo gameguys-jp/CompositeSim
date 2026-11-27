@@ -208,8 +208,8 @@ impl Receiver {
             b1: f32b("b1", k.cap as u64, 1),
             hc: f32b("hc", k.hh as u64 + n, 2),
             fp: gpu.storage("fp", 16),
-            rb_hc: gpu.readback("rb_hc", 8 * (k.hh as u64 + n)),
-            rb_e: gpu.readback("rb_e", 4 * (1 + 3 * k.me as u64)),
+            rb_hc: gpu.readback("rb_hc", 8 * (k.hh as u64 + n))?,
+            rb_e: gpu.readback("rb_e", 4 * (1 + 3 * k.me as u64))?,
             tab: gpu.storage("tab", 4 * (TAB_HEAD + 11 * k.ml + 5 * k.md) as u64),
             r2in: f32b("r2in", r2.h as u64 * r2.n_sig as u64 + n, 1),
             y2: f32b("y2", k.hc2 as u64 + k.n2 as u64, r2.p as u64),
@@ -330,8 +330,8 @@ impl Receiver {
         gpu.map_wait(&[&self.rb_hc, &self.rb_e])?;
         let t1 = std::time::Instant::now();
         let res = self.slow_mapped();
-        self.rb_hc.unmap();
-        self.rb_e.unmap();
+        gpu.unmap(&self.rb_hc);
+        gpu.unmap(&self.rb_e);
         res?;
         self.k1 += n as i64;
         let s2 = self.k1 - n as i64 - lag;

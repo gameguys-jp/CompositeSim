@@ -1,17 +1,55 @@
 //! wgpu の初期化と、バッファ・パイプライン・1 フレーム分のコマンドの組み立て。
 //!
-//! 1 フレームの処理は「操作」(計算シェーダの起動、バッファのコピー) の並び (`Program`) にしておき、毎回コマンドバッファに
-//! 書いて投入する (wgpu のコマンドバッファは使い回せない。書くのは数十個の起動なので CPU の負荷は小さい)。
-//! 計測するときは起動ごとに計算パスを分けてタイムスタンプを取る。
+//! 1 フレームの処理は「操作」(計算シェーダの起動、バッファのコピー) の並び (`Program`) にしておく。
+//! - Vulkan では、Vulkan を直接使う経路 (`vk.rs`) で操作の並びを 1 回だけコマンドバッファに記録し、毎回それを送る
+//!   (wgpu の記録と送信は 1 起動 6〜8 µs、1 回 30〜120 µs かかる。PLAN §4.3)。環境変数 `CSRT_VK=0` で使わない。
+//!   範囲検査つき (`checked`) と、窓に描くアプリ (`from_adapter`) も使わない。
+//! - それ以外は、毎回 wgpu のコマンドバッファに書いて投入する (wgpu のコマンドバッファは使い回せない)。
+//! 計測するときは起動ごとにタイムスタンプを取る。
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use wgpu::util::DeviceExt;
 
+use crate::vk::{Baked, Direct};
+
 pub type Res<T> = Result<T, String>;
 
+/// 送信 (完了を待つときに使う)
+#[derive(Clone, Debug)]
+pub enum Sub {
+    Wgpu(wgpu::SubmissionIndex),
+    /// Vulkan を直接使う経路の送信 (タイムライン・セマフォの値)
+    Vk(u64),
+}
+
+/// 計算パイプライン
+#[derive(Clone)]
+pub enum Pipe {
+    Wgpu(wgpu::ComputePipeline),
+    Vk(Arc<crate::vk::Pipe>),
+}
+
+impl Pipe {
+    pub fn vk(&self) -> Res<&Arc<crate::vk::Pipe>> {
+        match self {
+            Pipe::Vk(p) => Ok(p),
+            Pipe::Wgpu(_) => Err("wgpu のパイプラインを Vulkan の経路で使おうとしました".into()),
+        }
+    }
+
+    fn wgpu(&self) -> &wgpu::ComputePipeline {
+        match self {
+            Pipe::Wgpu(p) => p,
+            Pipe::Vk(_) => panic!("Vulkan の経路のパイプラインを wgpu で使おうとしました"),
+        }
+    }
+}
+
 pub struct Gpu {
+    /// Vulkan を直接使う経路 (None: wgpu で毎回記録して送る)
+    pub vk: Option<Direct>,
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
     pub info: String,
@@ -24,6 +62,7 @@ impl Gpu {
     /// backend: "vulkan" | "dx12" | "metal" | "" (既定: Vulkan があれば Vulkan、なければ Metal / DX12)。
     /// DX12 は既定のシェーダコンパイラ (FXC) だと行列積のシェーダのコンパイルに十数分かかるので、既定では後回しにする
     /// (DX12 を使うときは dxcompiler.dll を PATH に置くと DXC になる)。
+    /// Vulkan で checked でなければ、Vulkan を直接使う経路にする (`CSRT_VK=0` で使わない)。
     pub fn new(backend: &str, checked: bool) -> Res<Arc<Gpu>> {
         let mut found = None;
         for &b in Self::backend_order(backend)? {
@@ -40,7 +79,8 @@ impl Gpu {
                 break;
             }
         }
-        Self::from_adapter(&found.ok_or("GPU のアダプタがありません")?, checked)
+        let direct = !checked && std::env::var("CSRT_VK").map_or(true, |v| v != "0");
+        Self::open(&found.ok_or("GPU のアダプタがありません")?, checked, direct)
     }
 
     /// バックエンドを探す順番 (`new` の backend と同じ指定)。窓に描くアプリが自分でインスタンスを作るときに使う。
@@ -54,8 +94,12 @@ impl Gpu {
         })
     }
 
-    /// 選んだアダプタからデバイスを作る (窓に描くアプリは、窓の surface に合うアダプタを渡す)。
+    /// 選んだアダプタからデバイスを作る (窓に描くアプリは、窓の surface に合うアダプタを渡す)。wgpu で記録して送る。
     pub fn from_adapter(adapter: &wgpu::Adapter, checked: bool) -> Res<Arc<Gpu>> {
+        Self::open(adapter, checked, false)
+    }
+
+    fn open(adapter: &wgpu::Adapter, checked: bool, direct: bool) -> Res<Arc<Gpu>> {
         let ai = adapter.get_info();
         let features = adapter.features() & wgpu::Features::TIMESTAMP_QUERY;
         let limits = adapter.limits();
@@ -68,11 +112,23 @@ impl Gpu {
             trace: Default::default(),
         }))
         .map_err(|e| format!("デバイスを作れません: {e}"))?;
+        let vk = if direct { Direct::new(&device, &queue)? } else { None };
+        let mut timestamps = features.contains(wgpu::Features::TIMESTAMP_QUERY);
+        if let Some(d) = &vk {
+            timestamps = d.timestamps();
+        }
         Ok(Arc::new(Gpu {
+            info: format!(
+                "{} ({:?}, {:?}{})",
+                ai.name,
+                ai.backend,
+                ai.device_type,
+                if vk.is_some() { ", Vulkan 直接" } else { "" }
+            ),
+            vk,
             device,
             queue,
-            info: format!("{} ({:?}, {:?})", ai.name, ai.backend, ai.device_type),
-            timestamps: features.contains(wgpu::Features::TIMESTAMP_QUERY),
+            timestamps,
             checked,
         }))
     }
@@ -96,12 +152,18 @@ impl Gpu {
 
     pub fn storage(&self, label: &str, bytes: u64) -> wgpu::Buffer {
         self.pad_before(label);
-        self.device.create_buffer(&wgpu::BufferDescriptor {
+        // Vulkan を直接使う経路では wgpu の遅延の 0 初期化が効かないので、作るときに 0 を書く (map したまま作って閉じる)
+        let b = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some(label),
             size: bytes.max(4).next_multiple_of(4),
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        })
+            mapped_at_creation: self.vk.is_some(),
+        });
+        if let Some(d) = &self.vk {
+            b.unmap();
+            d.mark_dirty();
+        }
+        b
     }
 
     pub fn upload<T: bytemuck::Pod>(&self, label: &str, data: &[T]) -> wgpu::Buffer {
@@ -110,15 +172,24 @@ impl Gpu {
             return self.storage(label, 4);
         }
         self.pad_before(label);
-        self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        let b = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some(label),
             contents: bytes,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
-        })
+        });
+        if let Some(d) = &self.vk {
+            d.mark_dirty();
+        }
+        b
     }
 
+    /// buf に書く (次の送信の前に効く)。
     pub fn write<T: bytemuck::Pod>(&self, buf: &wgpu::Buffer, offset_elems: u64, data: &[T]) {
-        self.queue.write_buffer(buf, offset_elems * std::mem::size_of::<T>() as u64, bytemuck::cast_slice(data));
+        let off = offset_elems * std::mem::size_of::<T>() as u64;
+        match &self.vk {
+            Some(d) => d.write(buf, off, bytemuck::cast_slice(data)),
+            None => self.queue.write_buffer(buf, off, bytemuck::cast_slice(data)),
+        }
     }
 
     /// buf の [offset, offset + count) (要素単位) を CPU に読む (GPU の完了を待つ)。
@@ -128,6 +199,11 @@ impl Gpu {
         if bytes == 0 {
             return Ok(Vec::new());
         }
+        // Vulkan を直接使う経路: 送ったものを済ませ、ロックを持ったまま wgpu で読む
+        let _quiet = match &self.vk {
+            Some(d) => Some(d.quiesce()?),
+            None => None,
+        };
         let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("staging"),
             size: bytes.next_multiple_of(4),
@@ -152,18 +228,60 @@ impl Gpu {
         Ok(out)
     }
 
-    /// CPU に読み戻す用のバッファ (MAP_READ)。`Program::copy` で書いて `map_into` で読む。
-    pub fn readback(&self, label: &str, bytes: u64) -> wgpu::Buffer {
-        self.device.create_buffer(&wgpu::BufferDescriptor {
+    /// CPU に読み戻す用のバッファ (MAP_READ)。`Program::copy` で書き、`map_wait` で待って `get_mapped_range` で読み、
+    /// `Gpu::unmap` で閉じる。Vulkan を直接使う経路では作ったときから map したまま (GPU のコピーはそのまま書く)。
+    pub fn readback(&self, label: &str, bytes: u64) -> Res<wgpu::Buffer> {
+        let b = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some(label),
             size: bytes.max(4).next_multiple_of(4),
             usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
-        })
+        });
+        if self.vk.is_some() {
+            let (tx, rx) = std::sync::mpsc::channel();
+            b.map_async(wgpu::MapMode::Read, .., move |r| {
+                let _ = tx.send(r);
+            });
+            self.device
+                .poll(wgpu::PollType::Wait { submission_index: None, timeout: None })
+                .map_err(|e| format!("poll: {e}"))?;
+            rx.recv().map_err(|e| e.to_string())?.map_err(|e| format!("map: {e}"))?;
+        }
+        Ok(b)
     }
 
-    /// 読み戻し用のバッファ (複数可) を写像する (GPU の完了を待つ)。読んだら `unmap` すること。
+    /// 読み戻し用のバッファを閉じる (Vulkan を直接使う経路では map したままにする)。
+    pub fn unmap(&self, buf: &wgpu::Buffer) {
+        if self.vk.is_none() {
+            buf.unmap();
+        }
+    }
+
+    /// 読み戻し用のバッファ buf を写像する。待つのは送信 sub (None: すべて) の完了。読んだら `Gpu::unmap` で閉じる。
+    pub fn map_wait_sub(&self, buf: &wgpu::Buffer, sub: Option<&Sub>) -> Res<()> {
+        if let Some(d) = &self.vk {
+            return match sub {
+                Some(Sub::Vk(v)) => d.wait(*v),
+                _ => d.wait_all(),
+            };
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        buf.map_async(wgpu::MapMode::Read, .., move |r| {
+            let _ = tx.send(r);
+        });
+        let submission_index = match sub {
+            Some(Sub::Wgpu(i)) => Some(i.clone()),
+            _ => None,
+        };
+        self.device.poll(wgpu::PollType::Wait { submission_index, timeout: None }).map_err(|e| format!("poll: {e}"))?;
+        rx.recv().map_err(|e| e.to_string())?.map_err(|e| format!("map: {e}"))
+    }
+
+    /// 読み戻し用のバッファ (複数可) を写像する (GPU の完了を待つ)。読んだら `Gpu::unmap` で閉じる。
     pub fn map_wait(&self, bufs: &[&wgpu::Buffer]) -> Res<()> {
+        if let Some(d) = &self.vk {
+            return d.wait_all();
+        }
         let (tx, rx) = std::sync::mpsc::channel();
         for buf in bufs {
             let tx = tx.clone();
@@ -179,6 +297,9 @@ impl Gpu {
     }
 
     pub fn wait(&self) -> Res<()> {
+        if let Some(d) = &self.vk {
+            d.wait_all()?;
+        }
         self.device
             .poll(wgpu::PollType::Wait { submission_index: None, timeout: None })
             .map(|_| ())
@@ -186,7 +307,10 @@ impl Gpu {
     }
 
     /// WGSL のソースから計算パイプラインを作る (配置はシェーダから自動で決める)。
-    pub fn pipeline(&self, label: &str, src: &str) -> Res<wgpu::ComputePipeline> {
+    pub fn pipeline(&self, label: &str, src: &str) -> Res<Pipe> {
+        if let Some(d) = &self.vk {
+            return Ok(Pipe::Vk(d.pipeline(label, src)?));
+        }
         let scope = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
         let desc = wgpu::ShaderModuleDescriptor { label: Some(label), source: wgpu::ShaderSource::Wgsl(src.into()) };
         let module = if self.checked {
@@ -206,7 +330,7 @@ impl Gpu {
         if let Some(e) = pollster::block_on(scope.pop()) {
             return Err(format!("シェーダ {label}: {e}\n---- source ----\n{}", numbered(src)));
         }
-        Ok(p)
+        Ok(Pipe::Wgpu(p))
     }
 
     pub fn bind(&self, p: &wgpu::ComputePipeline, buffers: &[&wgpu::Buffer]) -> wgpu::BindGroup {
@@ -226,7 +350,8 @@ fn numbered(src: &str) -> String {
 
 /// 1 フレームの処理の 1 つの操作。
 pub enum Op {
-    Dispatch { label: String, pipeline: wgpu::ComputePipeline, bind: wgpu::BindGroup, groups: [u32; 3] },
+    /// buffers[i] を束縛 i に (bind は wgpu のときだけ)
+    Dispatch { label: String, pipe: Pipe, buffers: Vec<wgpu::Buffer>, bind: Option<wgpu::BindGroup>, groups: [u32; 3] },
     /// 別々のバッファの間のコピー (バイト単位)
     Copy { src: wgpu::Buffer, src_off: u64, dst: wgpu::Buffer, dst_off: u64, bytes: u64 },
 }
@@ -240,31 +365,56 @@ pub struct Deferred {
     pub count: u32,
 }
 
-/// 操作の並び。`encode` で 1 つのコマンドバッファに書く。
+/// 操作の並び。`run` で送る (wgpu は毎回 1 つのコマンドバッファに書く。Vulkan を直接使う経路は最初の 1 回だけ記録する)。
 /// 履歴のコピーは `defer` でためておき、`finish` で最後に 1 本のカーネルにまとめる (読むものが全部済んだ後に写す)。
+/// 操作は `dispatch`・`copy`・`append` で足す (記録したコマンドバッファを捨てる)。
 #[derive(Default)]
 pub struct Program {
     pub ops: Vec<Op>,
     pub deferred: Vec<Deferred>,
+    baked: Mutex<Option<Arc<Baked>>>,
 }
 
 impl Program {
-    pub fn dispatch(&mut self, gpu: &Gpu, label: &str, p: &wgpu::ComputePipeline, buffers: &[&wgpu::Buffer], groups: [u32; 3]) {
+    fn changed(&mut self) {
+        *self.baked.get_mut().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    pub fn dispatch(&mut self, gpu: &Gpu, label: &str, p: &Pipe, buffers: &[&wgpu::Buffer], groups: [u32; 3]) {
         assert!(groups.iter().all(|&g| (1..=65535).contains(&g)), "{label}: groups {groups:?}");
-        let bind = gpu.bind(p, buffers);
-        self.ops.push(Op::Dispatch { label: label.to_string(), pipeline: p.clone(), bind, groups });
+        let bind = match p {
+            Pipe::Wgpu(w) => Some(gpu.bind(w, buffers)),
+            Pipe::Vk(_) => None,
+        };
+        let buffers = buffers.iter().map(|b| (*b).clone()).collect();
+        self.ops.push(Op::Dispatch { label: label.to_string(), pipe: p.clone(), buffers, bind, groups });
+        self.changed();
     }
 
     pub fn copy(&mut self, src: &wgpu::Buffer, src_off: u64, dst: &wgpu::Buffer, dst_off: u64, bytes: u64) {
         assert!(src != dst, "同じバッファの中のコピーは copy カーネルで");
         if bytes > 0 {
             self.ops.push(Op::Copy { src: src.clone(), src_off, dst: dst.clone(), dst_off, bytes });
+            self.changed();
         }
     }
 
     pub fn append(&mut self, other: Program) {
         self.ops.extend(other.ops);
         self.deferred.extend(other.deferred);
+        self.changed();
+    }
+
+    /// Vulkan を直接使う経路で記録したコマンドバッファ (最初の 1 回だけ記録する)
+    fn baked(&self, d: &Direct) -> Res<Arc<Baked>> {
+        assert!(self.deferred.is_empty(), "Program::finish を呼んでいません");
+        let mut g = self.baked.lock().map_err(|_| "記録したプログラムが壊れています")?;
+        if let Some(b) = &*g {
+            return Ok(b.clone());
+        }
+        let b = Arc::new(d.bake(&self.ops)?);
+        *g = Some(b.clone());
+        Ok(b)
     }
 
     /// 最後に写す (src と dst の範囲は重ならないこと。同じバッファでもよい)。
@@ -327,9 +477,9 @@ impl Program {
                 Op::Dispatch { .. } => {
                     let mut pass = enc.begin_compute_pass(&Default::default());
                     while i < self.ops.len() {
-                        if let Op::Dispatch { pipeline, bind, groups, .. } = &self.ops[i] {
-                            pass.set_pipeline(pipeline);
-                            pass.set_bind_group(0, bind, &[]);
+                        if let Op::Dispatch { pipe, bind, groups, .. } = &self.ops[i] {
+                            pass.set_pipeline(pipe.wgpu());
+                            pass.set_bind_group(0, bind.as_ref(), &[]);
                             pass.dispatch_workgroups(groups[0], groups[1], groups[2]);
                             i += 1;
                         } else {
@@ -341,17 +491,23 @@ impl Program {
         }
     }
 
-    pub fn run(&self, gpu: &Gpu) -> wgpu::SubmissionIndex {
+    /// 送る (前に書いたもの (`Gpu::write`) は、この送信の前に効く)。
+    pub fn run(&self, gpu: &Gpu) -> Res<Sub> {
+        if let Some(d) = &gpu.vk {
+            let b = self.baked(d)?;
+            return Ok(Sub::Vk(d.submit(&b)?));
+        }
         let mut enc = gpu.device.create_command_encoder(&Default::default());
         self.encode(&mut enc);
-        gpu.queue.submit([enc.finish()])
+        Ok(Sub::Wgpu(gpu.queue.submit([enc.finish()])))
     }
 }
 
-/// 起動ごとの GPU の時間を測る (起動ごとに計算パスを分け、前後にタイムスタンプを書く)。
+/// 起動ごとの GPU の時間を測る (wgpu: 起動ごとに計算パスを分け、前後にタイムスタンプを書く。
+/// Vulkan を直接使う経路: 起動ごとに前にバリアを置き、前後にタイムスタンプを書く)。
 pub struct Profiler {
-    qs: wgpu::QuerySet,
-    resolve: wgpu::Buffer,
+    /// wgpu のとき
+    wg: Option<(wgpu::QuerySet, wgpu::Buffer)>,
     cap: u32,
 }
 
@@ -359,6 +515,9 @@ impl Profiler {
     pub fn new(gpu: &Gpu, cap: u32) -> Res<Profiler> {
         if !gpu.timestamps {
             return Err("このアダプタはタイムスタンプに対応していません".into());
+        }
+        if gpu.vk.is_some() {
+            return Ok(Profiler { wg: None, cap });
         }
         let qs = gpu.device.create_query_set(&wgpu::QuerySetDescriptor {
             label: Some("ts"),
@@ -371,11 +530,16 @@ impl Profiler {
             usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
             mapped_at_creation: false,
         });
-        Ok(Profiler { qs, resolve, cap })
+        Ok(Profiler { wg: Some((qs, resolve)), cap })
     }
 
-    /// プログラムを 1 回流し、(ラベル, µs) を返す (コピーは「copy」)。
+    /// プログラムを 1 回流し、(ラベル, µs) を返す (起動ごと。完了を待つ)。
     pub fn run(&self, gpu: &Gpu, prog: &Program) -> Res<Vec<(String, f64)>> {
+        let (qs, resolve) = match (&gpu.vk, &self.wg) {
+            (Some(d), _) => return d.profile(&*prog.baked(d)?),
+            (None, Some((q, r))) => (q, r),
+            (None, None) => return Err("計測の準備が違います".into()),
+        };
         let mut enc = gpu.device.create_command_encoder(&Default::default());
         let mut labels = Vec::new();
         for op in &prog.ops {
@@ -383,7 +547,7 @@ impl Profiler {
                 Op::Copy { src, src_off, dst, dst_off, bytes } => {
                     enc.copy_buffer_to_buffer(src, *src_off, dst, *dst_off, *bytes);
                 }
-                Op::Dispatch { label, pipeline, bind, groups } => {
+                Op::Dispatch { label, pipe, bind, groups, .. } => {
                     let q = labels.len() as u32;
                     if q >= self.cap {
                         return Err("起動が多すぎます".into());
@@ -391,13 +555,13 @@ impl Profiler {
                     let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
                         label: None,
                         timestamp_writes: Some(wgpu::ComputePassTimestampWrites {
-                            query_set: &self.qs,
+                            query_set: qs,
                             beginning_of_pass_write_index: Some(2 * q),
                             end_of_pass_write_index: Some(2 * q + 1),
                         }),
                     });
-                    pass.set_pipeline(pipeline);
-                    pass.set_bind_group(0, bind, &[]);
+                    pass.set_pipeline(pipe.wgpu());
+                    pass.set_bind_group(0, bind.as_ref(), &[]);
                     pass.dispatch_workgroups(groups[0], groups[1], groups[2]);
                     drop(pass);
                     labels.push(label.clone());
@@ -406,10 +570,10 @@ impl Profiler {
         }
         let nq = 2 * labels.len() as u32;
         if nq > 0 {
-            enc.resolve_query_set(&self.qs, 0..nq, &self.resolve, 0);
+            enc.resolve_query_set(qs, 0..nq, resolve, 0);
         }
         gpu.queue.submit([enc.finish()]);
-        let ts: Vec<u64> = gpu.read(&self.resolve, 0, nq as usize)?;
+        let ts: Vec<u64> = gpu.read(resolve, 0, nq as usize)?;
         let period = gpu.queue.get_timestamp_period() as f64;
         Ok(labels
             .into_iter()
@@ -422,11 +586,11 @@ impl Profiler {
 /// パイプラインをソースの文字列ごとに 1 回だけ作る。
 #[derive(Default)]
 pub struct Pipelines {
-    map: HashMap<String, wgpu::ComputePipeline>,
+    map: HashMap<String, Pipe>,
 }
 
 impl Pipelines {
-    pub fn get(&mut self, gpu: &Gpu, label: &str, src: &str) -> Res<wgpu::ComputePipeline> {
+    pub fn get(&mut self, gpu: &Gpu, label: &str, src: &str) -> Res<Pipe> {
         if let Some(p) = self.map.get(src) {
             return Ok(p.clone());
         }

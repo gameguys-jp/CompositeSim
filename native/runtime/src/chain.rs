@@ -3,14 +3,15 @@
 //! 1 ブロック (生成側の 1 フレーム) = G1 (GPU: 信号源 → 伝送路 → 受像機の段 1) → CPU (遅いパス、表) → G2 (GPU: 段 2、表示)。
 //! - 信号源: Ref-1 の回路 (バンドルに `ref1.*` があるとき) か、ホストが渡すフレーム。
 //! - 伝送路が何もしない (利得 1 だけ) なら、伝送路のカーネルを飛ばして信号源の出力を受像機の入力に写す。
-//! - コマンドバッファは毎ブロック記録し直す (wgpu には CUDA Graph に当たるものがない)。バインドグループは作っておく。
+//! - G1・G2 の起動の列 (`Program`) は作っておく。Vulkan では最初に 1 回だけコマンドバッファに記録して送り直す (`vk.rs`)。
+//!   ほかのバックエンド (と `CSRT_VK=0`) は毎ブロック wgpu で記録し直す (バインドグループは作っておく)。
 //! - G2 の render が描いた行を YUV と RGBA8 で書き、最後に RGBA8 を読み戻し用のバッファ (2 枚を交互) に写す。
 //!   `read_rgba` は表示するブロックの G2 の送信だけを待つ。
 //!
 //! パイプライン (`submit`、エミュレータ向け) では、1 ブロックの GPU の仕事 (画素の書き込み → G1 の記録と送信 → G1 の完了を待つ →
 //! 遅いパス → 表 → G2 の記録と送信、`Back::frame`) を作業のスレッドが回す。呼び出し側のスレッドがするのは、画素を詰めて渡すこと
-//! (`set_pixels`。GPU に書くのは次の submit の仕事の最初) と、表示の読み出しだけになる (wgpu の `finish`・`submit` は 1 起動
-//! 6〜8 µs、1 回 30〜120 µs かかる。PLAN §4.3)。`submit(N)` は作業のスレッドが N − 1 を終えるのを待ってから N を渡す
+//! (`set_pixels`。GPU に書くのは次の submit の仕事の最初) と、表示の読み出しだけになる (送信は Vulkan を直接使っても 1 回
+//! 30〜50 µs、wgpu なら記録も 1 起動 6〜8 µs かかる。PLAN §4.3)。`submit(N)` は作業のスレッドが N − 1 を終えるのを待ってから N を渡す
 //! (ふつうはエミュレータの 1 フレームの間に終わっていて、待たない)。送信の順番は G1(N − 1) → G2(N − 1) → G1(N) → …。
 //! 作業のスレッドは G2 の完了を待って、表示の読み戻し用のバッファを map しておく (次に同じバッファに写す G2 の前に unmap)。
 //! `read_rgba` は作業のスレッドが済ませた最新のブロックの表示を map 済みのバッファから写すだけになる (map と poll の固定費
@@ -26,7 +27,7 @@ use std::time::Instant;
 
 use crate::bundle::Bundle;
 use crate::channel::Channel;
-use crate::gpu::{Gpu, Pipelines, Profiler, Program, Res};
+use crate::gpu::{Gpu, Pipelines, Profiler, Program, Res, Sub};
 use crate::receiver::Receiver;
 use crate::ref1::{check_palette, Generator, Pixels};
 
@@ -83,7 +84,7 @@ struct Back {
 #[derive(Default)]
 struct Disp {
     /// 最後に G2 を送ったブロックの (送信、読み戻し用のバッファの番号)。None: まだ描いていない
-    shown: Option<(wgpu::SubmissionIndex, usize)>,
+    shown: Option<(Sub, usize)>,
     /// 読み戻し用のバッファが map 済みか (作業のスレッドが G2 の完了後に map する)
     mapped: [bool; 2],
 }
@@ -143,7 +144,7 @@ impl Back {
     }
 
     /// 前半: 画素とパレットを書き、G1 のフレームの定数を書いて G1 を送る。返り値は時間 (µs) と使い終わった画素の配列。
-    fn first_half(&mut self, job: Job) -> (f64, Option<Vec<u8>>) {
+    fn first_half(&mut self, job: Job) -> Res<(f64, Option<Vec<u8>>)> {
         let t = Instant::now();
         let gpu = self.gpu.clone();
         if let (Some(p), Some(pal)) = (&self.pix, &job.pal) {
@@ -157,8 +158,8 @@ impl Back {
             c.begin(&gpu);
         }
         let g1 = if job.first { self.g1_first.as_ref().unwrap_or(&self.g1) } else { &self.g1 };
-        g1.run(&gpu);
-        (t.elapsed().as_secs_f64() * 1e6, job.pix.map(|p| p.0))
+        g1.run(&gpu)?;
+        Ok((t.elapsed().as_secs_f64() * 1e6, job.pix.map(|p| p.0)))
     }
 
     fn disp(&self) -> Res<MutexGuard<'_, Disp>> {
@@ -169,7 +170,7 @@ impl Back {
     fn release(&self, slot: usize) -> Res<()> {
         let mut d = self.disp()?;
         if d.mapped[slot] {
-            self.rb[slot].unmap();
+            self.gpu.unmap(&self.rb[slot]);
             d.mapped[slot] = false;
         }
         Ok(())
@@ -185,18 +186,10 @@ impl Back {
         }
         self.release(slot)?;
         let prog = if collect { self.g2_collect[slot].as_ref().unwrap() } else { &self.g2[slot] };
-        let sub = prog.run(&self.gpu);
+        let sub = prog.run(&self.gpu)?;
         let encode2 = t.elapsed().as_secs_f64() * 1e6;
         if map {
-            let (tx, rx) = mpsc::channel();
-            self.rb[slot].map_async(wgpu::MapMode::Read, .., move |r| {
-                let _ = tx.send(r);
-            });
-            self.gpu
-                .device
-                .poll(wgpu::PollType::Wait { submission_index: Some(sub.clone()), timeout: None })
-                .map_err(|e| format!("poll: {e}"))?;
-            rx.recv().map_err(|e| e.to_string())?.map_err(|e| format!("map: {e}"))?;
+            self.gpu.map_wait_sub(&self.rb[slot], Some(&sub))?;
         }
         {
             let mut d = self.disp()?;
@@ -216,7 +209,7 @@ impl Back {
     /// 1 ブロック全体 (作業のスレッドは map = true、step は false)
     fn frame(&mut self, job: Job, collect: bool, map: bool) -> Res<Done> {
         let slot = job.slot;
-        let (encode1, spare) = self.first_half(job);
+        let (encode1, spare) = self.first_half(job)?;
         let mut d = self.second_half(slot, collect, map)?;
         (d.encode1, d.spare) = (encode1, spare);
         Ok(d)
@@ -325,7 +318,7 @@ impl Chain {
         let rgba = gpu.storage("rgba", 4 * (h2 * w) as u64);
         // まだ描いていない行は YUV が 0 の色 (不透明の黒)
         gpu.write(&rgba, 0, &vec![0xff00_0000u32; (h2 * w) as usize]);
-        let rb = [gpu.readback("rgba_rb0", 4 * (h2 * w) as u64), gpu.readback("rgba_rb1", 4 * (h2 * w) as u64)];
+        let rb = [gpu.readback("rgba_rb0", 4 * (h2 * w) as u64)?, gpu.readback("rgba_rb1", 4 * (h2 * w) as u64)?];
         let dims = (n, h2, w, rx.lines());
         let disp = rx.disp.clone();
         let pix = ref1.as_ref().map(|r| r.pixels().clone());
@@ -515,7 +508,7 @@ impl Chain {
         match &self.worker {
             Some(w) => w.send(job)?,
             None => {
-                let (e1, spare) = self.back()?.first_half(job);
+                let (e1, spare) = self.back()?.first_half(job)?;
                 tm.encode1 = e1;
                 self.spare.extend(spare);
             }
@@ -597,15 +590,7 @@ impl Chain {
             None => (None, ((self.frames + 1) & 1) as usize),
         };
         if !d.mapped[slot] {
-            let (tx, rx) = mpsc::channel();
-            self.rb[slot].map_async(wgpu::MapMode::Read, .., move |r| {
-                let _ = tx.send(r);
-            });
-            self.gpu
-                .device
-                .poll(wgpu::PollType::Wait { submission_index: sub, timeout: None })
-                .map_err(|e| format!("poll: {e}"))?;
-            rx.recv().map_err(|e| e.to_string())?.map_err(|e| format!("map: {e}"))?;
+            self.gpu.map_wait_sub(&self.rb[slot], sub.as_ref())?;
             d.mapped[slot] = true;
         }
         Ok((d, slot))

@@ -18,6 +18,7 @@ pub mod link;
 pub mod receiver;
 pub mod light;
 pub mod ref1;
+pub mod vk;
 
 pub use wgpu;
 
@@ -96,7 +97,7 @@ fn linear_run(dir: &str, name: &str, backend: &str, checked: bool, frames: usize
         match (&prof, f + 1 == frames) {
             (Some(pr), true) => times = pr.run(&gpu, &prog)?,
             _ => {
-                prog.run(&gpu);
+                prog.run(&gpu)?;
             }
         }
         let y: Vec<f32> = gpu.read(&outbuf, 0, n * p)?;
@@ -157,7 +158,7 @@ fn ref1_run(dir: &str, backend: &str, checked: bool, frames: usize, pix: Option<
         match (&prof, f + 1 == frames && f > 0) {
             (Some(pr), true) => times = pr.run(&gpu, prog)?,
             _ => {
-                prog.run(&gpu);
+                prog.run(&gpu)?;
                 gpu.wait()?;
                 if f > 0 {
                     wall.push(t0.elapsed().as_secs_f64() * 1e6);
@@ -463,12 +464,13 @@ pub unsafe extern "C" fn csrt_chain_info(c: *const chain::Chain, info: *mut c_ch
         info,
         info_len,
         &format!(
-            "{{\"gpu\": \"{}\", \"frames\": {}, \"late\": {}, \"lines\": {}, \"worker\": {}, \"encode1_us\": {:.1}, \"wait1_us\": {:.1}, \"slow_us\": {:.1}, \"tables_us\": {:.1}, \"encode2_us\": {:.1}, \"total_us\": {:.1}, \"wait_worker_us\": {:.1}}}",
+            "{{\"gpu\": \"{}\", \"frames\": {}, \"late\": {}, \"lines\": {}, \"worker\": {}, \"vk\": {}, \"encode1_us\": {:.1}, \"wait1_us\": {:.1}, \"slow_us\": {:.1}, \"tables_us\": {:.1}, \"encode2_us\": {:.1}, \"total_us\": {:.1}, \"wait_worker_us\": {:.1}}}",
             c.gpu.info.replace('"', "'"),
             c.frames,
             c.late,
             c.lines,
             c.threaded() as u32,
+            c.gpu.vk.is_some() as u32,
             t.encode1,
             t.wait1,
             t.slow,
