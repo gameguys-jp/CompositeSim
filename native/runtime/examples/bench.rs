@@ -1,9 +1,11 @@
 //! 計測用: 鎖のバンドル (`runtime --native` の `--out`/bundle) を回して、GPU の時間 (カーネルごと) と、同期・パイプラインの
 //! CPU の時間を出す。Python のない実機 (Android など) で、PC の `runtime --native` と同じ計り方をする。
 //!
-//!     csrt_bench BUNDLE [--frames N] [--emu-ms MS] [--profiles R] [--pix FILE] [--rows interlaced|field] [--backend B] [--warm S]
+//!     csrt_bench BUNDLE [--frames N] [--emu-ms MS] [--profiles R] [--pix FILE] [--rows interlaced|field] [--backend B] [--warm S] [--unpaced]
 //!
 //! - `--warm S`: 測る前に S 秒、同期で回し続ける (携帯機の GPU は負荷が続かないとクロックが上がらない)。
+//! - `--unpaced`: パイプラインを 59.94 Hz にそろえずに続けて回す (1 フレームの周期 = GPU の仕事 + GPU が空く時間)。
+//!   環境変数 `CSRT_LOOKAHEAD=0` (次のフレームの G1 を先に送らない) と比べる。
 //! - GPU: 同期で 8 フレーム回した後、カーネルごとの時間を R 回 (既定 10) 測り、カーネルごとの中央値の和を G1・G2 とする。
 //! - 同期 (step) の 1 フレーム: その 8 フレームのうち 2 フレーム目からの中央値。
 //! - パイプライン (エミュレータの使い方): [エミュレータの 1 フレーム (MS ミリ秒眠る)] → 表示を読む → 画素を渡す → submit を
@@ -68,8 +70,14 @@ fn run() -> Res<()> {
     let dir = &args[1];
     let (mut frames, mut emu_ms, mut profiles, mut pix_file, mut rows_mode, mut backend, mut warm_s) =
         (600usize, 16.0f64, 10usize, None::<String>, None::<String>, String::new(), 0.0f64);
+    let mut unpaced = false;
     let mut i = 2;
     while i < args.len() {
+        if args[i] == "--unpaced" {
+            unpaced = true;
+            i += 1;
+            continue;
+        }
         let v = args.get(i + 1).cloned().ok_or(format!("{} の値がありません", args[i]))?;
         match args[i].as_str() {
             "--frames" => frames = v.parse().map_err(|e| format!("--frames: {e}"))?,
@@ -208,15 +216,17 @@ fn run() -> Res<()> {
     let period = Duration::from_secs_f64(1.0 / 59.94);
     let mut next = Instant::now() + period;
     for f in 0..frames {
-        // エミュレータの 1 フレーム (眠る) の後、表示の周期 (59.94 Hz) にそろえる
+        // エミュレータの 1 フレーム (眠る) の後、表示の周期 (59.94 Hz) にそろえる (--unpaced ならそろえない)
         std::thread::sleep(emu);
-        let now = Instant::now();
-        if now < next {
-            std::thread::sleep(next - now);
-        } else if f > 2 {
-            late_frames += 1;
+        if !unpaced {
+            let now = Instant::now();
+            if now < next {
+                std::thread::sleep(next - now);
+            } else if f > 2 {
+                late_frames += 1;
+            }
+            next = next.max(Instant::now()) + period;
         }
-        next = next.max(Instant::now()) + period;
         let ta = Instant::now();
         c.read_rgba(&mut out, row0, step)?;
         let tb_ = Instant::now();
@@ -242,15 +252,17 @@ fn run() -> Res<()> {
     c.flush()?;
     let wall_s = tp.elapsed().as_secs_f64();
     let (st_med, st_p95, st_max) = (median(&mut stall.clone()), quantile(&mut stall.clone(), 0.95), stall.iter().cloned().fold(0.0, f64::max));
-    println!("パイプライン ({frames} フレーム、{:.1} s、エミュレータの時間 {emu_ms:.0} ms + 59.94 Hz にそろえる){}:", wall_s, gpu_clock());
+    let pace = if unpaced { "そろえずに続けて回す" } else { "59.94 Hz にそろえる" };
+    println!("パイプライン ({frames} フレーム、{:.1} s (1 フレーム {:.2} ms)、エミュレータの時間 {emu_ms:.0} ms、{pace}){}:", wall_s,
+             wall_s * 1e3 / frames as f64, gpu_clock());
     println!("  CPU が止まる時間: 中央値 {st_med:.3} ms、95 % 点 {st_p95:.3} ms、最大 {st_max:.3} ms");
     println!("  表示の読み出し {:.3} ms、画素を渡す {:.3} ms、submit {:.3} ms (前のフレームを待った時間 {:.3} ms)",
              median(&mut rd), median(&mut sp), median(&mut sb), median(&mut ww.clone()));
     println!("  作業のスレッド: 段 1 の記録・送信 {:.3} ms、段 1 の完了の待ち {:.3} ms (中央値、95 % 点 {:.3})、遅いパス {:.3} ms、表 {:.3} ms、段 2 の記録・送信 {:.3} ms",
              median(&mut pe1), median(&mut pw1.clone()), quantile(&mut pw1.clone(), 0.95), median(&mut psl), median(&mut ptb), median(&mut pe2));
-    println!("  59.94 Hz に間に合わなかったフレーム: {late_frames}、late {}、表の範囲外 (変調器 {}, 出力段 {})", c.late, c.oor.total[0], c.oor.total[1]);
+    println!("  59.94 Hz に間に合わなかったフレーム: {late_frames}、段 1 を先に送ったフレーム {}、late {}、表の範囲外 (変調器 {}, 出力段 {})", c.ahead, c.late, c.oor.total[0], c.oor.total[1]);
     println!(
-        "RESULT {{\"gpu\": \"{}\", \"n\": {}, \"g1_us\": {g1:.1}, \"g2_us\": {g2:.1}, \"g1_run_us\": [{g1min:.1}, {g1med:.1}, {g1max:.1}], \"g2_run_us\": [{g2min:.1}, {g2med:.1}, {g2max:.1}], \"g1\": {}, \"g2\": {}, \"step_ms\": {:.3}, \"step_cpu_ms\": [{:.3}, {:.3}, {:.3}, {:.3}, {:.3}], \"stall_ms\": [{st_med:.3}, {st_p95:.3}, {st_max:.3}], \"wait1_ms\": [{:.3}, {:.3}], \"wait_worker_ms\": {:.3}, \"late_frames\": {late_frames}, \"late\": {}, \"oor\": [{}, {}]}}",
+        "RESULT {{\"gpu\": \"{}\", \"n\": {}, \"g1_us\": {g1:.1}, \"g2_us\": {g2:.1}, \"g1_run_us\": [{g1min:.1}, {g1med:.1}, {g1max:.1}], \"g2_run_us\": [{g2min:.1}, {g2med:.1}, {g2max:.1}], \"g1\": {}, \"g2\": {}, \"step_ms\": {:.3}, \"step_cpu_ms\": [{:.3}, {:.3}, {:.3}, {:.3}, {:.3}], \"stall_ms\": [{st_med:.3}, {st_p95:.3}, {st_max:.3}], \"wait1_ms\": [{:.3}, {:.3}], \"wait_worker_ms\": {:.3}, \"late_frames\": {late_frames}, \"ahead\": {}, \"late\": {}, \"oor\": [{}, {}]}}",
         c.gpu.info.replace('"', "'"),
         c.n(),
         json_kernels(&k1),
@@ -264,6 +276,7 @@ fn run() -> Res<()> {
         median(&mut pw1.clone()),
         quantile(&mut pw1.clone(), 0.95),
         median(&mut ww),
+        c.ahead,
         c.late,
         c.oor.total[0],
         c.oor.total[1],

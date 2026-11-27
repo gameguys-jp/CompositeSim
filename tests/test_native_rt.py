@@ -1092,3 +1092,67 @@ def test_ref2_480i_frame_phase(tmp_path):
     y1, _ = native_rt.ref1_run(tmp_path / "f1", frames, n, pixels=p)
     y2, _ = native_rt.ref1_run(tmp_path / "f2", frames // 2, 2 * n, pixels=p[: frames // 2])
     assert np.abs(y1 - y2.reshape(frames, n)).max() < 1e-5
+
+
+# ---- G1 を 1 ブロック先に送るパイプライン ----
+
+
+def test_chain_lookahead_matches_step(ref2_setup, tmp_path, monkeypatch):
+    """間を空けずに submit を続け、前のブロックの後半 (遅いパスと G2) の前に次のブロックの G1 を送っても
+    (GPU の並び G1(N − 1) → G1(N) → G2(N − 1))、表示が同期 (step) とビット単位で同じ。
+    作業のスレッドは最後のブロックで、スレッドを使わない形 (CSRT_WORKER=0、いつも先に送る) はブロックごとに比べる。"""
+    from compositesim.receiver import ReceiverConfig
+    from compositesim.runtime.export import export_chain
+
+    model, pix, sp = ref2_setup[:3]
+    fsc = 1.0 / (8 * model.T)
+    vt = model.gen.video_timing(fsc)
+    rcfg = ReceiverConfig.for_timing(vt, width=640, picture=model.gen.picture_window(fsc), yc="comb")
+    export_chain(tmp_path, 1.0 / model.T, sp.n, receiver=rcfg, ref1=sp, ref1_codes=pix)
+    frames = [_moving_box(pix, f).astype(np.uint8) for f in range(8)]
+    a = native_rt.NativeChain(tmp_path)
+    ref = []
+    for p in frames:
+        a.set_pixels(p)
+        a.step()
+        ref.append(a.rgba())
+    assert not np.array_equal(ref[-1], ref[-2])
+    b = native_rt.NativeChain(tmp_path)
+    for p in frames:
+        b.set_pixels(p)
+        b.submit()
+    b.flush()
+    ib = b.info()
+    assert ib["worker"] == 1 and ib["ahead"] >= 1, ib  # 先に送った経路を通った
+    assert np.array_equal(b.rgba(), ref[-1]) and np.array_equal(b.yuv(), a.yuv())
+    assert ib["lines"] == a.info()["lines"] and ib["late"] == 0
+    monkeypatch.setenv("CSRT_WORKER", "0")
+    c = native_rt.NativeChain(tmp_path)
+    for f, p in enumerate(frames):
+        c.set_pixels(p)
+        c.submit()
+        if f:
+            assert np.array_equal(c.rgba(), ref[f - 1]), f
+    c.flush()
+    assert c.info()["ahead"] == len(frames) - 1 and np.array_equal(c.rgba(), ref[-1])
+    for o in (a, b, c):
+        o.close()
+
+
+def test_chain_lookahead_host_source(tmp_path):
+    """ホストの信号源 (入力は仕事に写して渡し、前半で GPU に書く) でも、間を空けずに submit を続けた表示が同期と同じ。"""
+    from compositesim.receiver import ReceiverConfig
+    from compositesim.runtime.export import export_receiver
+
+    tm, xs = _bars_l0(3)
+    xs = np.concatenate([xs * s for s in (0.6, 0.8, 1.0)])  # ブロックごとに表示を変える
+    export_receiver(tmp_path, tm.fs, ReceiverConfig.for_timing(tm, width=640, yc="comb"), xs.shape[1])
+    a, b = native_rt.NativeChain(tmp_path), native_rt.NativeChain(tmp_path)
+    for x in xs:
+        a.step(x)
+        b.submit(x)
+    b.flush()
+    assert np.array_equal(b.yuv(), a.yuv()) and np.array_equal(b.rgba(), a.rgba())
+    assert b.info()["lines"] == a.info()["lines"]
+    a.close()
+    b.close()

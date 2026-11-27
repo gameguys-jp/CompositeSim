@@ -277,10 +277,13 @@ impl Gpu {
         rx.recv().map_err(|e| e.to_string())?.map_err(|e| format!("map: {e}"))
     }
 
-    /// 読み戻し用のバッファ (複数可) を写像する (GPU の完了を待つ)。読んだら `Gpu::unmap` で閉じる。
-    pub fn map_wait(&self, bufs: &[&wgpu::Buffer]) -> Res<()> {
+    /// 読み戻し用のバッファ (複数可) を写像する。待つのは送信 sub (None: すべて) の完了。読んだら `Gpu::unmap` で閉じる。
+    pub fn map_wait(&self, bufs: &[&wgpu::Buffer], sub: Option<&Sub>) -> Res<()> {
         if let Some(d) = &self.vk {
-            return d.wait_all();
+            return match sub {
+                Some(Sub::Vk(v)) => d.wait(*v),
+                _ => d.wait_all(),
+            };
         }
         let (tx, rx) = std::sync::mpsc::channel();
         for buf in bufs {
@@ -289,11 +292,27 @@ impl Gpu {
                 let _ = tx.send(r);
             });
         }
-        self.wait()?;
+        match sub {
+            Some(s) => self.wait_sub(s)?,
+            None => self.wait()?,
+        }
         for _ in 0..bufs.len() {
             rx.recv().map_err(|e| e.to_string())?.map_err(|e| format!("map: {e}"))?;
         }
         Ok(())
+    }
+
+    /// 送信 sub の完了を待つ (後から送ったものは待たない)。
+    pub fn wait_sub(&self, sub: &Sub) -> Res<()> {
+        match (sub, &self.vk) {
+            (Sub::Vk(v), Some(d)) => d.wait(*v),
+            (Sub::Wgpu(i), None) => self
+                .device
+                .poll(wgpu::PollType::Wait { submission_index: Some(i.clone()), timeout: None })
+                .map(|_| ())
+                .map_err(|e| format!("poll: {e}")),
+            _ => self.wait(),
+        }
     }
 
     pub fn wait(&self) -> Res<()> {

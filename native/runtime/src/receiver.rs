@@ -8,7 +8,7 @@
 //! 3. 段 2 (GPU): 表引き (クランプ、VCXO の位相) → 線形ブロック r2 → くし形・検波の入力 → 線形ブロック rd → リング B2 → 表示。
 
 use crate::bundle::Bundle;
-use crate::gpu::{Gpu, Pipelines, Program, Res};
+use crate::gpu::{Gpu, Pipelines, Program, Res, Sub};
 use crate::linear::{copy_within, LinearBlock, RingOut};
 use crate::ref1::lit;
 
@@ -88,8 +88,9 @@ pub struct Receiver {
     b1: wgpu::Buffer,
     hc: wgpu::Buffer,
     fp: wgpu::Buffer,
-    rb_hc: wgpu::Buffer,
-    rb_e: wgpu::Buffer,
+    /// 遅いパスへの読み戻し (ブロックの偶奇で 2 枚。次のブロックの G1 を、前のブロックの遅いパスの前に送れるように)
+    rb_hc: [wgpu::Buffer; 2],
+    rb_e: [wgpu::Buffer; 2],
     // 段 2
     tab: wgpu::Buffer,
     r2in: wgpu::Buffer,
@@ -108,7 +109,10 @@ pub struct Receiver {
     clt: Vec<[f64; 2]>,
     pend: Vec<[f64; 3]>,
     tabv: Vec<u32>,
+    /// 遅いパスが次に処理するブロックの先頭のサンプル番号
     pub k1: i64,
+    /// 次に G1 を出すブロックの先頭のサンプル番号 (`begin` が進める。G1 を先に送ると k1 より 1 ブロック先)
+    kg: i64,
     pub late: u32,
     pub lines: u64,
     /// 生成側の表の範囲外の数 (`rb_e` の後ろの 2 語を、遅いパスが読む)
@@ -210,9 +214,9 @@ impl Receiver {
             b1: f32b("b1", k.cap as u64, 1),
             hc: f32b("hc", k.hh as u64 + n, 2),
             fp: gpu.storage("fp", 16),
-            rb_hc: gpu.readback("rb_hc", 8 * (k.hh as u64 + n))?,
+            rb_hc: [gpu.readback("rb_hc0", 8 * (k.hh as u64 + n))?, gpu.readback("rb_hc1", 8 * (k.hh as u64 + n))?],
             // エッジの数、エッジ (3 語ずつ)、生成側の表の範囲外の数 (2 語、`copy_oor`)
-            rb_e: gpu.readback("rb_e", 4 * (1 + 3 * k.me as u64 + 2))?,
+            rb_e: [gpu.readback("rb_e0", 4 * (1 + 3 * k.me as u64 + 2))?, gpu.readback("rb_e1", 4 * (1 + 3 * k.me as u64 + 2))?],
             tab: gpu.storage("tab", 4 * (TAB_HEAD + 11 * k.ml + 5 * k.md) as u64),
             r2in: f32b("r2in", r2.h as u64 * r2.n_sig as u64 + n, 1),
             y2: f32b("y2", k.hc2 as u64 + k.n2 as u64, r2.p as u64),
@@ -230,6 +234,7 @@ impl Receiver {
             pend: Vec::new(),
             tabv: vec![0; (TAB_HEAD + 11 * k.ml + 5 * k.md) as usize],
             k1: 0,
+            kg: 0,
             late: 0,
             lines: 0,
             oor: OutOfRange::default(),
@@ -261,8 +266,14 @@ impl Receiver {
         (self.k.n as f64 / self.k.p_nom).round() as u32
     }
 
-    /// 段 1 (入力は r1in の行 H 以降に書いてあること)。読み戻し用のバッファへのコピーを含む。
-    pub fn stage1(&self, gpu: &Gpu, pipes: &mut Pipelines) -> Res<Program> {
+    /// G1 を 1 ブロック先に送れるか (次のブロックの段 1 が B1 に書いても、前のブロックの段 2 が読む範囲
+    /// [S2, S2 + n) (S2 = k1 − lag) を上書きしない: cap ≥ 2n + lag)。
+    pub fn lookahead(&self) -> bool {
+        self.k.cap >= 2 * self.k.n + self.k.lag
+    }
+
+    /// 段 1 (入力は r1in の行 H 以降に書いてあること)。読み戻し用のバッファ (ブロックの偶奇 slot の方) へのコピーを含む。
+    pub fn stage1(&self, gpu: &Gpu, pipes: &mut Pipelines, slot: usize) -> Res<Program> {
         let k = &self.k;
         let n = k.n;
         let mut prog = self.r1.program(gpu, pipes, &self.r1in, self.r1.h, &self.y1, k.hc, None)?;
@@ -276,9 +287,9 @@ impl Receiver {
         let p = pipes.get(gpu, "rx.sync3", &format!("{hdr}{SYNC_M}{SYNC3}"))?;
         prog.dispatch(gpu, "rx.sync3", &p, &[&self.vb, &self.agg, &self.thr, &self.age, &self.fp, &self.st, &self.cnt, &self.ek],
                       [nb, 1, 1]);
-        prog.copy(&self.hc, 0, &self.rb_hc, 0, 8 * (k.hh + n) as u64);
-        prog.copy(&self.cnt, 0, &self.rb_e, 0, 4);
-        prog.copy(&self.ek, 0, &self.rb_e, 4, 12 * k.me as u64);
+        prog.copy(&self.hc, 0, &self.rb_hc[slot], 0, 8 * (k.hh + n) as u64);
+        prog.copy(&self.cnt, 0, &self.rb_e[slot], 0, 4);
+        prog.copy(&self.ek, 0, &self.rb_e[slot], 4, 12 * k.me as u64);
         // 履歴
         copy_within(&mut prog, &self.r1in, n, 0, self.r1.h)?;
         if k.comb {
@@ -321,26 +332,31 @@ impl Receiver {
     }
 
     /// G1 の最後: 生成側の表の範囲外の数の累計 (u32 × 2) を、遅いパスが読む読み戻しのバッファの後ろに写す。
-    pub fn copy_oor(&self, prog: &mut Program, src: &wgpu::Buffer) {
-        prog.copy(src, 0, &self.rb_e, 4 * (1 + 3 * self.k.me as u64), 8);
+    pub fn copy_oor(&self, prog: &mut Program, src: &wgpu::Buffer, slot: usize) {
+        prog.copy(src, 0, &self.rb_e[slot], 4 * (1 + 3 * self.k.me as u64), 8);
     }
 
-    /// 段 1 を出す前に呼ぶ (フレームの定数)。
-    pub fn begin(&self, gpu: &Gpu) {
-        let km = self.k1.rem_euclid(self.k.cap as i64) as u32;
-        let parity = (self.k1.div_euclid(self.k.n as i64) & 1) as u32;
+    /// 段 1 を出す前に 1 回呼ぶ (フレームの定数。G1 を出すブロックを 1 つ進める)。
+    pub fn begin(&mut self, gpu: &Gpu) {
+        let km = self.kg.rem_euclid(self.k.cap as i64) as u32;
+        let parity = (self.kg.div_euclid(self.k.n as i64) & 1) as u32;
         gpu.write(&self.fp, 0, &[km, parity, 0, 0]);
+        self.kg += self.k.n as i64;
     }
 
-    /// 段 1 の後 (GPU の完了を待って読み戻す): 遅いパスを回し、段 2 の表を書く。
-    pub fn slow(&mut self, gpu: &Gpu) -> Res<()> {
+    /// 段 1 の後: 段 1 の送信 g1 (None: すべての送信) の完了を待って読み戻し (ブロックの偶奇 slot の方) を読み、遅いパスを回し、
+    /// 段 2 の表を書く。次のブロックの G1 が送ってあっても、その完了は待たない。
+    pub fn slow(&mut self, gpu: &Gpu, slot: usize, g1: Option<&Sub>) -> Res<()> {
         let (n, lag) = (self.k.n as usize, self.k.lag as i64);
+        if self.k1.div_euclid(n as i64) & 1 != slot as i64 {
+            return Err("rx: 遅いパスのブロックの偶奇が合いません".into());
+        }
         let t0 = std::time::Instant::now();
-        gpu.map_wait(&[&self.rb_hc, &self.rb_e])?;
+        gpu.map_wait(&[&self.rb_hc[slot], &self.rb_e[slot]], g1)?;
         let t1 = std::time::Instant::now();
-        let res = self.slow_mapped();
-        gpu.unmap(&self.rb_hc);
-        gpu.unmap(&self.rb_e);
+        let res = self.slow_mapped(slot);
+        gpu.unmap(&self.rb_hc[slot]);
+        gpu.unmap(&self.rb_e[slot]);
         res?;
         self.k1 += n as i64;
         let s2 = self.k1 - n as i64 - lag;
@@ -360,10 +376,10 @@ impl Receiver {
     }
 
     /// 読み戻しのバッファを写像している間: エッジを渡し、遅いパスを回して表の配列に足す。
-    fn slow_mapped(&mut self) -> Res<()> {
+    fn slow_mapped(&mut self, slot: usize) -> Res<()> {
         let k = &self.k;
         let (n, hh) = (k.n as usize, k.hh as usize);
-        let ve = self.rb_e.get_mapped_range(..).map_err(|e| format!("{e:?}"))?;
+        let ve = self.rb_e[slot].get_mapped_range(..).map_err(|e| format!("{e:?}"))?;
         let ew: &[u32] = bytemuck::cast_slice(&ve);
         let ne = ew[0] as usize;
         if ne > k.me as usize {
@@ -380,7 +396,7 @@ impl Receiver {
         unsafe { compositesim_slow::sp_push_edges(self.sp, t.as_ptr(), lv.as_ptr(), t.len()) };
         let start = kk - hh as i64;
         let max = self.recs.len() / REC;
-        let vh = self.rb_hc.get_mapped_range(..).map_err(|e| format!("{e:?}"))?;
+        let vh = self.rb_hc[slot].get_mapped_range(..).map_err(|e| format!("{e:?}"))?;
         let hc: &[f32] = bytemuck::cast_slice(&vh);
         loop {
             // 面ごと: hp は [0, hh + n)、c は [hh + n, 2 (hh + n))

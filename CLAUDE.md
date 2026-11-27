@@ -102,6 +102,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
     adb は `%LOCALAPPDATA%\Android\Sdk\platform-tools\adb.exe`。
   - バンドル (`runtime --native` の `--out`/bundle) とバイナリを adb で `/data/local/tmp/csrt` に送り (送った後に chmod 755)、
     `csrt_bench BUNDLE --pix random --warm 10 --emu-ms 0` (Git Bash では `MSYS_NO_PATHCONV=1`。端末のパスが Windows のパスに化ける)。
+    `--unpaced` で 59.94 Hz にそろえずに続けて回す (`CSRT_LOOKAHEAD=0` と比べる)。
   - 携帯機の GPU は負荷が続かないとクロックが上がらない (`--warm`)。時間はクロックにほぼ反比例するので、出力のクロックと一緒に見る。
     端末の性能モードで CPU・GPU の上限が変わる。adb のシェルから起動したプロセスは小さいコアに置かれやすい。
 - Vulkan の検証レイヤー (Vulkan SDK 1.4.363.1 を入れてある): 環境変数 `VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation`、
@@ -273,7 +274,14 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 - エミュレータ向けは `csrt_chain_*` の C ABI。`submit` (パイプライン、表示は 1 フレーム遅れる) の後で `step` を使うときは `flush` する。
   - `submit` は 1 フレームの GPU の仕事を鎖の中の作業のスレッド (`chain.rs` の `Worker`、`Back::frame`) に渡すだけ。GPU の側
     (受像機・伝送路・G1/G2 のプログラム) は `Back` (Arc<Mutex>) にまとめ、呼び出し側が触るのは作業がないとき (`next_job`・`with_rx`)。
-    `CSRT_WORKER=0` でスレッドを使わない (submit の中で前のフレームの後半とこのフレームの G1)。
+    `CSRT_WORKER=0` でスレッドを使わない (submit の中でこのフレームの G1 と前のフレームの後半)。
+  - G1 を 1 フレーム先に送る (PLAN §4.3): `submit(N)` は N を渡してから N − 1 を待ち、作業のスレッドは N − 1 の G1 の完了の
+    前後に N が来ていれば G1(N) を先に送る (G1(N − 1) → G1(N) → G2(N − 1)。携帯機の調速器がクロックを上げるため)。
+    遅いパスへの読み戻し (`rb_hc`・`rb_e`) と G1 のプログラムはブロックの偶奇で 2 つ、`Receiver::begin` は G1 用の番号 `kg` を
+    進める。条件は B1 の cap ≥ 2n + lag (`Receiver::lookahead`)。`submit` で `Back` のロックを取らない (作業のスレッドが前の
+    フレームの間ずっと持っていて、先に送れなくなる)。先に送った数は情報の `ahead`、`CSRT_LOOKAHEAD=0` で使わない。
+    G1 と G2 で同じバッファを使うものを足すときは、G1(N) が G2(N − 1) より先に走っても壊れないかを確かめる
+    (`test_chain_lookahead_matches_step` が、間を空けずに submit を続けた表示を同期と比べる)。
   - 画素とパレットは `set_pixels` で詰めて持ち (`Pixels::pack`)、次の仕事の最初に GPU に書く (`upload`)。送った後の G1 の pending writes に
     次のフレームの画素が混ざらないように、呼び出し側から GPU に直接書かない。
   - 表示の読み戻し用のバッファは 2 枚 (ブロックの偶奇)。作業のスレッドが G2 の完了を待って map し、次にそこへ写す G2 の前に

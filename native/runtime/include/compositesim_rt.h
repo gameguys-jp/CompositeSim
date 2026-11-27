@@ -94,7 +94,8 @@ int32_t csrt_chain_read_yuv(const CsrtChain *c, float *out, size_t n_out, char *
    vk (Vulkan を直接使う経路なら 1。記録しておいたコマンドバッファを送る),
    oor_mod, oor_out (受け取った最後のフレームで、生成側の表の範囲を外れたサンプルの数: 変調器、出力段。外れた所は表の端の値で
    打ち切られ、回路からずれる。ふつうは 0), oor_mod_total, oor_out_total (その合計), encode1_us, wait1_us, slow_us,
-   tables_us, encode2_us (ここまでは作業のスレッドの時間), total_us (submit / step の呼び出し), wait_worker_us (submit が前のフレームを待った時間) */
+   tables_us, encode2_us (ここまでは作業のスレッドの時間), total_us (submit / step の呼び出し), wait_worker_us (submit が前のフレームを待った時間),
+   ahead (前のフレームの後半の前に、次のフレームの段 1 を送ったフレームの数の合計。GPU の仕事が 1 フレームに収まらないときに増える) */
 void csrt_chain_info(const CsrtChain *c, char *info, size_t info_len);
 
 #ifdef __cplusplus
