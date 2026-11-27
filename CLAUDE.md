@@ -240,6 +240,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   - 同期分離: sync1 が vin を詰めて書き (VB)、sync2・sync3 が読む。sync3 はしきい値を sync2 と同じ式 (`SYNC_M`) で作り直す
     (THR はブロックの最後のサンプルの値だけ)。
   - 段 1 → 段 2 のリング B1 は hp だけ。副搬送波の位相とキラーの利得は stage2_mid が表から作る (lookup は r2 の入力だけ書く)。
+  - 遅いパスへの読み戻し (HC) は面ごと (hp の面と c の面、それぞれ hh + n)。遅いパス (`native/slowpath`) は信号を `Signal`
+    (面ごとか交互、`sp_run_f32` の stride とオフセット) で読み、次のラインの窓を先読みする。VCXO の位相 φ は 2π で畳んで記録する。
   - 表示のリング B2 は面ごと (Y・U・V に cap ずつ)。輝度は stage2_mid がリングの位置 i + ny に、色は rd の rec_free が倍率 S をかけて書く。
 - 軽い受像機 (`LightReceiver`、`export_receiver(light_rx=True)`、バンドルの `rx.dec` = 2。PLAN §4.3):
   - 段 2 の行 m = 内部の番号 S2 + 2m。r2 は 2 サンプルを 1 行にまとめた系 (`lti.lift2`、入力は 8fsc の並びのまま 1 行 2 語)。

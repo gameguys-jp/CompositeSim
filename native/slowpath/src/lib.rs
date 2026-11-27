@@ -11,7 +11,16 @@
 //! 出力: ラインごとの記録 (`REC` 個の f64)。速いパス 2 (GPU) はこれを引いて復調・表示する。
 //!
 //! C ABI: `sp_new` → (`sp_push_edges` → `sp_run_f32` / `sp_run_f64`)* → `sp_free`。
+//!
+//! 速さ (1 ラインは 1 µs 未満。式は Python と同じで、違いは丸めの程度):
+//! - 信号は面ごと (hp の面と c の面) でも交互でも読める。クランプは hp、バーストは c だけを読むので、面ごとなら触る
+//!   キャッシュの行が半分になる。次のラインの窓 (今の H-AFC の予測の位置) を先読みする (DRAM の待ちを隠す)。
+//! - バーストの位相の検出は回転の漸化式を偶数番・奇数番の 2 本にする (依存の連鎖が半分)。sin ω・cos ω は ω0 の値と ν の
+//!   展開で。VCXO の位相 φ は 1 ラインごとに 2π で畳む (三角関数の引数を小さく保つ。表は φ / 2π の端数しか使わない)。
+//! - エッジの探索は、前のラインの窓の終わりの位置から進める (二分探索はエッジを足した後と切った後だけ)。
 
+use std::cell::Cell;
+use std::f64::consts::TAU;
 use std::slice;
 
 /// パラメータの数 (Python 側と順番をそろえる。`compositesim/runtime/slowpath.py` の `PARAMS`)。
@@ -44,6 +53,9 @@ struct Pll {
     gain: f64,
     lock: f64,
     color_on: bool,
+    /// sin ω0、cos ω0
+    sw0: f64,
+    cw0: f64,
 }
 
 struct ChromaLine {
@@ -62,28 +74,56 @@ impl Pll {
         self.omega0 + self.nu
     }
 
-    /// `BurstPll.step` (present = true)。c はゲートの中の色信号 (IRE、ACC の前)、k0 はその最初の番号。
-    /// hann はゲートの長さのハン窓の重み (和が 1)。
-    fn step(&mut self, k0: i64, c: &[f64], hann: &[f64], t_end: f64) -> ChromaLine {
+    /// sin ω、cos ω (ω = ω0 + ν)。|ν| が小さければ ω0 の値と ν の展開で (打ち切りの誤差は丸めより小さい)。
+    fn omega_sin_cos(&self) -> (f64, f64) {
+        let nu = self.nu;
+        if nu.abs() < 1e-3 {
+            let n2 = nu * nu;
+            let sn = nu * (1.0 - n2 / 6.0 * (1.0 - n2 / 20.0));
+            let cn = 1.0 - 0.5 * n2 * (1.0 - n2 / 12.0);
+            (self.sw0 * cn + self.cw0 * sn, self.cw0 * cn - self.sw0 * sn)
+        } else {
+            self.omega().sin_cos()
+        }
+    }
+
+    /// `BurstPll.step` (present = true)。ゲートの中の色信号 (ボルト、ACC の前) は sig.c(k0 + i) (i < n)。
+    /// hann はゲートの長さのハン窓の重み (和が 1)、inv_v は 1 / (ボルト / IRE)。
+    fn step<S: Signal>(&mut self, sig: &S, k0: i64, n: usize, hann: &[f64], inv_v: f64, t_end: f64) -> ChromaLine {
         let omega = self.omega();
         let mut err = 0.0;
         let mut amp = 0.0;
         let lock_now;
-        let n = c.len();
         if n >= 4 {
             let g = self.gain;
-            // sin φ_i、cos φ_i (φ_i = φ_0 + ω i) は回転の漸化式で (三角関数は 2 組だけ)
-            let (mut s, mut co) = (self.phi + omega * (k0 as f64 - self.t)).sin_cos();
-            let (ds, dc) = omega.sin_cos();
-            let mut ss = 0.0;
-            let mut sc = 0.0;
-            for (&ci, &w) in c.iter().zip(hann) {
-                ss += w * ci * s;
-                sc += w * ci * co;
-                (s, co) = (s * dc + co * ds, co * dc - s * ds);
+            // sin φ_i、cos φ_i (φ_i = φ_0 + ω i) は回転の漸化式で (三角関数は 1 組だけ)。偶数番 (a) と奇数番 (b) の 2 本を 2ω ずつ回す
+            let (s0, c0) = (self.phi + omega * (k0 as f64 - self.t)).sin_cos();
+            let (ds, dc) = self.omega_sin_cos();
+            let (ds2, dc2) = (2.0 * ds * dc, dc * dc - ds * ds);
+            let (mut sa, mut ca) = (s0, c0);
+            let (mut sb, mut cb) = (s0 * dc + c0 * ds, c0 * dc - s0 * ds);
+            let (mut ssa, mut sca, mut ssb, mut scb) = (0.0, 0.0, 0.0, 0.0);
+            let hann = &hann[..n];
+            let mut i = 0;
+            while i + 1 < n {
+                let k = k0 + i as i64;
+                let wa = hann[i] * sig.c(k);
+                let wb = hann[i + 1] * sig.c(k + 1);
+                ssa += wa * sa;
+                sca += wa * ca;
+                ssb += wb * sb;
+                scb += wb * cb;
+                (sa, ca) = (sa * dc2 + ca * ds2, ca * dc2 - sa * ds2);
+                (sb, cb) = (sb * dc2 + cb * ds2, cb * dc2 - sb * ds2);
+                i += 2;
             }
-            let a_s = 2.0 * g * ss;
-            let a_c = 2.0 * g * sc;
+            if i < n {
+                let wa = hann[i] * sig.c(k0 + i as i64);
+                ssa += wa * sa;
+                sca += wa * ca;
+            }
+            let a_s = 2.0 * g * ((ssa + ssb) * inv_v);
+            let a_c = 2.0 * g * ((sca + scb) * inv_v);
             amp = a_s.hypot(a_c);
             err = -a_c / self.b_target;
             if self.acc && amp > self.acc_min * self.b_target {
@@ -95,7 +135,8 @@ impl Pll {
         }
         let phi_end = self.phi + omega * (t_end - self.t);
         self.nu = (self.lam * self.nu + self.beta * err).clamp(-self.nu_max, self.nu_max);
-        self.phi = phi_end + self.alpha * err;
+        let phi = phi_end + self.alpha * err;
+        self.phi = phi - TAU * (phi / TAU).floor();
         self.t = t_end;
         if self.killer {
             self.lock += self.kill_rate * (lock_now - self.lock);
@@ -118,21 +159,97 @@ impl Pll {
     }
 }
 
+/// 速いパス 1 の信号。絶対番号 k の結合の後の信号 hp と色の路の信号 c。
+trait Signal {
+    fn hp(&self, k: i64) -> f64;
+    fn c(&self, k: i64) -> f64;
+    /// [k0, k1) の hp / c をキャッシュに先読みする (範囲の外は無視)。
+    fn prefetch(&self, k0: i64, k1: i64, c: bool);
+}
+
+/// 要素 i (絶対番号 start + i) の hp が d[i·stride + hp_off]、c が d[i·stride + c_off] の配列
+/// (交互: stride 2、オフセット 0 と 1。面ごと: stride 1、オフセット 0 と長さ)。
+struct Strided<'a, T> {
+    d: &'a [T],
+    start: i64,
+    len: usize,
+    stride: usize,
+    hp_off: usize,
+    c_off: usize,
+}
+
+impl<T: Copy + Into<f64>> Signal for Strided<'_, T> {
+    #[inline(always)]
+    fn hp(&self, k: i64) -> f64 {
+        self.d[(k - self.start) as usize * self.stride + self.hp_off].into()
+    }
+
+    #[inline(always)]
+    fn c(&self, k: i64) -> f64 {
+        self.d[(k - self.start) as usize * self.stride + self.c_off].into()
+    }
+
+    fn prefetch(&self, k0: i64, k1: i64, c: bool) {
+        let i0 = (k0 - self.start).clamp(0, self.len as i64) as usize;
+        let i1 = (k1 - self.start).clamp(0, self.len as i64) as usize;
+        if i0 >= i1 {
+            return;
+        }
+        let off = if c { self.c_off } else { self.hp_off };
+        let step = (64 / (std::mem::size_of::<T>() * self.stride)).max(1);
+        let mut i = i0;
+        loop {
+            prefetch_read(&self.d[i * self.stride + off]);
+            if i + 1 >= i1 {
+                break;
+            }
+            i = (i + step).min(i1 - 1);
+        }
+    }
+}
+
+#[inline(always)]
+fn prefetch_read<T>(p: &T) {
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        core::arch::x86_64::_mm_prefetch(p as *const T as *const i8, core::arch::x86_64::_MM_HINT_T0)
+    };
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        core::arch::asm!("prfm pldl1keep, [{0}]", in(reg) p as *const T, options(nostack, readonly, preserves_flags))
+    };
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    let _ = p;
+}
+
 /// 同期分離のエッジの列 (`SyncSeparator` のエッジの部分)。
 struct Edges {
     t: Vec<f64>,
     lvl: Vec<i8>,
     level0: i8,
+    /// 前の探索 (x, upper(x))。x 以上の探索はそこから進める (エッジを足すか切ったら NaN)
+    hint: Cell<(f64, usize)>,
 }
 
 impl Edges {
     /// searchsorted(t, x, side="right")
     fn upper(&self, x: f64) -> usize {
-        self.t.partition_point(|&v| v <= x)
+        let (hx, hi) = self.hint.get();
+        let i = if hx <= x {
+            let mut i = hi;
+            while i < self.t.len() && self.t[i] <= x {
+                i += 1;
+            }
+            i
+        } else {
+            self.t.partition_point(|&v| v <= x)
+        };
+        self.hint.set((x, i));
+        i
     }
 
-    fn level_at(&self, x: f64) -> i8 {
-        let i = self.upper(x);
+    /// upper(x) = i のときの x でのレベル
+    fn level_before(&self, i: usize) -> i8 {
         if i > 0 {
             self.lvl[i - 1]
         } else {
@@ -145,7 +262,7 @@ impl Edges {
         out.clear();
         let i0 = self.upper(s);
         let i1 = self.upper(e);
-        let mut start = if self.level_at(s) == 1 { Some(s) } else { None };
+        let mut start = if self.level_before(i0) == 1 { Some(s) } else { None };
         for i in i0..i1 {
             if self.lvl[i] == 1 {
                 start = Some(self.t[i]);
@@ -165,6 +282,7 @@ impl Edges {
             self.level0 = self.lvl[i - 1];
             self.t.drain(..i);
             self.lvl.drain(..i);
+            self.hint.set((f64::NAN, 0));
         }
     }
 }
@@ -208,11 +326,14 @@ pub struct SlowPath {
     clamp_w1: f64,
     clamp_t: Vec<f64>,
     clamp_v: Vec<f64>,
+    /// exp(−1 / clamp_tau)
+    clamp_r: f64,
     // 色
     d_c1: f64,
     bg0: f64,
     bg1: f64,
-    volts_per_ire: f64,
+    /// 1 / (ボルト / IRE)
+    inv_v: f64,
     pll: Pll,
     // 表示の位置
     v_top: f64,
@@ -225,7 +346,6 @@ pub struct SlowPath {
     edges: Edges,
     // 作業用
     pulses: Vec<(f64, f64)>,
-    cbuf: Vec<f64>,
     hann: Vec<Vec<f64>>, // ゲートの長さ n ごとのハン窓の重み (hann[n])
 }
 
@@ -263,10 +383,11 @@ impl SlowPath {
             clamp_w1: p[28],
             clamp_t: vec![0.0],
             clamp_v: vec![0.0],
+            clamp_r: (-1.0 / p[25]).exp(),
             d_c1: p[29],
             bg0: p[30],
             bg1: p[31],
-            volts_per_ire: p[32],
+            inv_v: 1.0 / p[32],
             pll: Pll {
                 omega0: p[33],
                 alpha: p[34],
@@ -289,11 +410,13 @@ impl SlowPath {
                 gain: p[51],
                 lock: p[52],
                 color_on: p[53] != 0.0,
+                sw0: p[33].sin(),
+                cw0: p[33].cos(),
             },
             v_top: p[54],
             height: p[55] as i64,
             field_start: p[56],
-            edges: Edges { t: Vec::new(), lvl: Vec::new(), level0: p[57] as i8 },
+            edges: Edges { t: Vec::new(), lvl: Vec::new(), level0: p[57] as i8, hint: Cell::new((f64::NAN, 0)) },
             line_index: p[58] as i64,
             field_index: p[59] as i64,
             field_synced: false,
@@ -302,7 +425,6 @@ impl SlowPath {
             vint_armed: p[62] != 0.0,
             retraces: Vec::new(),
             pulses: Vec::new(),
-            cbuf: Vec::new(),
             hann: Vec::new(),
         }
     }
@@ -321,7 +443,7 @@ impl SlowPath {
         triggers.clear();
         let e = &self.edges;
         let mut i = e.upper(self.vint_t);
-        let mut level = e.level_at(self.vint_t);
+        let mut level = e.level_before(i);
         let (mut t, mut v) = (self.vint_t, self.vint_v);
         while t < t_end {
             let t_next = if i < e.t.len() && e.t[i] < t_end { e.t[i] } else { t_end };
@@ -410,8 +532,8 @@ impl SlowPath {
         self.clamp_v[j] * (-(t - self.clamp_t[j]) / self.clamp_tau).exp()
     }
 
-    /// 1 ライン (`Receiver._slow_step`)。data(k) は絶対番号 k の (hp, c)。
-    fn step<F: Fn(i64) -> (f64, f64)>(&mut self, data: &F, buf_start: i64, rec: &mut [f64]) {
+    /// 1 ライン (`Receiver._slow_step`)。
+    fn step<S: Signal>(&mut self, sig: &S, buf_start: i64, rec: &mut [f64]) {
         let mut triggers = Vec::new();
         let we = self.window_end();
         self.vint_advance(we, &mut triggers);
@@ -445,12 +567,12 @@ impl SlowPath {
             // 窓は直前の補正の時刻 (前のラインの窓の終わり) より後なので、補正は 1 つの指数関数 (等比の漸化式で)
             let mut s = 0.0;
             let mut cl = self.clamp_at(k0 as f64);
-            let r = (-1.0 / self.clamp_tau).exp();
+            let r = self.clamp_r;
             let j0 = self.clamp_t.partition_point(|&v| v <= k0 as f64);
             let j1 = self.clamp_t.partition_point(|&v| v <= (k1 - 1) as f64);
             let single = j0 == j1 && j0 > 0;
             for k in k0..k1 {
-                s += data(k).0 + if single { cl } else { self.clamp_at(k as f64) };
+                s += sig.hp(k) + if single { cl } else { self.clamp_at(k as f64) };
                 cl *= r;
             }
             let m = s / (k1 - k0) as f64;
@@ -468,12 +590,7 @@ impl SlowPath {
         let g1 = t_le + self.d_c1 + self.bg1;
         let k0 = (g0.ceil() as i64).max(buf_start);
         let k1 = (g1.floor() as i64 + 1).max(buf_start);
-        let mut cbuf = std::mem::take(&mut self.cbuf);
-        cbuf.clear();
-        for k in k0..k1 {
-            cbuf.push(data(k).1 / self.volts_per_ire);
-        }
-        let n = cbuf.len();
+        let n = (k1 - k0).max(0) as usize;
         if self.hann.len() <= n {
             self.hann.resize(n + 1, Vec::new());
         }
@@ -483,8 +600,7 @@ impl SlowPath {
             w.iter_mut().for_each(|x| *x /= sum);
             self.hann[n] = w;
         }
-        let cl = self.pll.step(k0, &cbuf, &self.hann[n], k1 as f64);
-        self.cbuf = cbuf;
+        let cl = self.pll.step(sig, k0, n, &self.hann[n], self.inv_v, k1 as f64);
         // 表示の位置
         let mut t_v = self.v_t_start;
         let mut synced = false;
@@ -535,14 +651,19 @@ impl SlowPath {
         ];
         rec.copy_from_slice(&r);
         self.line_index += 1;
+        // 次のラインの窓を先読みする (同期の位置は今の H-AFC の予測)
+        let t_le = self.afc_t_ref - self.sync_half - self.d_sync;
+        sig.prefetch((t_le + self.clamp_w0).floor() as i64, (t_le + self.clamp_w1).ceil() as i64 + 1, false);
+        let g = t_le + self.d_c1;
+        sig.prefetch((g + self.bg0).floor() as i64, (g + self.bg1).ceil() as i64 + 1, true);
     }
 
     /// 速いパス 1 の終わり (end) までに処理できるラインを全部処理する。返り値は記録したラインの数。
-    fn run<F: Fn(i64) -> (f64, f64)>(&mut self, data: F, start: i64, end: i64, out: &mut [f64]) -> usize {
+    fn run<S: Signal>(&mut self, sig: &S, start: i64, end: i64, out: &mut [f64]) -> usize {
         let max_out = out.len() / REC;
         let mut n = 0;
         while n < max_out && self.line_need() < end as f64 {
-            self.step(&data, start, &mut out[n * REC..(n + 1) * REC]);
+            self.step(sig, start, &mut out[n * REC..(n + 1) * REC]);
             n += 1;
         }
         self.edges.trim(self.vint_t.min(self.afc_win_start) - 8.0);
@@ -598,24 +719,30 @@ pub unsafe extern "C" fn sp_push_edges(sp: *mut SlowPath, t: *const f64, lvl: *c
     let s = &mut *sp;
     s.edges.t.extend_from_slice(slice::from_raw_parts(t, n));
     s.edges.lvl.extend_from_slice(slice::from_raw_parts(lvl, n));
+    s.edges.hint.set((f64::NAN, 0));
 }
 
-/// 信号 (float32、交互に並んだ配列でもよい) を渡してラインを処理する。
-/// 要素 i (絶対番号 start + i) の hp は data[i·stride + hp_off]、c は data[i·stride + c_off]。
+/// 配列の要素の数 (最後の要素の hp と c まで)
+fn span(len: usize, stride: usize, hp_off: usize, c_off: usize) -> usize {
+    if len == 0 {
+        0
+    } else {
+        (len - 1) * stride + hp_off.max(c_off) + 1
+    }
+}
+
+/// 信号 (float32) を渡してラインを処理する。要素 i (絶対番号 start + i) の hp は data[i·stride + hp_off]、
+/// c は data[i·stride + c_off] (交互なら stride 2、オフセット 0 と 1。面ごとなら stride 1、オフセット 0 と len)。
 ///
 /// # Safety
-/// data は len·stride 個の f32 を、out は max_out·REC 個の f64 を指すこと。
+/// data は (len − 1)·stride + max(hp_off, c_off) + 1 個の f32 を、out は max_out·REC 個の f64 を指すこと。
 #[no_mangle]
 pub unsafe extern "C" fn sp_run_f32(sp: *mut SlowPath, data: *const f32, stride: usize, hp_off: usize, c_off: usize,
                                     start: i64, len: usize, out: *mut f64, max_out: usize) -> usize {
     let s = &mut *sp;
-    let d = slice::from_raw_parts(data, len * stride);
+    let d = slice::from_raw_parts(data, span(len, stride, hp_off, c_off));
     let o = slice::from_raw_parts_mut(out, max_out * REC);
-    let get = |k: i64| {
-        let i = (k - start) as usize * stride;
-        (d[i + hp_off] as f64, d[i + c_off] as f64)
-    };
-    s.run(get, start, start + len as i64, o)
+    s.run(&Strided { d, start, len, stride, hp_off, c_off }, start, start + len as i64, o)
 }
 
 /// `sp_run_f32` の float64 版 (NumPy の参照実装との突き合わせ用)。
@@ -626,13 +753,9 @@ pub unsafe extern "C" fn sp_run_f32(sp: *mut SlowPath, data: *const f32, stride:
 pub unsafe extern "C" fn sp_run_f64(sp: *mut SlowPath, data: *const f64, stride: usize, hp_off: usize, c_off: usize,
                                     start: i64, len: usize, out: *mut f64, max_out: usize) -> usize {
     let s = &mut *sp;
-    let d = slice::from_raw_parts(data, len * stride);
+    let d = slice::from_raw_parts(data, span(len, stride, hp_off, c_off));
     let o = slice::from_raw_parts_mut(out, max_out * REC);
-    let get = |k: i64| {
-        let i = (k - start) as usize * stride;
-        (d[i + hp_off], d[i + c_off])
-    };
-    s.run(get, start, start + len as i64, o)
+    s.run(&Strided { d, start, len, stride, hp_off, c_off }, start, start + len as i64, o)
 }
 
 /// 状態: [afc の t_ref、win_start、window_end、V 積分の時刻、V 発振の t_start、line_need、フィールドの番号、

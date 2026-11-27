@@ -1,7 +1,7 @@
 //! 受像機 (`compositesim/runtime/receiver_rt.py` の WGSL 版)。係数はバンドル (`export.export_receiver`) から読む。
 //!
 //! 1 ブロック (生成側の 1 フレーム、受像機の内部の番号 [K, K + n)) の流れ:
-//! 1. 段 1 (GPU): 線形ブロック r1 → [hp, vs, c]、同期分離 (ブロックのスキャン)、くし形、リング B1、読み戻し用の [hp, c] とエッジ。
+//! 1. 段 1 (GPU): 線形ブロック r1 → [hp, vs, c]、同期分離 (ブロックのスキャン)、くし形、リング B1、読み戻し用の hp・c (面ごと) とエッジ。
 //! 2. CPU: エッジと [hp, c] を遅いパス (`compositesim_slow`) に渡し、ラインの記録から段 2 の表を作る。
 //!    表の時刻は段 2 の先頭 S2 からの相対 (整数部 + 端数)、副搬送波の位相は周期の単位の u32 の固定小数点にする
 //!    (シェーダで float64 を使わない。PLAN §4.3)。
@@ -277,7 +277,10 @@ impl Receiver {
         if k.comb {
             copy_within(&mut prog, &self.y1, 3 * n, 0, 3 * k.hc)?;
         }
-        copy_within(&mut prog, &self.hc, 2 * n, 0, 2 * k.hh)?;
+        // hp と c の面 (それぞれ hh + n)
+        let l = k.hh + n;
+        copy_within(&mut prog, &self.hc, n, 0, k.hh)?;
+        copy_within(&mut prog, &self.hc, l + n, l, k.hh)?;
         Ok(prog)
     }
 
@@ -366,7 +369,8 @@ impl Receiver {
         let vh = self.rb_hc.get_mapped_range(..).map_err(|e| format!("{e:?}"))?;
         let hc: &[f32] = bytemuck::cast_slice(&vh);
         loop {
-            let m = unsafe { compositesim_slow::sp_run_f32(self.sp, hc.as_ptr(), 2, 0, 1, start, hh + n, self.recs.as_mut_ptr(), max) };
+            // 面ごと: hp は [0, hh + n)、c は [hh + n, 2 (hh + n))
+            let m = unsafe { compositesim_slow::sp_run_f32(self.sp, hc.as_ptr(), 1, 0, hh + n, start, hh + n, self.recs.as_mut_ptr(), max) };
             for r in self.recs[..m * REC].chunks(REC) {
                 self.ct.push([r[R_CH_T], r[R_CH_T + 1], r[R_CH_T + 2], r[R_CH_T + 3], r[R_CH_T + 4]]);
                 if k.clamp {
@@ -495,7 +499,8 @@ impl Receiver {
         comb_terms(&self.comb_f, self.k.hc, self.k.off, buf, stride, col)
     }
 
-    /// 同期分離の 1 本目: ブロックの先端の保持の集約と、段 1 の後処理 (くし形 → リング B1 と読み戻し用の [hp, c])。
+    /// 同期分離の 1 本目: ブロックの先端の保持の集約と、段 1 の後処理 (くし形 → リング B1 と読み戻し用の hp・c)。
+    /// 読み戻し用は面ごと (hp の面と c の面、それぞれ hh + n。遅いパスはクランプで hp、バーストで c だけを読む)。
     fn sync1_src(&self) -> String {
         let k = &self.k;
         let comb = if k.comb { format!("      c = 0.5 * (c - ({}));\n", self.comb_expr("Y1", 3, 2)) } else { String::new() };
@@ -521,8 +526,8 @@ fn main(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) wid
       var c = Y1[(HC + i) * 3u + 2u];
 {comb}      let r = (FP[0] + i) % {cap}u;
       B1[r] = hp;
-      HCB[({hh}u + i) * 2u] = hp;
-      HCB[({hh}u + i) * 2u + 1u] = c;
+      HCB[{hh}u + i] = hp;
+      HCB[{l}u + i] = c;
     }}
   }}
   // 先端の保持: スレッドの 8 サンプルの合成をブロックでスキャンし、ブロックの集約を書く
@@ -537,7 +542,8 @@ fn main(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) wid
 }}
 "#,
             cap = k.cap,
-            hh = k.hh
+            hh = k.hh,
+            l = 2 * k.hh + k.n
         )
     }
 
