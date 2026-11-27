@@ -86,6 +86,11 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 - C の組み込み例 (`native/runtime` で): `gcc -O2 -std=c11 -Iinclude examples/emu_demo.c target/release/compositesim_rt.dll -o emu_demo.exe`、
   実行は `emu_demo BUNDLE FRAMES OUT.ppm [EMU_MS]` (DLL を PATH に置く)。BUNDLE は Ref-1 の鎖 (`runtime --native` の `--out`/bundle でよい)。
   EMU_MS (例 8) でエミュレータの 1 フレームの仕事の代わりに回り続け、1 フレームで CPU が止まる時間を測る。
+- Vulkan の検証レイヤー (Vulkan SDK 1.4.363.1 を入れてある): 環境変数 `VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation`、
+  同期の検証は `VK_KHRONOS_VALIDATION_VALIDATE_SYNC=1`・`VK_KHRONOS_VALIDATION_SYNCVAL_FULL_VALIDATION=1`、
+  出力は `VK_KHRONOS_VALIDATION_DEBUG_ACTION=VK_DBG_LAYER_ACTION_LOG_MSG` で標準出力に (`..._LOG_FILENAME` はインスタンスを作るたびに
+  上書きされ、前のインスタンスの分が消える)。pytest は `-s` で出す (tv の試験は最初の行を読むので外す)。
+  - `VUID-StandaloneSpirv-None-10684` (naga の SPIR-V の配列の装飾) は wgpu の経路でも出る既知のもの。GPU-AV は wgpu でも内部エラーで使えない。
 - リンク (「送信だけ」のモード):
   - 受像側の PC: `native/tv` で `cargo build --release`、`csrt_tv BUNDLE [--listen 0.0.0.0:5730] [--headless FRAMES OUT.ppm]`
     (窓に表示、F11 で全画面。待ち受けを始めると標準出力に `listening ADDR`)。
@@ -218,6 +223,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
     読み戻し用のバッファ (`Gpu::readback`) は作ったときから map したまま。`Gpu::map_wait_sub`・`Gpu::unmap` を使う (直接 `unmap` しない)。
   - バッファは作るときに 0 を書く (wgpu の遅延の 0 初期化が効かない)。wgpu で送るとき (`Gpu::read`) は `Direct::quiesce` のロックを持つ。
   - 同期: 記録の先頭と最後に全体のバリア。中は、前のバリアの後に書いたバッファを読む・書く、または読んだバッファを書く操作の前だけ。
+    書き込みのコピーは、同じ送信の中で前のコピーと書く範囲が重なるときだけ間にバリア。変えたら検証レイヤーの同期の検証で確かめる。
 - 雑音は WGSL の Philox4x32-10 で、Triton の `tl.randn` と同じ列 (CUDA 版と一致する。シードは [0, 2^31))。
 - エミュレータ向けは `csrt_chain_*` の C ABI。`submit` (パイプライン、表示は 1 フレーム遅れる) の後で `step` を使うときは `flush` する。
   - `submit` は 1 フレームの GPU の仕事を鎖の中の作業のスレッド (`chain.rs` の `Worker`、`Back::frame`) に渡すだけ。GPU の側

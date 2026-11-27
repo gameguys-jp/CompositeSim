@@ -657,7 +657,17 @@ impl Direct {
             (vk::PipelineStageFlags::ALL_COMMANDS, vk::AccessFlags::MEMORY_WRITE),
             (vk::PipelineStageFlags::TRANSFER, vk::AccessFlags::TRANSFER_WRITE),
         );
+        // 同じ送信の前に同じ所へ 2 回書くとき (作るときの最初の画素と最初のフレームの画素など) は、間にバリアを置く
+        // (バリアのないコピー同士は順序が決まらない。wgpu は write_buffer ごとに COPY_DST → COPY_DST の遷移を置く)
+        let tw = (vk::PipelineStageFlags::TRANSFER, vk::AccessFlags::TRANSFER_WRITE);
+        let mut written: Vec<(vk::Buffer, u64, u64)> = Vec::with_capacity(pending.len());
         for p in pending {
+            let (a, b) = (p.dst_off, p.dst_off + p.bytes);
+            if written.iter().any(|&(d, x, y)| d == p.dst && a < y && x < b) {
+                self.sh.barrier(cb, tw, tw);
+                written.clear();
+            }
+            written.push((p.dst, a, b));
             let r = vk::BufferCopy { src_offset: p.src_off, dst_offset: p.dst_off, size: p.bytes };
             unsafe { dev.cmd_copy_buffer(cb, p.src, p.dst, &[r]) };
         }
