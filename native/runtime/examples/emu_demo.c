@@ -2,11 +2,13 @@
  * emu_demo.c — compositesim_rt の C ABI の使い方 (エミュレータの 1 フレームの流れ)。
  *
  *   gcc -O2 -std=c11 -Iinclude examples/emu_demo.c target/release/compositesim_rt.dll -o emu_demo.exe
- *   emu_demo BUNDLE FRAMES OUT.ppm
+ *   emu_demo BUNDLE FRAMES OUT.ppm [EMU_MS]
  *
  * BUNDLE は Ref-1 の回路の鎖 (compositesim.runtime.export.export_chain(..., ref1=...))。
  * 映像チップの出力として、横の濃淡 (R)・縦の濃淡 (G)・B = 128 の上を動く白い四角 (RGBA8) を毎フレーム渡し、
- * 最後の表示 (フィールドの行) を PPM に書く。1 フレームで CPU が止まる時間 (画素 + submit + 表示の読み出し) を表示する。
+ * 最後の表示 (フィールドの行) を PPM に書く。1 フレームで CPU が止まる時間 (表示の読み出し + 画素 + submit) を表示する。
+ * EMU_MS (既定 0) を渡すと、フレームごとにその時間だけ回り続けて、エミュレータの 1 フレームの仕事の代わりにする
+ * (その間に鎖の作業のスレッドが前のフレームを済ませる)。
  */
 #ifndef _WIN32
 #define _POSIX_C_SOURCE 199309L
@@ -55,7 +57,7 @@ static void make_frame(uint32_t *pix, uint32_t w, uint32_t h, uint32_t f) {
 
 int main(int argc, char **argv) {
     if (argc < 4) {
-        fprintf(stderr, "usage: %s BUNDLE FRAMES OUT.ppm\n", argv[0]);
+        fprintf(stderr, "usage: %s BUNDLE FRAMES OUT.ppm [EMU_MS]\n", argv[0]);
         return 2;
     }
     char err[1024] = {0};
@@ -74,14 +76,18 @@ int main(int argc, char **argv) {
     uint32_t *pix = malloc((size_t)w * h * 4);
     uint32_t *disp = malloc((size_t)rows * dw * 4);
     int frames = atoi(argv[2]);
+    double emu_ms = argc > 4 ? atof(argv[4]) : 0.0;
     double sum = 0.0, worst = 0.0;
     int counted = 0;
     for (int f = 0; f < frames; f++) {
+        double te = now_ms();
         make_frame(pix, w, h, (uint32_t)f); /* ここがエミュレータの 1 フレーム */
+        while (now_ms() - te < emu_ms) {
+        }
         double t0 = now_ms();
+        CHECK(csrt_chain_read_rgba(c, disp, (size_t)rows * dw, 0, 2, err, sizeof err)); /* 前のフレームの表示 (待たない) */
         CHECK(csrt_chain_set_pixels(c, pix, (size_t)w * h * 4, CSRT_PIX_RGBA8, w, h, (size_t)w * 4, err, sizeof err));
         CHECK(csrt_chain_submit(c, NULL, 0, err, sizeof err));
-        CHECK(csrt_chain_read_rgba(c, disp, (size_t)rows * dw, 0, 2, err, sizeof err)); /* 1 フレーム前の表示 */
         double dt = now_ms() - t0;
         if (f >= 2) {
             sum += dt;
@@ -90,7 +96,9 @@ int main(int argc, char **argv) {
         }
     }
     CHECK(csrt_chain_flush(c, err, sizeof err));
-    CHECK(csrt_chain_read_rgba(c, disp, (size_t)rows * dw, 0, 2, err, sizeof err));
+    /* 最後の表示は写さずに見る (read_rgba(c, disp, rows * dw, 0, 2, ...) と同じ画素。行の間隔は dw 画素) */
+    const uint32_t *shown = NULL;
+    CHECK(csrt_chain_map_rgba(c, &shown, err, sizeof err));
 
     FILE *fp = fopen(argv[3], "wb");
     if (!fp) {
@@ -98,9 +106,12 @@ int main(int argc, char **argv) {
         return 1;
     }
     fprintf(fp, "P6\n%u %u\n255\n", dw, rows);
-    for (size_t i = 0; i < (size_t)rows * dw; i++) {
-        unsigned char rgb[3] = {(unsigned char)(disp[i] & 255), (unsigned char)((disp[i] >> 8) & 255), (unsigned char)((disp[i] >> 16) & 255)};
-        fwrite(rgb, 1, 3, fp);
+    for (uint32_t y = 0; y < rows; y++) {
+        const uint32_t *row = shown + (size_t)(2 * y) * dw; /* フィールドの行 (偶数行) */
+        for (uint32_t x = 0; x < dw; x++) {
+            unsigned char rgb[3] = {(unsigned char)(row[x] & 255), (unsigned char)((row[x] >> 8) & 255), (unsigned char)((row[x] >> 16) & 255)};
+            fwrite(rgb, 1, 3, fp);
+        }
     }
     fclose(fp);
 

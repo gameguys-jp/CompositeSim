@@ -118,6 +118,9 @@ pub struct Receiver {
     pub cpu_us: [f64; 3],
 }
 
+// 遅いパスの状態 (sp) は受像機だけが持ち、同時に 2 つのスレッドから触らない (鎖の作業のスレッドへ受像機ごと渡す)
+unsafe impl Send for Receiver {}
+
 impl Drop for Receiver {
     fn drop(&mut self) {
         unsafe { compositesim_slow::sp_free(self.sp) };

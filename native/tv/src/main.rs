@@ -121,7 +121,7 @@ fn headless(a: &Args, frames: u64, out: &Path) -> Res<()> {
     }
     let step = row_step(&chain);
     let rows = chain.rgba_rows(0, step);
-    let (_, w) = chain.rx.shape();
+    let (_, w) = chain.shape();
     let mut px = vec![0u32; (rows * w) as usize];
     chain.read_rgba(&mut px, 0, step)?;
     write_ppm(out, w, rows, &px)?;
@@ -230,7 +230,7 @@ impl View {
             }
             _ => return,
         };
-        let (h2, w) = self.chain.rx.shape();
+        let (h2, w) = self.chain.shape();
         let (ww, wh) = (self.config.width as f32, self.config.height as f32);
         let (fw, fh) = if ww * 3.0 > wh * 4.0 { (wh * 4.0 / 3.0, wh) } else { (ww, ww * 3.0 / 4.0) };
         let (x0, y0) = ((ww - fw) / 2.0, (wh - fh) / 2.0);

@@ -499,7 +499,8 @@ def _runtime_native(args, source, fs: float, n: int, channel, cfg, interlaced: b
     w = dict(zip(info["wall_labels"], info["wall_us"]))
     print(f"同期 (step) の 1 フレーム: 計 {w['total'] / 1e3:.2f} ms (CPU: 記録 {(w['encode1'] + w['encode2']) / 1e3:.2f} ms、"
           f"遅いパス {w['slowpath'] / 1e3:.2f} ms、表 {w['tables'] / 1e3:.2f} ms)")  # fmt: skip
-    # パイプライン (エミュレータの使い方): [エミュレータの 1 フレーム] → 画素を渡す → submit → 表示を読む。CPU が止まる時間を測る
+    # パイプライン (エミュレータの使い方): [エミュレータの 1 フレーム] → 表示を読む (前のフレーム) → 画素を渡す → submit。
+    # CPU が止まる時間を測る (1 フレームの GPU の仕事は鎖の中の作業のスレッドが回す。出力の配列は使い回す)
     nc = native_rt.NativeChain(bundle, backend=args.backend)
     rows = (0, 1) if interlaced else (0, 2)  # 240p はフィールドの行だけ読む
     pix = None
@@ -509,29 +510,35 @@ def _runtime_native(args, source, fs: float, n: int, channel, cfg, interlaced: b
         frames = [_anim_box(codes0, i, (1 << bits) - 1) if args.anim else codes0 for i in range(args.frames)]
         pix = [(c[..., 0] | (c[..., 1] << bits) | (c[..., 2] << 2 * bits)).astype(np.uint16) for c in frames]
     tm, parts, gif = [], [], []
-    keys = ("wait1_us", "slow_us", "tables_us", "encode1_us", "total_us")
+    keys = ("encode1_us", "wait1_us", "slow_us", "tables_us", "encode2_us", "wait_worker_us")
+    out = nc.rgba(*rows)
     for i in range(args.frames):
         time.sleep(args.emu_ms / 1e3)
         ta = time.perf_counter()
+        img = nc.rgba(*rows, out=out)
+        tb = time.perf_counter()
         if pix is not None:
             nc.set_pixels(pix[i])
-        tb = time.perf_counter()
-        nc.submit(source[i] if host else None)
         tc = time.perf_counter()
-        img = nc.rgba(*rows)
+        nc.submit(source[i] if host else None)
         td = time.perf_counter()
         tm.append([tb - ta, tc - tb, td - tc, td - ta])
-        inf = nc.info()
-        parts.append([inf[k] for k in keys])
         if args.anim:
             gif.append(img[..., :3].copy())
+        inf = nc.info()
+        parts.append([inf[k] for k in keys])
     nc.flush()
+    if args.anim:
+        gif.append(nc.rgba(*rows)[..., :3].copy())
     inf = nc.info()
     t = np.median(tm[2:] or tm, axis=0) * 1e3
     pm = np.median(parts[2:] or parts, axis=0) / 1e3
+    where = "作業のスレッド、呼び出し側は待たない" if inf["worker"] else "submit の中 (CSRT_WORKER=0)"
     print(f"パイプライン (エミュレータの時間 {args.emu_ms:.0f} ms をはさむ) の 1 フレームで CPU が止まる時間: {t[3]:.2f} ms (中央値)")
-    print(f"  画素を渡す {t[0]:.2f} ms、submit {t[1]:.2f} ms、表示の読み出し {t[2]:.2f} ms (表示は 1 フレーム前のもの)")
-    print(f"  submit の内訳: 読み戻しの待ち {pm[0]:.2f} ms、遅いパス {pm[1]:.2f} ms、表 {pm[2]:.2f} ms、記録 + 送信 {pm[3]:.2f} ms")
+    print(f"  表示の読み出し {t[0]:.2f} ms (前のフレーム)、画素を渡す {t[1]:.2f} ms、submit {t[2]:.2f} ms "
+          f"(前のフレームの仕事を待った時間 {pm[5]:.2f} ms)")  # fmt: skip
+    print(f"  1 フレームの GPU の仕事 ({where}): 画素と段 1 の記録・送信 {pm[0]:.2f} ms、段 1 の完了の待ち {pm[1]:.2f} ms、"
+          f"遅いパス {pm[2]:.2f} ms、表 {pm[3]:.2f} ms、段 2 の記録・送信 {pm[4]:.2f} ms")  # fmt: skip
     if inf["late"]:
         print(f"  注意: 段 2 が遅いパスより先を読んだブロックが {inf['late']} 回 (lag を増やす)")
     outdir.mkdir(parents=True, exist_ok=True)

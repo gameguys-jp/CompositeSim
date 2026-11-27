@@ -280,6 +280,7 @@ impl Ref1 {
 }
 
 /// 映像チップの出力 (画素) の受け口: ホストの形式の画素の配列、パレット、形式 (`PIX_*`)。Ref-1 と軽い版で共有する。
+#[derive(Clone)]
 pub struct Pixels {
     pub pw: u32,
     pub ph: u32,
@@ -308,6 +309,14 @@ impl Pixels {
 
     /// 次のフレームから使う画素を書く (書くまでは前の画素のまま)。stride は行の間隔 (バイト)。
     pub fn set_pixels(&self, gpu: &Gpu, data: &[u8], format: u32, width: u32, height: u32, stride: usize) -> Res<()> {
+        let mut v = Vec::new();
+        self.pack(&mut v, data, format, width, height, stride)?;
+        self.upload(gpu, &v, format);
+        Ok(())
+    }
+
+    /// 画素を確かめて、行を詰めた配列 (長さは 4 の倍数) を out に作る (`upload` で GPU に書く)。
+    pub fn pack(&self, out: &mut Vec<u8>, data: &[u8], format: u32, width: u32, height: u32, stride: usize) -> Res<()> {
         let bpp = match format {
             PIX_RGBA8 => 4,
             PIX_CODE16 => 2,
@@ -321,28 +330,37 @@ impl Pixels {
         if stride < w || data.len() < stride * (h - 1) + w {
             return Err("画素の配列が短いか、行の間隔が横幅より短い".into());
         }
-        let packed: std::borrow::Cow<[u8]> = if stride == w && (w * h) % 4 == 0 {
-            std::borrow::Cow::Borrowed(&data[..w * h])
+        out.clear();
+        if stride == w {
+            out.extend_from_slice(&data[..w * h]);
         } else {
-            let mut v = vec![0u8; (w * h).next_multiple_of(4)];
             for r in 0..h {
-                v[r * w..(r + 1) * w].copy_from_slice(&data[r * stride..r * stride + w]);
+                out.extend_from_slice(&data[r * stride..r * stride + w]);
             }
-            std::borrow::Cow::Owned(v)
-        };
-        gpu.write(&self.raw, 0, &packed);
-        gpu.write(&self.fmt, 0, &[format]);
+        }
+        out.resize((w * h).next_multiple_of(4), 0);
         Ok(())
+    }
+
+    /// `pack` で詰めた画素を書く。
+    pub fn upload(&self, gpu: &Gpu, packed: &[u8], format: u32) {
+        gpu.write(&self.raw, 0, packed);
+        gpu.write(&self.fmt, 0, &[format]);
     }
 
     /// パレット (RGBA8、R が下位のバイト。PIX_INDEX8 で引く。256 個まで)。
     pub fn set_palette(&self, gpu: &Gpu, rgba: &[u32]) -> Res<()> {
-        if rgba.is_empty() || rgba.len() > 256 {
-            return Err("パレットは 1〜256 個".into());
-        }
+        check_palette(rgba)?;
         gpu.write(&self.pal, 0, rgba);
         Ok(())
     }
+}
+
+pub fn check_palette(rgba: &[u32]) -> Res<()> {
+    if rgba.is_empty() || rgba.len() > 256 {
+        return Err("パレットは 1〜256 個".into());
+    }
+    Ok(())
 }
 
 /// WGSL: 画素 p の DAC のコード (r | g << B | b << 2B)。RAW・PAL・PF (`Pixels` の raw・pal・fmt) を束縛してある前提。

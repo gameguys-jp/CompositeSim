@@ -199,7 +199,7 @@ fn chain_run(dir: &str, backend: &str, checked: bool, frames: usize, input: Opti
              mut idx: Option<&mut [i32]>) -> Res<String> {
     let mut c = chain::Chain::load(Path::new(dir), backend, checked)?;
     let n = c.n() as usize;
-    let (h2, w) = c.rx.shape();
+    let (h2, w) = c.shape();
     let nd = (h2 * w * 3) as usize;
     let nr = (w * 3) as usize;
     if input.is_some_and(|x| x.len() != frames * n) || input.is_some() != c.host_source() || disp.len() != nd {
@@ -220,15 +220,17 @@ fn chain_run(dir: &str, backend: &str, checked: bool, frames: usize, input: Opti
             }
         }
         if let (Some(r), Some(ix)) = (rows.as_deref_mut(), idx.as_deref_mut()) {
-            let m = c.rx.n_draw as usize;
+            let (d, dr) = c.with_rx(|rx| -> Res<(Vec<f32>, Vec<u32>)> {
+                let m = rx.n_draw as usize;
+                let d = if m > 0 { c.gpu.read(&rx.rows, 0, m * nr)? } else { Vec::new() };
+                Ok((d, rx.draw_rows.clone()))
+            })??;
+            let m = dr.len();
             if (n_rows + m) * nr > r.len() || n_rows + m > ix.len() {
                 return Err("描いた行が出力に入りません".into());
             }
-            if m > 0 {
-                let d: Vec<f32> = c.gpu.read(&c.rx.rows, 0, m * nr)?;
-                r[n_rows * nr..(n_rows + m) * nr].copy_from_slice(&d);
-            }
-            for (q, &v) in c.rx.draw_rows.iter().enumerate() {
+            r[n_rows * nr..(n_rows + m) * nr].copy_from_slice(&d);
+            for (q, &v) in dr.iter().enumerate() {
                 ix[n_rows + q] = v as i32;
             }
             n_rows += m;
@@ -253,8 +255,8 @@ fn chain_run(dir: &str, backend: &str, checked: bool, frames: usize, input: Opti
     Ok(format!(
         "{{\"gpu\": \"{}\", \"late\": {}, \"lines\": {}, \"n_rows\": {n_rows}, \"g1\": {}, \"g2\": {}, \"wall_us\": [{}], \"wall_labels\": {labels}}}",
         c.gpu.info.replace('"', "'"),
-        c.rx.late,
-        c.rx.lines,
+        c.late,
+        c.lines,
         json_times(&t1),
         json_times(&t2),
         ws.join(", ")
@@ -329,7 +331,7 @@ pub unsafe extern "C" fn csrt_chain_free(c: *mut chain::Chain) {
 #[no_mangle]
 pub unsafe extern "C" fn csrt_chain_size(c: *const chain::Chain, out: *mut u32) {
     let c = &*c;
-    let (h2, w) = c.rx.shape();
+    let (h2, w) = c.shape();
     std::slice::from_raw_parts_mut(out, 4).copy_from_slice(&[c.n(), h2, w, c.host_source() as u32]);
 }
 
@@ -366,7 +368,8 @@ pub unsafe extern "C" fn csrt_chain_flush(c: *mut chain::Chain, err: *mut c_char
     status(guard(|| c.flush()), err, err_len)
 }
 
-/// 表示を RGBA8 で読む (2H·W 個の u32、R が下位のバイト)。GPU の完了を待つ。
+/// 表示を RGBA8 で読む (行は row0 から row_step おき、u32 で R が下位のバイト)。表示するフレームの段 2 の完了を待つ
+/// (作業のスレッドが map 済みなら写すだけ)。
 ///
 /// # Safety
 /// c は有効な鎖、out は n_out 個の u32。
@@ -376,6 +379,24 @@ pub unsafe extern "C" fn csrt_chain_read_rgba(c: *const chain::Chain, out: *mut 
     let c = &*c;
     let o = std::slice::from_raw_parts_mut(out, n_out);
     status(guard(|| c.read_rgba(o, row0, row_step)), err, err_len)
+}
+
+/// 表示 (2H 行 × W、RGBA8) を写さずに見る: *pix に先頭の画素 (行の間隔は W 画素) を書く。read_rgba と同じフレーム。
+/// 次の submit・step・free まで有効。
+///
+/// # Safety
+/// c は有効な鎖、pix は書ける場所。
+#[no_mangle]
+pub unsafe extern "C" fn csrt_chain_map_rgba(c: *const chain::Chain, pix: *mut *const u32, err: *mut c_char, err_len: usize) -> i32 {
+    let c = &*c;
+    status(
+        guard(|| {
+            *pix = c.map_rgba()?;
+            Ok(())
+        }),
+        err,
+        err_len,
+    )
 }
 
 /// 映像チップの出力の大きさ: out[0..3] = [横の画素数、行数、DAC のビット数]。Ref-1 の回路がない鎖では −1。
@@ -403,7 +424,7 @@ pub unsafe extern "C" fn csrt_chain_pixel_size(c: *const chain::Chain, out: *mut
 #[no_mangle]
 pub unsafe extern "C" fn csrt_chain_set_pixels(c: *mut chain::Chain, data: *const u8, n_bytes: usize, format: u32, width: u32, height: u32,
                                                stride: usize, err: *mut c_char, err_len: usize) -> i32 {
-    let c = &*c;
+    let c = &mut *c;
     let d = std::slice::from_raw_parts(data, n_bytes);
     status(guard(|| c.set_pixels(d, format, width, height, stride)), err, err_len)
 }
@@ -414,7 +435,7 @@ pub unsafe extern "C" fn csrt_chain_set_pixels(c: *mut chain::Chain, data: *cons
 /// c は有効な鎖、rgba は count 個の u32、err は err_len バイト。
 #[no_mangle]
 pub unsafe extern "C" fn csrt_chain_set_palette(c: *mut chain::Chain, rgba: *const u32, count: usize, err: *mut c_char, err_len: usize) -> i32 {
-    let c = &*c;
+    let c = &mut *c;
     let p = std::slice::from_raw_parts(rgba, count);
     status(guard(|| c.set_palette(p)), err, err_len)
 }
@@ -427,7 +448,7 @@ pub unsafe extern "C" fn csrt_chain_set_palette(c: *mut chain::Chain, rgba: *con
 pub unsafe extern "C" fn csrt_chain_read_yuv(c: *const chain::Chain, out: *mut f32, n_out: usize, err: *mut c_char, err_len: usize) -> i32 {
     let c = &*c;
     let o = std::slice::from_raw_parts_mut(out, n_out);
-    status(guard(|| if o.len() == (c.rx.shape().0 * c.rx.shape().1 * 3) as usize { c.read_yuv(o) } else { Err("出力の大きさが違います".into()) }), err, err_len)
+    status(guard(|| if o.len() == (c.shape().0 * c.shape().1 * 3) as usize { c.read_yuv(o) } else { Err("出力の大きさが違います".into()) }), err, err_len)
 }
 
 /// 状態と最後のフレームの時間 (JSON)。
@@ -442,17 +463,19 @@ pub unsafe extern "C" fn csrt_chain_info(c: *const chain::Chain, info: *mut c_ch
         info,
         info_len,
         &format!(
-            "{{\"gpu\": \"{}\", \"frames\": {}, \"late\": {}, \"lines\": {}, \"encode1_us\": {:.1}, \"wait1_us\": {:.1}, \"slow_us\": {:.1}, \"tables_us\": {:.1}, \"encode2_us\": {:.1}, \"total_us\": {:.1}}}",
+            "{{\"gpu\": \"{}\", \"frames\": {}, \"late\": {}, \"lines\": {}, \"worker\": {}, \"encode1_us\": {:.1}, \"wait1_us\": {:.1}, \"slow_us\": {:.1}, \"tables_us\": {:.1}, \"encode2_us\": {:.1}, \"total_us\": {:.1}, \"wait_worker_us\": {:.1}}}",
             c.gpu.info.replace('"', "'"),
             c.frames,
-            c.rx.late,
-            c.rx.lines,
+            c.late,
+            c.lines,
+            c.threaded() as u32,
             t.encode1,
             t.wait1,
             t.slow,
             t.tables,
             t.encode2,
             t.total,
+            t.wait_worker,
         ),
     );
 }

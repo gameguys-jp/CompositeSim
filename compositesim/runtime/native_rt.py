@@ -115,6 +115,8 @@ def load() -> ctypes.CDLL:
     lib.csrt_chain_set_palette.argtypes = [ctypes.c_void_p, ctypes.c_void_p, c_size, ctypes.c_char_p, c_size]
     lib.csrt_chain_set_palette.restype = c_int
     lib.csrt_chain_read_rgba.restype = c_int
+    lib.csrt_chain_map_rgba.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p), ctypes.c_char_p, c_size]
+    lib.csrt_chain_map_rgba.restype = c_int
     lib.csrt_chain_read_yuv.argtypes = [ctypes.c_void_p, ctypes.c_void_p, c_size, ctypes.c_char_p, c_size]
     lib.csrt_chain_read_yuv.restype = c_int
     lib.csrt_chain_info.argtypes = [ctypes.c_void_p, ctypes.c_char_p, c_size]
@@ -251,12 +253,23 @@ class NativeChain:
         if rc:
             raise RuntimeError(self._err.value.decode("utf-8", errors="replace"))
 
-    def rgba(self, row0: int = 0, row_step: int = 1) -> np.ndarray:
-        """最後の G2 の後の表示 (行 row0 から row_step おき、W, 4) の uint8。"""
+    def rgba(self, row0: int = 0, row_step: int = 1, out: np.ndarray | None = None) -> np.ndarray:
+        """段 2 を送り終えた最新のブロックの表示 (行 row0 から row_step おき、W, 4) の uint8。
+        out (同じ形の C 順の uint8) を渡すとそこに書く (エミュレータのように出力を使い回す計測用)。"""
         rows = -(-(self.H2 - row0) // row_step)
-        out = np.zeros(rows * self.W, dtype=np.uint32)
-        self._check(self.lib.csrt_chain_read_rgba(self.h, out.ctypes.data, out.size, row0, row_step, self._err, ERR_LEN))
-        return out.view(np.uint8).reshape(rows, self.W, 4)
+        if out is None:
+            out = np.zeros((rows, self.W, 4), dtype=np.uint8)
+        if out.shape != (rows, self.W, 4) or out.dtype != np.uint8 or not out.flags.c_contiguous:
+            raise ValueError("out の形が違います")
+        self._check(self.lib.csrt_chain_read_rgba(self.h, out.ctypes.data, rows * self.W, row0, row_step, self._err, ERR_LEN))
+        return out
+
+    def rgba_mapped(self) -> np.ndarray:
+        """`rgba()` と同じ表示 (2H, W, 4) を、写さずに見る (`csrt_chain_map_rgba`)。次の submit / step まで有効な view。"""
+        p = ctypes.c_void_p()
+        self._check(self.lib.csrt_chain_map_rgba(self.h, ctypes.byref(p), self._err, ERR_LEN))
+        buf = (ctypes.c_uint8 * (self.H2 * self.W * 4)).from_address(p.value)
+        return np.frombuffer(buf, dtype=np.uint8).reshape(self.H2, self.W, 4)
 
     PIX_RGBA8, PIX_CODE16, PIX_INDEX8 = 0, 1, 2
 

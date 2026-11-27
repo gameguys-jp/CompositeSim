@@ -7,13 +7,20 @@
  *
  * エミュレータの 1 フレームの流れ (Ref-1 の回路のとき):
  *
- *     csrt_chain_set_pixels(c, framebuffer, ...);   // 映像チップの出力 (変えなければ前のまま)
- *     csrt_chain_submit(c, NULL, 0, err, len);      // 前のフレームの遅いパスと段 2、このフレームの段 1 を送る (待たない)
- *     csrt_chain_read_rgba(c, out, n, 0, 2, ...);   // 表示 (1 フレーム前のもの)。段 2 の完了だけを待つ
+ *     csrt_chain_read_rgba(c, out, n, 0, 2, ...);   // 表示 (前のフレームのもの。作業のスレッドが済ませていて待たない)
+ *     csrt_chain_set_pixels(c, framebuffer, ...);   // 映像チップの出力 (写して持つ。変えなければ前のまま)
+ *     csrt_chain_submit(c, NULL, 0, err, len);      // このフレームを作業のスレッドに渡す (待たない)
  *
- *   - 遅延が 1 フレーム増えてよければ、read_rgba を次のフレームの submit の前に呼ぶと、GPU を待たない。
- *   - 遅延 0 にしたいときは submit の後に csrt_chain_flush を呼ぶ (段 1 の完了を待つ)。
- *   - csrt_chain_step は 1 フレームを同期で済ませる (検証用。submit の後で使うときは先に flush する)。
+ *   - submit は、1 フレームの GPU の仕事 (画素の書き込み → 段 1 → 遅いパス → 段 2) を鎖の中の作業のスレッドに渡して戻る。
+ *     前のフレームの仕事が終わっていなければ、終わるまで待つ (ふつうはエミュレータの 1 フレームの間に終わっている)。
+ *   - read_rgba は、作業のスレッドが段 2 を送り終えた最新のフレームの表示を読む。作業のスレッドは段 2 の完了を待って
+ *     読み戻し用のバッファを map しておくので、read_rgba は写すだけ (240p のフィールドの行で 0.08 ms ほど)。
+ *     submit の直後に呼んでも前のフレームの表示になるが、作業のスレッドの GPU の呼び出しと重なって遅くなる。
+ *   - 先頭のポインタと行の間隔で画面を受け取るフロントエンド (RetroArch の video_refresh など) には、写さずに
+ *     csrt_chain_map_rgba のポインタを渡せる (240p は行の間隔を 2 行分にするとフィールドの行になる)。
+ *   - 遅延 0 にしたいときは submit の後に csrt_chain_flush を呼ぶ (そのフレームの仕事が終わるまで待つ)。
+ *   - csrt_chain_step は 1 フレームを呼び出し側のスレッドで同期で済ませる (検証用。submit の後で使うときは先に flush する)。
+ *   - 環境変数 CSRT_WORKER=0 なら作業のスレッドを使わない (submit が前のフレームの遅いパスと段 2、このフレームの段 1 を送る)。
  *
  * 戻り値が int32_t の関数は、成功で 0、失敗で 0 以外を返し、err (err_len バイト、NUL 終端の UTF-8) に理由を書く。
  * 同じ鎖を複数のスレッドから同時に呼ばないこと。
@@ -60,22 +67,27 @@ int32_t csrt_chain_set_pixels(CsrtChain *c, const void *data, size_t n_bytes, ui
 int32_t csrt_chain_set_palette(CsrtChain *c, const uint32_t *rgba, size_t count, char *err, size_t err_len);
 
 /* 1 フレーム。input はホストが信号を渡す鎖のときだけ (n 個、生成側の 75 Ω 終端の電圧 [V])。Ref-1 の鎖では NULL, 0。
-   submit: パイプライン (待たずに戻る。表示は 1 フレーム遅れる)。step: 同期 (段 2 まで送ってから戻る)。 */
+   submit: パイプライン (作業のスレッドに渡して待たずに戻る。表示は 1 フレーム遅れる)。step: 同期 (段 2 まで送ってから戻る)。 */
 int32_t csrt_chain_submit(CsrtChain *c, const float *input, size_t n_in, char *err, size_t err_len);
 int32_t csrt_chain_step(CsrtChain *c, const float *input, size_t n_in, char *err, size_t err_len);
 
-/* パイプラインに残ったフレームの遅いパスと段 2 を送る (表示が最後に渡したフレームまで進む)。 */
+/* パイプラインに残ったフレームの仕事が終わるのを待つ (表示が最後に渡したフレームまで進む)。 */
 int32_t csrt_chain_flush(CsrtChain *c, char *err, size_t err_len);
 
-/* 最後の段 2 の後の表示を RGBA8 (R が下位のバイト、A = 255) で読む。行は row0 から row_step おきで、
+/* 段 2 を送り終えた最新のフレームの表示を RGBA8 (R が下位のバイト、A = 255) で読む。行は row0 から row_step おきで、
    n_out = ceil((2H − row0) / row_step) · W。240p (プログレッシブ) は row0 = 0, row_step = 2 でフィールドの行だけになる。 */
 int32_t csrt_chain_read_rgba(const CsrtChain *c, uint32_t *out, size_t n_out, uint32_t row0, uint32_t row_step, char *err,
                              size_t err_len);
 
+/* read_rgba と同じ表示 (2H 行 × W、RGBA8) を写さずに見る: *pix に先頭の画素を書く (行の間隔は W 画素 = 4W バイト)。
+   次の submit・step・free まで有効で、それまで書き換わらない。 */
+int32_t csrt_chain_map_rgba(const CsrtChain *c, const uint32_t **pix, char *err, size_t err_len);
+
 /* 表示の YUV (IRE、2H · W · 3 個)。GPU の完了をすべて待つ (検証用)。 */
 int32_t csrt_chain_read_yuv(const CsrtChain *c, float *out, size_t n_out, char *err, size_t err_len);
 
-/* 状態と最後のフレームの CPU の時間 (JSON): gpu, frames, late, lines, encode1_us, wait1_us, slow_us, tables_us, encode2_us, total_us */
+/* 状態と最後のフレームの CPU の時間 (JSON): gpu, frames, late, lines, worker (作業のスレッドなら 1), encode1_us, wait1_us, slow_us,
+   tables_us, encode2_us (ここまでは作業のスレッドの時間), total_us (submit / step の呼び出し), wait_worker_us (submit が前のフレームを待った時間) */
 void csrt_chain_info(const CsrtChain *c, char *info, size_t info_len);
 
 #ifdef __cplusplus

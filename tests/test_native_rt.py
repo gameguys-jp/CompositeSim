@@ -760,6 +760,46 @@ def test_native_chain_api(tmp_path):
     b.close()
 
 
+def test_native_chain_worker(tmp_path, monkeypatch):
+    """パイプラインの作業のスレッド: 作業が済んだ後 (次の submit の前) に読む表示は、渡したブロックの表示 (同期と同じ)。
+    写さずに見る表示 (map_rgba) も同じ。スレッドを使わない形 (CSRT_WORKER=0) も、flush の後の表示が同期と同じ。"""
+    import time
+
+    from compositesim.receiver import ReceiverConfig
+    from compositesim.runtime.export import export_receiver
+
+    tm, xs = _bars_l0(3)
+    xs = xs * np.linspace(0.6, 1.0, len(xs))[:, None]  # ブロックごとに表示を変える
+    export_receiver(tmp_path, tm.fs, ReceiverConfig.for_timing(tm, width=640, yc="comb"), xs.shape[1])
+    a, b = native_rt.NativeChain(tmp_path), native_rt.NativeChain(tmp_path)
+    ref = []
+    for x in xs:
+        a.step(x)
+        ref.append(a.rgba())
+        assert np.array_equal(a.rgba_mapped(), ref[-1])
+    got, mapped = [], []
+    for x in xs:
+        b.submit(x)
+        time.sleep(0.1)  # 作業のスレッドが済ませる (1 ms ほど)
+        got.append(b.rgba())
+        mapped.append(b.rgba_mapped().copy())
+    assert b.info()["worker"] == 1
+    for f in range(len(xs)):
+        assert np.array_equal(got[f], ref[f]) and np.array_equal(mapped[f], ref[f]), f
+    assert not np.array_equal(ref[-1], ref[-2])
+    b.flush()
+    assert np.array_equal(b.rgba(), ref[-1])
+    monkeypatch.setenv("CSRT_WORKER", "0")
+    c = native_rt.NativeChain(tmp_path)
+    for x in xs:
+        c.submit(x)
+    assert c.info()["worker"] == 0
+    c.flush()
+    assert np.array_equal(c.rgba_mapped(), ref[-1]) and np.array_equal(c.rgba(), ref[-1]) and np.array_equal(c.yuv(), a.yuv())
+    for o in (a, b, c):
+        o.close()
+
+
 def _demo_frame(w: int, h: int, f: int) -> np.ndarray:
     """`examples/emu_demo.c` の make_frame と同じ画素 (RGBA8、(h, w) の uint32)。"""
     x, y = np.meshgrid(np.arange(w, dtype=np.uint32), np.arange(h, dtype=np.uint32))

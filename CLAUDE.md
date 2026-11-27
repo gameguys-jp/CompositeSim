@@ -25,6 +25,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   DRAM に書くのは出力だけ)。受像機の DRAM の読み書きを結果を変えない融合で 1 フィールド 125 → 80 MB ほどにして、
   GPU はモード C 0.68 ms (`--reduce 3e-6` で 0.67 ms、モード A 1.11 ms)、モード L 0.29 ms (PLAN §9)。
   モード L の既定を、段 2 を 4fsc で回す軽い受像機 (`receiver/light.py`) にして、G2 0.147 → 0.113 ms、GPU 計 0.24 ms (表示はモード C と PSNR 41〜46 dB)。
+  CPU 側: 遅いパスを 1 フィールド 0.26〜0.30 → 0.14 ms に。1 フレームの GPU の仕事 (記録・送信・遅いパス・読み戻しの map) を鎖の中の
+  作業のスレッドに移し、エミュレータのスレッドが止まるのは 1 フレーム 0.77〜0.93 → 0.15〜0.20 ms (`read_rgba`)、0.05 ms (`map_rgba`)。
   次は Phase 7 の残り (Ref-2 / Ref-3 など)。
 - 決定事項、根拠、ロードマップ、進捗は `docs/PLAN.md` にある。設計判断を変えたときは `docs/PLAN.md` も更新する。
 
@@ -80,7 +82,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   - `--light-rx` / `--no-light-rx`: 受像機を軽い版 (段 2 を 4fsc) にするか。既定は `--light` のときだけ軽い版。
   - `native/runtime` も初回 (またはソースが新しいとき) に cargo で自動ビルドされる。動いている Python が DLL を読み込んでいるとビルドに失敗する。
 - C の組み込み例 (`native/runtime` で): `gcc -O2 -std=c11 -Iinclude examples/emu_demo.c target/release/compositesim_rt.dll -o emu_demo.exe`、
-  実行は `emu_demo BUNDLE FRAMES OUT.ppm` (DLL を PATH に置く)。BUNDLE は Ref-1 の鎖 (`runtime --native` の `--out`/bundle でよい)。
+  実行は `emu_demo BUNDLE FRAMES OUT.ppm [EMU_MS]` (DLL を PATH に置く)。BUNDLE は Ref-1 の鎖 (`runtime --native` の `--out`/bundle でよい)。
+  EMU_MS (例 8) でエミュレータの 1 フレームの仕事の代わりに回り続け、1 フレームで CPU が止まる時間を測る。
 - リンク (「送信だけ」のモード):
   - 受像側の PC: `native/tv` で `cargo build --release`、`csrt_tv BUNDLE [--listen 0.0.0.0:5730] [--headless FRAMES OUT.ppm]`
     (窓に表示、F11 で全画面。待ち受けを始めると標準出力に `listening ADDR`)。
@@ -205,6 +208,14 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 - 起動の数を増やさない: CPU の記録は 1 起動 4〜5 µs、送信は 1 回 40〜50 µs。新しい処理は前後のカーネルに融合する。
 - 雑音は WGSL の Philox4x32-10 で、Triton の `tl.randn` と同じ列 (CUDA 版と一致する。シードは [0, 2^31))。
 - エミュレータ向けは `csrt_chain_*` の C ABI。`submit` (パイプライン、表示は 1 フレーム遅れる) の後で `step` を使うときは `flush` する。
+  - `submit` は 1 フレームの GPU の仕事を鎖の中の作業のスレッド (`chain.rs` の `Worker`、`Back::frame`) に渡すだけ。GPU の側
+    (受像機・伝送路・G1/G2 のプログラム) は `Back` (Arc<Mutex>) にまとめ、呼び出し側が触るのは作業がないとき (`next_job`・`with_rx`)。
+    `CSRT_WORKER=0` でスレッドを使わない (submit の中で前のフレームの後半とこのフレームの G1)。
+  - 画素とパレットは `set_pixels` で詰めて持ち (`Pixels::pack`)、次の仕事の最初に GPU に書く (`upload`)。送った後の G1 の pending writes に
+    次のフレームの画素が混ざらないように、呼び出し側から GPU に直接書かない。
+  - 表示の読み戻し用のバッファは 2 枚 (ブロックの偶奇)。作業のスレッドが G2 の完了を待って map し、次にそこへ写す G2 の前に
+    unmap する (`Back::release`。G2 を流す経路 (`second_half`、`profile`) は必ず通す)。`read_rgba` は map 済みなら写すだけ、
+    `map_rgba` は先頭のポインタを返す (次の submit・step まで有効)。状態 (`Disp`: 表示するブロック、map 済みか) は共有する。
   - C ABI を変えたら、`include/compositesim_rt.h`、`native_rt.py` の argtypes、`examples/emu_demo.c` をそろえる
     (`test_c_header_demo` が gcc でビルドして ctypes と突き合わせる)。
   - 画素は `set_pixels` (RGBA8 / DAC のコード u16 / パレット番号 u8)。GPU の `ref1.bits` が DAC のコード → 論理出力のビットにする
