@@ -28,7 +28,7 @@ use std::time::Instant;
 use crate::bundle::Bundle;
 use crate::channel::Channel;
 use crate::gpu::{Gpu, Pipelines, Profiler, Program, Res, Sub};
-use crate::receiver::Receiver;
+use crate::receiver::{OutOfRange, Receiver};
 use crate::ref1::{check_palette, Generator, Pixels};
 
 
@@ -98,6 +98,7 @@ struct Done {
     encode2: f64,
     late: u32,
     lines: u64,
+    oor: OutOfRange,
     /// 使い終わった画素の配列 (呼び出し側で使い回す)
     spare: Option<Vec<u8>>,
 }
@@ -120,6 +121,9 @@ impl Back {
             prog.append(c.program(&gpu, pipes, &rx.r1in, r1h)?);
         }
         prog.append(rx.stage1(&gpu, pipes)?);
+        if let Some(b) = ref1.and_then(|r| r.oor()) {
+            rx.copy_oor(&mut prog, b);
+        }
         prog.finish(&gpu, pipes)?;
         Ok(prog)
     }
@@ -202,6 +206,7 @@ impl Back {
             encode2,
             late: self.rx.late,
             lines: self.rx.lines,
+            oor: self.rx.oor,
             spare: None,
         })
     }
@@ -290,6 +295,8 @@ pub struct Chain {
     /// 段 2 が遅いパスより先を読んだブロックの数、遅いパスが処理したラインの数 (受け取った最後のブロックまで)
     pub late: u32,
     pub lines: u64,
+    /// 生成側の表の範囲外の数 (受け取った最後のブロックと、その合計)
+    pub oor: OutOfRange,
 }
 
 impl Drop for Chain {
@@ -362,6 +369,7 @@ impl Chain {
             timing: StepTiming::default(),
             late: 0,
             lines: 0,
+            oor: OutOfRange::default(),
         })
     }
 
@@ -449,6 +457,7 @@ impl Chain {
     fn accept(&mut self, d: &mut Done) {
         self.late = d.late;
         self.lines = d.lines;
+        self.oor = d.oor;
         if let Some(v) = d.spare.take() {
             self.spare.push(v);
         }
@@ -554,7 +563,7 @@ impl Chain {
         b.rx.slow(&gpu)?;
         b.release(job.slot)?;
         let t2 = prof.run(&gpu, &b.g2[job.slot])?;
-        (self.late, self.lines) = (b.rx.late, b.rx.lines);
+        (self.late, self.lines, self.oor) = (b.rx.late, b.rx.lines, b.rx.oor);
         drop(b);
         self.spare.extend(job.pix.map(|p| p.0));
         // 表示は rb[slot] に写してある (Profiler はコピーも流し、完了を待つ)

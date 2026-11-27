@@ -149,6 +149,9 @@ fn ref1_run(dir: &str, backend: &str, checked: bool, frames: usize, pix: Option<
     let prof = Profiler::new(&gpu, 256).ok();
     let mut times = Vec::new();
     let mut wall = Vec::new();
+    // 表の範囲外の数 (フレームごと: 変調器、出力段)
+    let mut oor = receiver::OutOfRange::default();
+    let mut oor_f = Vec::new();
     for f in 0..frames {
         let prog = if f == 0 { &p_first } else { &p_next };
         if let Some(p) = pix {
@@ -167,10 +170,15 @@ fn ref1_run(dir: &str, backend: &str, checked: bool, frames: usize, pix: Option<
         }
         let y: Vec<f32> = gpu.read(r.y(), 0, n)?;
         output[f * n..(f + 1) * n].copy_from_slice(&y);
+        if let Some(b) = r.oor() {
+            let c: Vec<u32> = gpu.read(b, 0, 2)?;
+            oor.update([c[0], c[1]]);
+            oor_f.push(format!("[{}, {}]", oor.last[0], oor.last[1]));
+        }
     }
     let w = if wall.is_empty() { 0.0 } else { wall.iter().cloned().fold(f64::INFINITY, f64::min) };
-    Ok(format!("{{\"gpu\": \"{}\", \"times\": {}, \"wall_us\": {w:.1}, \"fused\": {}}}", gpu.info.replace('"', "'"),
-               json_times(&times), r.fused()))
+    Ok(format!("{{\"gpu\": \"{}\", \"times\": {}, \"wall_us\": {w:.1}, \"fused\": {}, \"oor\": [{}]}}", gpu.info.replace('"', "'"),
+               json_times(&times), r.fused(), oor_f.join(", ")))
 }
 
 /// # Safety
@@ -254,10 +262,12 @@ fn chain_run(dir: &str, backend: &str, checked: bool, frames: usize, input: Opti
     let ws: Vec<String> = wall.iter().map(|v| format!("{v:.1}")).collect();
     let labels = "[\"encode1\", \"wait1\", \"slowpath\", \"tables\", \"encode2\", \"total\"]";
     Ok(format!(
-        "{{\"gpu\": \"{}\", \"late\": {}, \"lines\": {}, \"n_rows\": {n_rows}, \"g1\": {}, \"g2\": {}, \"wall_us\": [{}], \"wall_labels\": {labels}}}",
+        "{{\"gpu\": \"{}\", \"late\": {}, \"lines\": {}, \"oor_mod_total\": {}, \"oor_out_total\": {}, \"n_rows\": {n_rows}, \"g1\": {}, \"g2\": {}, \"wall_us\": [{}], \"wall_labels\": {labels}}}",
         c.gpu.info.replace('"', "'"),
         c.late,
         c.lines,
+        c.oor.total[0],
+        c.oor.total[1],
         json_times(&t1),
         json_times(&t2),
         ws.join(", ")
@@ -464,13 +474,17 @@ pub unsafe extern "C" fn csrt_chain_info(c: *const chain::Chain, info: *mut c_ch
         info,
         info_len,
         &format!(
-            "{{\"gpu\": \"{}\", \"frames\": {}, \"late\": {}, \"lines\": {}, \"worker\": {}, \"vk\": {}, \"encode1_us\": {:.1}, \"wait1_us\": {:.1}, \"slow_us\": {:.1}, \"tables_us\": {:.1}, \"encode2_us\": {:.1}, \"total_us\": {:.1}, \"wait_worker_us\": {:.1}}}",
+            "{{\"gpu\": \"{}\", \"frames\": {}, \"late\": {}, \"lines\": {}, \"worker\": {}, \"vk\": {}, \"oor_mod\": {}, \"oor_out\": {}, \"oor_mod_total\": {}, \"oor_out_total\": {}, \"encode1_us\": {:.1}, \"wait1_us\": {:.1}, \"slow_us\": {:.1}, \"tables_us\": {:.1}, \"encode2_us\": {:.1}, \"total_us\": {:.1}, \"wait_worker_us\": {:.1}}}",
             c.gpu.info.replace('"', "'"),
             c.frames,
             c.late,
             c.lines,
             c.threaded() as u32,
             c.gpu.vk.is_some() as u32,
+            c.oor.last[0],
+            c.oor.last[1],
+            c.oor.total[0],
+            c.oor.total[1],
             t.encode1,
             t.wait1,
             t.slow,

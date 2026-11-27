@@ -605,6 +605,59 @@ def _code16(codes, bits):
     return (codes[..., 0] | (codes[..., 1] << bits) | (codes[..., 2] << 2 * bits)).astype(np.uint16)
 
 
+def test_ref1_out_of_range_counts(ref1_bundle, tmp_path):
+    """生成側の表の範囲外の数 (`oor`、変調器と出力段)。ふつうの絵では 0。表の原点をずらして全部を外すと 1 フレームちょうど n
+    (重なりの行やウォームアップの行を二重に数えない)。一部が外れるときは、鎖 (G1 → 読み戻し → 遅いパス → 情報) の
+    フレームごとの数が、生成側だけの実行 (`ref1_run`) と同じ。"""
+    import json
+    import shutil
+
+    model, codes = ref1_bundle[:2]
+    base = tmp_path / "base"
+    _ref1_chain(model, codes, base)
+    m0 = json.loads((base / "manifest.json").read_text(encoding="utf-8"))
+    sc = m0["scalars"]
+    width = {"ref1.lo": (sc["ref1.NS"] - 1) / sc["ref1.inv"], "ref1.lo0": (sc["ref1.n0"] - 1) / sc["ref1.inv0"],
+             "ref1.lo1": (sc["ref1.n1"] - 1) / sc["ref1.inv1"]}  # fmt: skip
+
+    def shifted(key, frac):
+        d = tmp_path / f"{key}_{frac}"
+        shutil.copytree(base, d)
+        m = json.loads(json.dumps(m0))
+        m["scalars"][key] += frac * width[key]
+        (d / "manifest.json").write_text(json.dumps(m), encoding="utf-8")
+        return d
+
+    c = native_rt.NativeChain(base)
+    n = c.n
+    for _ in range(3):
+        c.submit()
+    c.flush()
+    i = c.info()
+    assert (i["oor_mod"], i["oor_out"], i["oor_mod_total"], i["oor_out_total"]) == (0, 0, 0, 0)
+    c.close()
+    assert native_rt.ref1_run(base, 2, n)[1]["oor"] == [[0, 0]] * 2
+    assert all(f[0] == n for f in native_rt.ref1_run(shifted("ref1.lo", 2.0), 2, n)[1]["oor"])
+    assert native_rt.ref1_run(shifted("ref1.lo0", 2.0), 2, n)[1]["oor"] == [[0, n]] * 2
+    # 出力段の 2 本目のポートの範囲の下 40 % を外す (受像機は同期を保つ)
+    d = shifted("ref1.lo1", -0.4)
+    ref = native_rt.ref1_run(d, 4, n)[1]["oor"]
+    assert all(f[0] == 0 and 0 < f[1] < n for f in ref), ref
+    c = native_rt.NativeChain(d)
+    got = []
+    for f in range(4):
+        if f < 2:
+            c.step()
+        else:
+            c.submit()
+            c.flush()
+        i = c.info()
+        got.append([i["oor_mod"], i["oor_out"]])
+    assert got == ref
+    assert i["oor_out_total"] == sum(f[1] for f in ref)
+    c.close()
+
+
 def test_native_pixels_formats(ref1_bundle, tmp_path):
     """画素の入力 (エミュレータ組み込み): バンドルに焼いた画素と、実行時に 3 つの形式で渡した画素で、表示がビット単位で同じになる。"""
     model, codes = ref1_bundle[:2]

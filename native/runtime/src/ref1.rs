@@ -114,6 +114,8 @@ pub struct Ref1 {
     gz: wgpu::Buffer,
     gn: wgpu::Buffer,
     pub y: wgpu::Buffer,
+    /// 表の範囲外の数の累計 (u32 × 4: 変調器のサンプル、出力段の行 (固定点の最後の回)、空き 2)。GPU が足すだけで 0 に戻さない
+    pub oor: wgpu::Buffer,
     nout: wgpu::Buffer,
     src_mod: String,
     src_out: [String; 4],
@@ -192,7 +194,9 @@ impl Ref1 {
             return Err("ref1: 出力段のワークグループのメモリが 16 KB を超えます (CSRT_OUT_WG・CSRT_OUT_B)".into());
         }
         for (i, sv) in src_out.iter_mut().enumerate() {
-            *sv = out_src(&k, bd, i & 1 == 1, i & 2 == 2, out_wg, out_blk, fz)?;
+            // 数えるのは固定点の最後の回 (2 回なら later の版、1 回なら最初の版)
+            let later = i & 2 == 2;
+            *sv = out_src(&k, bd, i & 1 == 1, later, later || k.passes == 1, out_wg, out_blk, fz)?;
         }
         Ok(Ref1 {
             n: k.n,
@@ -216,6 +220,7 @@ impl Ref1 {
             gz: gpu.upload("gz", &f("Gz")?),
             gn: gpu.upload("gn", &f("Gn")?),
             y: gpu.storage("y", 4 * n),
+            oor: gpu.storage("oor", 16),
             // 融合: チャンクの終端の値 (S × c) と最後の行の N (4)
             nout: gpu.storage("nout", if fz.is_some() { 4 * ((k.n / k.seg * nb.c) as u64 + 4) } else { 16 * n }),
             src_mod,
@@ -241,7 +246,7 @@ impl Ref1 {
         prog.append(self.a.program(gpu, pipes, &self.bits, k.hb, &self.ya, k.hy, Some(&self.offa))?);
         // 3. 変調器
         let p = pipes.get(gpu, "ref1.mod", &self.src_mod)?;
-        prog.dispatch(gpu, "ref1.mod", &p, &[&self.ya, &self.bits, &self.coef, &self.ce, &self.kw], [n.div_ceil(63), 1, 1]);
+        prog.dispatch(gpu, "ref1.mod", &p, &[&self.ya, &self.bits, &self.coef, &self.ce, &self.kw, &self.oor], [n.div_ceil(63), 1, 1]);
         // 4. 線形ブロック b
         prog.append(self.b.program(gpu, pipes, &self.ce, 0, &self.yb, 0, None)?);
         // 5. 固定点
@@ -259,7 +264,7 @@ impl Ref1 {
             };
             let pc = if self.fused { self.nb.pc() } else { &self.qc };
             prog.dispatch(gpu, "ref1.out", &p,
-                          &[&self.kw, &self.ya, &self.yb, q, &self.qh, &self.tab, &self.nl, &self.y, &self.nout, &self.qt, pc],
+                          &[&self.kw, &self.ya, &self.yb, q, &self.qh, &self.tab, &self.nl, &self.y, &self.nout, &self.qt, pc, &self.oor],
                           [nseg.div_ceil(self.out_wg), 1, 1]);
             let last = it + 1 == k.passes;
             if self.fused {
@@ -478,6 +483,7 @@ fn mod_src(k: &Consts, bd: &Bundle) -> Res<String> {
 @group(0) @binding(2) var<storage, read> COEF: array<vec4<u32>>;
 @group(0) @binding(3) var<storage, read_write> CE: array<f32>;
 @group(0) @binding(4) var<storage, read_write> KW: array<vec4<f32>>;
+@group(0) @binding(5) var<storage, read_write> OOR: array<atomic<u32>>;
 const N: i32 = {n};
 const HY: i32 = {hy};
 const HB: i32 = {hb};
@@ -486,6 +492,7 @@ const P: u32 = {p}u;
 const LO: f32 = {lo};
 const INV: f32 = {inv};
 var<workgroup> ZS: array<f32, 64>;
+var<workgroup> WC: atomic<u32>;
 {BSPLINE}
 fn sv(w: u32, m: i32) -> f32 {{ return YA[u32(HY + m) * 5u + w]; }}
 fn spf(a: f32, b: f32, c: f32) -> f32 {{ return b - (c - 2.0 * b + a) / 12.0; }}
@@ -507,7 +514,8 @@ fn main(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) wid
     for t in 0..nt {
         let _ = writeln!(s, "  var tot{t} = 0.0;");
     }
-    let _ = writeln!(s, "  if (valid) {{");
+    // 表の範囲外 (B スプラインが正しく効く u ∈ [1, NS − 2] の外。U か V の s0)。自分の行 (pos > 0) だけ数える
+    let _ = writeln!(s, "  var oor = false;\n  if (valid) {{");
     let ns3 = j + 3; // s のサンプル k − 2 − J .. k
     for w in 0..2 {
         let _ = writeln!(s, "    {{");
@@ -533,6 +541,7 @@ fn main(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) wid
       let fac = vec4<f32>({f});
       let ph = (u32(k + 1) + {ph0}u + {w2}u + P - 1u) % P;
       let u0 = (s0 - LO) * INV;
+      oor = oor || u0 < 1.0 || u0 > f32(NS - 2);
       let i0 = clamp(i32(floor(u0)), 1, NS - 3);
       let wa = bw(clamp(u0 - f32(i0), 0.0, 1.0));
       let u1 = (s1 - LO) * INV;
@@ -580,7 +589,10 @@ fn main(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) wid
         }
         let _ = writeln!(s, "        }}\n      }}\n    }}");
     }
-    let _ = writeln!(s, "  }}\n  ZS[pos] = tot{r};\n  workgroupBarrier();\n  if (valid && pos > 0u) {{\n    let zp = ZS[pos - 1u];\n    let row = u32(k);");
+    let _ = writeln!(
+        s,
+        "    if (oor && pos > 0u) {{\n      atomicAdd(&WC, 1u);\n    }}\n  }}\n  ZS[pos] = tot{r};\n  workgroupBarrier();\n  if (l == 0u) {{\n    let c = atomicLoad(&WC);\n    if (c > 0u) {{\n      atomicAdd(&OOR[0], c);\n    }}\n  }}\n  if (valid && pos > 0u) {{\n    let zp = ZS[pos - 1u];\n    let row = u32(k);"
+    );
     for t in 0..r {
         let _ = writeln!(s, "    let ce{t} = tot{t} + zp * {} - {};", lit(q0[t]), lit(ec[t]));
         let _ = writeln!(s, "    CE[row * {r}u + {t}u] = ce{t};");
@@ -620,7 +632,8 @@ const OUT_SHARED_MAX: u32 = 16384;
 ///   終端の値 b = x_end · X0 を NX[区間 · NC + 列] に書く (`LinearBlock::program_scan` がチャンクの先頭の状態 w にする)。
 /// - 2 回目からの qN は w[区間] · Pc[j] + C x_j (j は区間の中の行。ウォームアップの行は区間の先頭の値)。
 /// - 最後の行の N (次のフレームの nk の初期値) は NX[NSEG · NC ..] に書く。
-fn out_src(k: &Consts, bd: &Bundle, first: bool, later: bool, wg: u32, blk: u32, fz: Option<(&RecFuse, u32)>) -> Res<String> {
+/// count: 表の範囲外の行を数える (固定点の最後の回)。
+fn out_src(k: &Consts, bd: &Bundle, first: bool, later: bool, count: bool, wg: u32, blk: u32, fz: Option<(&RecFuse, u32)>) -> Res<String> {
     let nf = k.nf as usize;
     let g = |nm: &str| bd.f32(&format!("ref1.{nm}"));
     let (ad, bn0, bn1, cv, dvn0, cy, dyn0, dyn1, xf0) =
@@ -648,6 +661,7 @@ fn out_src(k: &Consts, bd: &Bundle, first: bool, later: bool, wg: u32, blk: u32,
 @group(0) @binding(8) var<storage, read_write> NOUT: array<{nout_ty}>;
 @group(0) @binding(9) var<storage, read_write> QT: array<f32>;
 @group(0) @binding(10) var<storage, read> PC: array<f32>;
+@group(0) @binding(11) var<storage, read_write> OOR: array<atomic<u32>>;
 const N: i32 = {n};
 const WARM: i32 = {warm};
 const SEG: i32 = {seg};
@@ -706,11 +720,13 @@ fn fetch(i: i32, slot: u32) {{
 fn main(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) wid: vec3<u32>) {{
   _ = &QH;
   _ = &PC;
+  _ = &OOR;
   let l = lid.x;
   let sg0 = wid.x * W;
   let sg = sg0 + l;
   let valid = sg < NSEG;
-  let base = i32(sg) * SEG - WARM;"#
+  let base = i32(sg) * SEG - WARM;
+  var oor = 0u;"#
     );
     for (r, v) in xf0.iter().enumerate().take(nf) {
         let _ = writeln!(s, "  var x{r} = {};", lit(*v));
@@ -831,7 +847,7 @@ fn main(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) wid
       let u1 = (p1 - {lo1}) * {inv1};
       let i1 = clamp(i32(floor(u1)), 1, N1S - 3);
       let wb = bw(clamp(u1 - f32(i1), 0.0, 1.0));
-      let t0 = u32((i0 - 1) * N1S + i1 - 1);
+      {cnt}let t0 = u32((i0 - 1) * N1S + i1 - 1);
       let t1 = t0 + u32(N1S);
       let t2 = t1 + u32(N1S);
       let t3 = t2 + u32(N1S);
@@ -842,7 +858,12 @@ fn main(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) wid
         lo0 = lit(k.lo0),
         inv0 = lit(k.inv0),
         lo1 = lit(k.lo1),
-        inv1 = lit(k.inv1)
+        inv1 = lit(k.inv1),
+        cnt = if count {
+            "if (valid && it >= WARM && (u0 < 1.0 || u0 > f32(N0S - 2) || u1 < 1.0 || u1 > f32(N1S - 2))) {\n        oor = oor + 1u;\n      }\n      "
+        } else {
+            ""
+        }
     );
     for r in 0..nf {
         let _ = writeln!(s, "      x{r} = xt{r} + {};", dot(&bn1[r * 4..(r + 1) * 4], &accv));
@@ -890,6 +911,9 @@ fn main(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) wid
             "    if (sg == NSEG - 1u) {{\n      NOUT[NSEG * NC] = nlast.x;\n      NOUT[NSEG * NC + 1u] = nlast.y;\n      NOUT[NSEG * NC + 2u] = nlast.z;\n      NOUT[NSEG * NC + 3u] = nlast.w;\n    }}\n  }}"
         );
     }
+    if count {
+        let _ = writeln!(s, "  if (oor > 0u) {{\n    atomicAdd(&OOR[1], oor);\n  }}");
+    }
     let _ = writeln!(s, "}}");
     Ok(s)
 }
@@ -935,6 +959,14 @@ impl Generator {
         match self {
             Generator::Full(r) => &r.pix_in,
             Generator::Light(r) => &r.pix_in,
+        }
+    }
+
+    /// 表の範囲外の数 (u32 × 2: 変調器のサンプル、出力段の行。作ってからの累計で、0 に戻さない)。軽い版は表がない。
+    pub fn oor(&self) -> Option<&wgpu::Buffer> {
+        match self {
+            Generator::Full(r) => Some(&r.oor),
+            Generator::Light(_) => None,
         }
     }
 

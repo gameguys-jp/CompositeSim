@@ -312,6 +312,10 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   - 回路・表・線形化を変えたら、`test_ref1_light.py` (float64 の式・線形化した鎖・非線形の鎖) と `test_native_rt.py` の
     `test_light_*` (WGSL と float64、鎖の表示をモード A と) で確かめる。
 - 試験用の `native_rt.ref1_run(pixels=…)` で、Ref-1 の生成側にフレームごとの画素 (RGBA8) を渡せる。
+- 生成側の表の範囲外の数 (`ref1.oor`、PLAN §4.3): 変調器と出力段 (固定点の最後の回) のカーネルが u32 の累計に足す (0 に戻さない)。
+  G1 の最後に `Receiver::copy_oor` で `rb_e` の後ろへ写し、遅いパスが差を取る (`OutOfRange`)。情報の `oor_mod`・`oor_out`
+  (最後のフレーム)・`*_total`。表を引く式や範囲 (`lo`・`inv`・`NS`・`n0`・`n1`) を変えたら、数える条件
+  (u ∈ [1, NS − 2] の外) もそろえ、`test_ref1_out_of_range_counts` で確かめる。
 - 検証: `tests/test_native_rt.py` で NumPy 版 (受像機・伝送路) と CUDA 版 (雑音、Ref-1 の鎖) と描いた行で比べる。
   許容は Y 1e-3 IRE、U / V 2e-4 IRE (伝送路は、横の傾きに比例する分を足す。縮めた鎖は縮約の上限 × 3 × 受像機の利得 5 を足す)。
 - DX12 は FXC では行列積のシェーダのコンパイルに 14 分以上かかる。既定 (backend "") は Vulkan を先に探す。DX12 で使うなら DXC (`dxcompiler.dll`) にする (未検証)。

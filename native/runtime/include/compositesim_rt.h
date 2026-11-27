@@ -89,7 +89,9 @@ int32_t csrt_chain_map_rgba(const CsrtChain *c, const uint32_t **pix, char *err,
 int32_t csrt_chain_read_yuv(const CsrtChain *c, float *out, size_t n_out, char *err, size_t err_len);
 
 /* 状態と最後のフレームの CPU の時間 (JSON): gpu, frames, late, lines, worker (作業のスレッドなら 1),
-   vk (Vulkan を直接使う経路なら 1。記録しておいたコマンドバッファを送る), encode1_us, wait1_us, slow_us,
+   vk (Vulkan を直接使う経路なら 1。記録しておいたコマンドバッファを送る),
+   oor_mod, oor_out (受け取った最後のフレームで、生成側の表の範囲を外れたサンプルの数: 変調器、出力段。外れた所は表の端の値で
+   打ち切られ、回路からずれる。ふつうは 0), oor_mod_total, oor_out_total (その合計), encode1_us, wait1_us, slow_us,
    tables_us, encode2_us (ここまでは作業のスレッドの時間), total_us (submit / step の呼び出し), wait_worker_us (submit が前のフレームを待った時間) */
 void csrt_chain_info(const CsrtChain *c, char *info, size_t info_len);
 

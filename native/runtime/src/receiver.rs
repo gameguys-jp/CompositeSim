@@ -111,6 +111,8 @@ pub struct Receiver {
     pub k1: i64,
     pub late: u32,
     pub lines: u64,
+    /// 生成側の表の範囲外の数 (`rb_e` の後ろの 2 語を、遅いパスが読む)
+    pub oor: OutOfRange,
     pub n_draw: u32,
     /// 描いた行の番号 (表と同じ順。2H 以上は描かない)
     pub draw_rows: Vec<u32>,
@@ -209,7 +211,8 @@ impl Receiver {
             hc: f32b("hc", k.hh as u64 + n, 2),
             fp: gpu.storage("fp", 16),
             rb_hc: gpu.readback("rb_hc", 8 * (k.hh as u64 + n))?,
-            rb_e: gpu.readback("rb_e", 4 * (1 + 3 * k.me as u64))?,
+            // エッジの数、エッジ (3 語ずつ)、生成側の表の範囲外の数 (2 語、`copy_oor`)
+            rb_e: gpu.readback("rb_e", 4 * (1 + 3 * k.me as u64 + 2))?,
             tab: gpu.storage("tab", 4 * (TAB_HEAD + 11 * k.ml + 5 * k.md) as u64),
             r2in: f32b("r2in", r2.h as u64 * r2.n_sig as u64 + n, 1),
             y2: f32b("y2", k.hc2 as u64 + k.n2 as u64, r2.p as u64),
@@ -229,6 +232,7 @@ impl Receiver {
             k1: 0,
             late: 0,
             lines: 0,
+            oor: OutOfRange::default(),
             n_draw: 0,
             draw_rows: Vec::new(),
             cpu_us: [0.0; 3],
@@ -316,6 +320,11 @@ impl Receiver {
         Ok(prog)
     }
 
+    /// G1 の最後: 生成側の表の範囲外の数の累計 (u32 × 2) を、遅いパスが読む読み戻しのバッファの後ろに写す。
+    pub fn copy_oor(&self, prog: &mut Program, src: &wgpu::Buffer) {
+        prog.copy(src, 0, &self.rb_e, 4 * (1 + 3 * self.k.me as u64), 8);
+    }
+
     /// 段 1 を出す前に呼ぶ (フレームの定数)。
     pub fn begin(&self, gpu: &Gpu) {
         let km = self.k1.rem_euclid(self.k.cap as i64) as u32;
@@ -360,6 +369,8 @@ impl Receiver {
         if ne > k.me as usize {
             return Err(format!("同期のエッジが多すぎます ({ne})"));
         }
+        let tail = 1 + 3 * k.me as usize;
+        self.oor.update([ew[tail], ew[tail + 1]]);
         let mut e: Vec<(u32, f32, i8)> = (0..ne).map(|i| (ew[1 + 3 * i], f32::from_bits(ew[2 + 3 * i]), ew[3 + 3 * i] as i8)).collect();
         drop(ve);
         e.sort_by_key(|x| x.0);
@@ -1100,3 +1111,24 @@ fn main(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) wid
 }
 "#;
 
+/// 生成側の表の範囲外の数 (変調器のサンプル、出力段の行)。表の外の入力は端の値で打ち切られる (結果が回路からずれる)。
+/// GPU のカウンタは累計の u32 (0 に戻さない) で、前の値との差 (wrap を考えた引き算) を 1 ブロックの数にする。
+#[derive(Clone, Copy, Debug, Default)]
+pub struct OutOfRange {
+    /// 最後のブロックの数
+    pub last: [u32; 2],
+    /// 作ってからの合計
+    pub total: [u64; 2],
+    raw: [u32; 2],
+}
+
+impl OutOfRange {
+    pub fn update(&mut self, raw: [u32; 2]) {
+        for i in 0..2 {
+            let d = raw[i].wrapping_sub(self.raw[i]);
+            self.last[i] = d;
+            self.total[i] += d as u64;
+        }
+        self.raw = raw;
+    }
+}

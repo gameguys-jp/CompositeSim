@@ -541,6 +541,9 @@ def _runtime_native(args, source, fs: float, n: int, channel, cfg, interlaced: b
           f"遅いパス {pm[2]:.2f} ms、表 {pm[3]:.2f} ms、段 2 の記録・送信 {pm[4]:.2f} ms")  # fmt: skip
     if inf["late"]:
         print(f"  注意: 段 2 が遅いパスより先を読んだブロックが {inf['late']} 回 (lag を増やす)")
+    if inf["oor_mod_total"] or inf["oor_out_total"]:
+        print(f"  注意: 生成側の表の範囲を外れたサンプル (端の値で打ち切り) が、変調器 {inf['oor_mod_total']}、"
+              f"出力段 {inf['oor_out_total']} ({args.frames} フレームの合計。表の範囲を広げる)")  # fmt: skip
     outdir.mkdir(parents=True, exist_ok=True)
     if gif:
         from PIL import Image
