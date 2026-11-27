@@ -44,8 +44,8 @@ typedef struct CsrtChain CsrtChain;
 /* csrt_chain_set_pixels の画素の形式 (「送信だけ」のモードの native/link/csrt_link.h と共通) */
 enum {
     CSRT_PIX_RGBA8 = 0,  /* uint32_t / 画素、R が下位のバイト。DAC のビット数に丸める (rint(v / 255 * top)) */
-    CSRT_PIX_CODE16 = 1, /* uint16_t / 画素、DAC のコード r | g << B | b << 2B (B = DAC のビット数) */
-    CSRT_PIX_INDEX8 = 2  /* uint8_t / 画素、パレット番号 (csrt_chain_set_palette の RGBA8 を引く) */
+    CSRT_PIX_CODE16 = 1, /* uint16_t / 画素、DAC のコード r | g << B | b << 2B (B = DAC のビット数)。Ref-2 では下位 6 ビットがパレット番号 */
+    CSRT_PIX_INDEX8 = 2  /* uint8_t / 画素、パレット番号 (csrt_chain_set_palette の RGBA8 を引く。Ref-2 では回路のパレットの番号) */
 };
 #endif
 
@@ -57,7 +57,9 @@ void csrt_chain_free(CsrtChain *c);
 /* out[4] = { 1 フレームのサンプル数 n, 表示の行数 2H, 表示の横の画素数 W, ホストが信号を渡す鎖なら 1 } */
 void csrt_chain_size(const CsrtChain *c, uint32_t out[4]);
 
-/* Ref-1 の回路の鎖: out[3] = { 映像チップの横の画素数, 行数, DAC のビット数 }。ホストが信号を渡す鎖では −1。 */
+/* 生成回路の鎖: out[3] = { 映像チップの横の画素数, 行数, DAC のビット数 }。ホストが信号を渡す鎖では −1。
+   Ref-2 (デジタル位相選択型) の鎖では DAC のビット数が 0: 画素は回路のパレットの番号 (0〜63、輝度 × 16 + 色相) で、
+   CSRT_PIX_INDEX8 か CSRT_PIX_CODE16 (下位 6 ビット) だけを使う (RGBA8 と csrt_chain_set_palette はエラー)。 */
 int32_t csrt_chain_pixel_size(const CsrtChain *c, uint32_t out[3]);
 
 /* 次に送るフレームの画素 (映像チップの出力)。width × height は csrt_chain_pixel_size と同じにする。
@@ -65,7 +67,7 @@ int32_t csrt_chain_pixel_size(const CsrtChain *c, uint32_t out[3]);
 int32_t csrt_chain_set_pixels(CsrtChain *c, const void *data, size_t n_bytes, uint32_t format, uint32_t width, uint32_t height,
                               size_t stride, char *err, size_t err_len);
 
-/* パレット (RGBA8、count は 1〜256)。CSRT_PIX_INDEX8 で使う。 */
+/* パレット (RGBA8、count は 1〜256)。CSRT_PIX_INDEX8 で使う。Ref-2 の鎖ではエラー (パレットは回路で決まる)。 */
 int32_t csrt_chain_set_palette(CsrtChain *c, const uint32_t *rgba, size_t count, char *err, size_t err_len);
 
 /* 1 フレーム。input はホストが信号を渡す鎖のときだけ (n 個、生成側の 75 Ω 終端の電圧 [V])。Ref-1 の鎖では NULL, 0。

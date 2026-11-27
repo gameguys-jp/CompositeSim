@@ -397,6 +397,9 @@ NATIVE_CHUNK_B = 56
 NATIVE_CHUNK_RX = 20
 # モード L の遅いモードのチャンク長の目安 (`export_ref1_light`)。出力のカーネルのワークグループはその倍数 (256 以下)
 NATIVE_CHUNK_L = 56
+# Ref-2 の線形ブロック a (ビットの語の窓 → 6 出力、状態 4、漸化式) のチャンク長の目安。RTX 3090 Ti で a の 3 起動の計が
+# 20: 58 µs、28: 54 µs、40・56: 65 µs、70: 82 µs (rec_out が出力 6 語 / 行を書く時間が大半)
+NATIVE_CHUNK_A2 = 28
 NATIVE_OUT_SEG = 28  # 出力段の F 群の区間長 (n の融合後、RTX 3090 Ti で 20〜28 が速く 35 は遅い。n の約数でなければ `Ref1Gpu` の値)
 # 出力段の F 群のウォームアップの行数。誤差は 1 行で 1/300 以下に縮み (前の行の N を通る帰還だけ。線形部の固有値は 1e-15)、
 # float64 で全区間の先頭を流すと 4 行で最悪 1.2e-10 V (100 % のカラーバー。PLAN §9、`test_out_warmup_converges`)。
@@ -847,8 +850,80 @@ def export_ref1_light(lm, path: str | Path | None, codes: np.ndarray | None = No
     return dict(sc, bound=lm.bound, dims={"lt": {a: b for a, b in dims.items() if not isinstance(b, np.ndarray)}})
 
 
-def export_receiver(path: str | Path | None, fs: float, config, n: int, lag: int = 4 * 910, L: int = 35, max_lines: int = 1024,
-                    max_draw: int = 512, max_edges: int = 1 << 13, bw: BundleWriter | None = None, L_rec: int | None = None,
+def export_ref2(sp, path: str | Path | None, seg: int | None = None, bw: BundleWriter | None = None,
+                chunks: dict[str, int] | None = None, pix: np.ndarray | None = None) -> dict:  # fmt: skip
+    """Ref-2 の生成側 (`runtime.ref2_rt.Ref2Split`) を書く (`native/runtime/src/ref2.rs`)。
+
+    出力段の F 群のカーネルは Ref-1 と同じ (入力は線形ブロック a の出力 [q0, q1, r, kw…] だけ)。出力の遅れは 0
+    (フレーム f の出力はサンプル [f·n, f·n + n))。pix: 最初の画素 (パレットの番号 (H, W))。既定は黒 (色相 14)。
+    seg: F 群の区間長 (既定 `NATIVE_OUT_SEG`)。chunks: 線形ブロックのチャンク長 (a、n。n は区間と同じにすると F 群に融合する)。
+    """
+    from ..circuit.ref1 import V_LOGIC
+    from .ref2_rt import half_clock_constants
+
+    own = bw is None
+    bw = BundleWriter() if own else bw
+    n, warm = sp.n, NATIVE_OUT_WARM
+    if sp.warm != warm:
+        raise ValueError("F 群は本番のウォームアップの行数で選んでください (Ref2Split の warm)")
+    seg = int(seg or NATIVE_OUT_SEG)
+    NN, nF = sp.NN, len(sp.F)
+    if n % seg or nF > 4 or NN != 4 or 3 * sp.B > 32:
+        raise NotImplementedError("n は区間長の倍数、|F| ≤ 4、NN = 4、ビットの語は 32 ビットまで")
+    HB, HY = len(sp.hist), 4
+    sa = sp.sys_a
+    H = max(lag for _, lag in sa.taps)
+    if HB < H or HY < warm:
+        raise ValueError("履歴の行数")
+    # ---- 線形ブロック (n の直達項は F 群の DvN0・DyN1 に畳み込む。`export_ref1` と同じ) ----
+    sn = sp.sys_n
+    Dn = np.asarray(sn.D, dtype=float)
+    sn = TapSystem(sn.A, sn.B, sn.C, np.zeros_like(Dn), sn.taps)
+    ch = {"a": divisor_near(n, NATIVE_CHUNK_A2), "n": seg}
+    ch.update(chunks or {})
+    dims = {"a": linear_block(bw, "a", sa, n, int(ch["a"]), sp.x_a0, sp.hist[HB - H :], bits=True, scale=V_LOGIC,
+                              max_terms=_terms(int(ch["a"])))}  # fmt: skip
+    dims["n"] = linear_block(bw, "n", sn, n, int(ch["n"]), sp.z0, np.zeros((0, NN)), max_terms=_terms(int(ch["n"])))
+    for nm, sy in (("a", sa), ("n", sn)):
+        dims[nm]["d"] = dims[nm]["d_full"] = sy.d
+    k = lambda s_: f"ref2.{s_}"  # noqa: E731
+    m = sp.Fm
+    for nm, M in {"Ad": m["Ad"], "BN0": m["BN0"], "BN1": m["BN1"], "Cv": m["Cv"], "DvN0": m["DvN0"] + Dn[:2], "Cy": m["Cy"], "DyN0": m["DyN0"],
+                  "DyN1": m["DyN1"] + Dn[2], "xF0": sp.xF0, "N0": sp.N0}.items():  # fmt: skip
+        bw.array(k(nm), M)
+    bw.array(k("tab"), sp.tab.coef.astype(float))  # (n0, n1, NN)
+    lo0, inv0, n0s, lo1, inv1, n1s = sp.tab_par
+    Xe_n = dims["n"]["Xe"]
+    if np.abs(sp.z0 @ dims["n"]["X0"] @ Xe_n - sp.z0).max() > 1e-9 * max(np.abs(sp.z0).max(), 1.0):
+        raise ValueError("線形ブロック n の列の座標から実の状態に戻せません")
+    bw.array(k("Gz"), Xe_n @ sn.C.T)
+    bw.array(k("Gn"), sn.D.T)
+    # ---- デジタル部 ----
+    bw.array(k("lt"), sp.lt, "u32")
+    cfg = sp.gen.cfg
+    tm = sp.gen.timing
+    pw, ph = cfg.width_px, tm.height
+    pix = np.full((ph, pw), 14, dtype=np.int64) if pix is None else np.asarray(pix, dtype=np.int64)
+    if pix.shape != (ph, pw) or pix.min() < 0 or pix.max() > 63:
+        raise ValueError("画素はパレットの番号 (H, W)、0〜63")
+    p8 = np.append(pix.reshape(-1), [0] * (-pix.size % 4)).astype(np.uint8)
+    bw.array(k("pix_raw"), p8.view(np.uint32).astype(np.int64), "u32")
+    bw.array(k("bits_hist"), sp.hist.astype(np.int64), "u32")
+    bw.array(k("ya_hist"), np.zeros((HY, sa.C.shape[0])))
+    hs = sp.hc
+    sc = {"n": n, "HB": HB, "HY": HY, "warm": warm, "seg": seg, "passes": sp.passes, "F": nF, "NN": NN, "P": sa.C.shape[0], "y_op": sp.y_op,
+          "lo0": lo0, "inv0": inv0, "n0": n0s, "lo1": lo1, "inv1": inv1, "n1": n1s, "pw": pw, "ph": ph, "dac_bits": sp.B,
+          "a0": hs[0][0][0], "c0": len(hs[0]), "a1": hs[1][0][0], "c1": len(hs[1]), "mpar": sp.mpar, "latency": 0,
+          **{f"hc_{nm}": v for nm, v in half_clock_constants(sp).items()}}  # fmt: skip
+    for nm, v in sc.items():
+        bw.scalar(k(nm), v)
+    if own:
+        bw.save(path)
+    return dict(sc, fold_err=sp.fold_err, dims={nm: {a: b for a, b in d.items() if not isinstance(b, np.ndarray)} for nm, d in dims.items()})
+
+
+def export_receiver(path: str | Path | None, fs: float, config, n: int, lag: int = 4 * 910, L: int = 35, max_lines: int | None = None,
+                    max_draw: int | None = None, max_edges: int | None = None, bw: BundleWriter | None = None, L_rec: int | None = None,
                     light_rx: bool = False) -> dict:  # fmt: skip
     """受像機 (`ReceiverRuntime` と同じ分け方) を本番のランタイムのバンドルに書く。較正は NumPy 版の `Receiver` で済ませる。
 
@@ -858,6 +933,9 @@ def export_receiver(path: str | Path | None, fs: float, config, n: int, lag: int
     light_rx: 軽い受像機 (`receiver.light.LightReceiver`、段 2 を 4fsc)。r2 は 2 サンプルを 1 行にまとめた系 (`lift2`、
     出力 [輝度 (相 phy), 色 (相 0)] と、くし形で輝度が奇数の相なら [色 (相 1)])、rd は 2T で離散化した系、
     段 2 のくし形は 4fsc の遅延 (comb2_*)。n_y は 4fsc の行、d_out は補償の FIR の遅れを足した値。
+    max_lines・max_draw・max_edges (1 回の処理の表の行数の上限): 既定は 1 回の処理のライン数 nl から
+    1024・512・8192 (1 回の処理のライン数 nl が多いとき (Ref-2 の 480i は 1 回の処理が 2 フレーム) は、2 のべき乗の
+    nl + 128 以上・nl + 32・8 nl 以上に広げる)。
     """
     from ..color import KB, KR, U_SCALE, V_SCALE
     from ..receiver.filters import COMP_LATENCY, foh_compensator
@@ -870,6 +948,11 @@ def export_receiver(path: str | Path | None, fs: float, config, n: int, lag: int
 
     rx = LightReceiver(fs, config) if light_rx else Receiver(fs, config)
     cfg = rx.config
+    nl = int(np.ceil(n * cfg.f_h / fs))
+    pow2 = lambda v: 1 << int(np.ceil(np.log2(v)))  # noqa: E731
+    max_lines = max(1024, pow2(nl + 128)) if max_lines is None else max_lines
+    max_draw = max(512, nl + 32) if max_draw is None else max_draw
+    max_edges = max(1 << 13, pow2(8 * nl)) if max_edges is None else max_edges
     dec = 2 if light_rx else 1
     if n % (2 * dec) or lag % 2:
         raise ValueError("n は 2·dec の倍数、lag は偶数")
@@ -985,19 +1068,24 @@ def export_chain(path: str | Path, fs: float, n: int, channel=None, receiver=Non
                  **kw) -> dict:  # fmt: skip
     """信号源 → 伝送路 → 受像機を 1 つのバンドルに書く。
 
-    ref1: `Ref1Gpu` (device="cpu") なら Ref-1 の回路、`LightModel` なら軽い版 (モード L、最初の画素は ref1_codes)、
-    None ならホストから渡す。reduce: Ref-1 の線形ブロックを縮める (モード C、`export_ref1`)。
+    ref1 (生成側): `Ref1Gpu` (device="cpu") なら Ref-1 の回路、`LightModel` なら軽い版 (モード L、最初の画素は ref1_codes)、
+    `Ref2Split` なら Ref-2 (最初の画素は ref1_codes のパレットの番号)、None ならホストから渡す。
+    reduce: Ref-1 の線形ブロックを縮める (モード C、`export_ref1`)。
     """
     from ..circuit.ref1_light import LightModel
+    from .ref2_rt import Ref2Split
 
     bw = BundleWriter()
     out = {"source": "ref1" if ref1 is not None else "host"}
     if ref1 is not None:
         if ref1.n != n:
-            raise ValueError("Ref-1 のフレーム長が n と違います")
+            raise ValueError("生成側のフレーム長が n と違います")
         if isinstance(ref1, LightModel):
             out["source"] = "light"
             out["ref1"] = export_ref1_light(ref1, None, codes=ref1_codes, bw=bw)
+        elif isinstance(ref1, Ref2Split):
+            out["source"] = "ref2"
+            out["ref2"] = export_ref2(ref1, None, bw=bw, pix=ref1_codes)
         else:
             out["ref1"] = export_ref1(ref1, None, bw=bw, reduce=reduce, chunks=ref1_chunks)
     out["ch"] = export_channel(None, fs, channel, n, bw=bw)

@@ -1,7 +1,7 @@
 //! 信号源 → 伝送路 → 受像機の鎖 (`compositesim/runtime/chain.py` の WGSL 版)。エミュレータに組み込む単位。
 //!
 //! 1 ブロック (生成側の 1 フレーム) = G1 (GPU: 信号源 → 伝送路 → 受像機の段 1) → CPU (遅いパス、表) → G2 (GPU: 段 2、表示)。
-//! - 信号源: Ref-1 の回路 (バンドルに `ref1.*` があるとき) か、ホストが渡すフレーム。
+//! - 信号源: 生成回路 (Ref-1 (バンドルに `ref1.*`)、その軽い版、Ref-2 (`ref2.*`)) か、ホストが渡すフレーム。
 //! - 伝送路が何もしない (利得 1 だけ) なら、伝送路のカーネルを飛ばして信号源の出力を受像機の入力に写す。
 //! - G1・G2 の起動の列 (`Program`) は作っておく。Vulkan では最初に 1 回だけコマンドバッファに記録して送り直す (`vk.rs`)。
 //!   ほかのバックエンド (と `CSRT_VK=0`) は毎ブロック wgpu で記録し直す (バインドグループは作っておく)。
@@ -68,6 +68,8 @@ struct Back {
     rx: Receiver,
     ch: Option<Channel>,
     pix: Option<Pixels>,
+    /// 毎回 G1 の前に書く生成側のフレームの定数 (Ref-2 の副搬送波の相)
+    fphase: Option<crate::ref2::FramePhase>,
     g1_first: Option<Program>,
     g1: Program,
     /// G2 (最後に表示の RGBA8 を読み戻し用のバッファ rb[i] に写す)
@@ -156,6 +158,9 @@ impl Back {
         }
         if let (Some(p), Some((v, fmt))) = (&self.pix, &job.pix) {
             p.upload(&gpu, v, *fmt);
+        }
+        if let Some(f) = &mut self.fphase {
+            f.begin(&gpu);
         }
         self.rx.begin(&gpu);
         if let Some(c) = &mut self.ch {
@@ -270,8 +275,8 @@ impl Drop for Worker {
 
 pub struct Chain {
     pub gpu: Arc<Gpu>,
-    /// 生成側 (G1 のプログラムを作った後は持っておくだけ)
-    _gen: Option<Generator>,
+    /// 生成側 (G1 のプログラムを作った後は、画素の形式を確かめるのに使うだけ)
+    generator: Option<Generator>,
     /// 画素の大きさと詰め方 (GPU に書くのは Back)
     pix: Option<Pixels>,
     pub rgba: wgpu::Buffer,
@@ -336,6 +341,7 @@ impl Chain {
             rx,
             ch,
             pix: pix.clone(),
+            fphase: ref1.as_ref().and_then(|r| r.frame_phase()),
             g1_first: None,
             g1: Program::default(),
             g2: [Program::default(), Program::default()],
@@ -352,7 +358,7 @@ impl Chain {
         back.g2 = [back.g2_program(false, 0)?, back.g2_program(false, 1)?];
         Ok(Chain {
             gpu,
-            _gen: ref1,
+            generator: ref1,
             pix,
             rgba,
             rb,
@@ -390,6 +396,9 @@ impl Chain {
     /// 次に送るフレームの画素 (`ref1::PIX_*` の形式)。詰めて持っておき、次の submit / step の最初に GPU に書く
     /// (それまでは前の画素のまま)。
     pub fn set_pixels(&mut self, data: &[u8], format: u32, width: u32, height: u32, stride: usize) -> Res<()> {
+        if let Some(g) = &self.generator {
+            g.check_format(format)?;
+        }
         let mut v = match self.pend_pix.take() {
             Some((v, _)) => v,
             None => self.spare.pop().unwrap_or_default(),
@@ -405,6 +414,9 @@ impl Chain {
 
     pub fn set_palette(&mut self, rgba: &[u32]) -> Res<()> {
         self.pixels()?;
+        if self.generator.as_ref().is_some_and(|g| g.ref2()) {
+            return Err("Ref-2 のパレットは回路で決まっています (画素はパレットの番号)".into());
+        }
         check_palette(rgba)?;
         self.pend_pal = Some(rgba.to_vec());
         Ok(())
@@ -553,6 +565,9 @@ impl Chain {
         }
         if let (Some(p), Some((v, fmt))) = (&b.pix, &job.pix) {
             p.upload(&gpu, v, *fmt);
+        }
+        if let Some(f) = &mut b.fphase {
+            f.begin(&gpu);
         }
         b.rx.begin(&gpu);
         if let Some(c) = &mut b.ch {

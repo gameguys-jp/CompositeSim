@@ -90,6 +90,28 @@ def ref2_frame(model, pix: np.ndarray, warmup: float = 0.25, cache: bool = True,
     return x
 
 
+def ref2_run(model, pix: np.ndarray, frames: int, cache: bool = True, log=None) -> np.ndarray:
+    """Ref-2 (`Ref2Model`、表で計算) を、フレーム 0 の先頭の直流の定常状態から frames フレーム ((frames, n) [V])。
+
+    本番のランタイム (`export.export_ref2`) の最初のフレームと同じ始め方 (検証用)。結果は `out/cache` に保存する。
+    """
+    from .circuit.ref2_sim import CACHE_DIR, _hash
+
+    pix = np.asarray(pix, dtype=np.int64)
+    vt = model.gen.video_timing(1.0 / (8 * model.T))
+    n = vt.samples_per_frame
+    key = _hash("ref2-run-v1", model.T, model.ref.p, model.gen.cfg, pix.tobytes(), frames)
+    path = CACHE_DIR / f"ref2run_{key}.npy"
+    if cache and path.exists():
+        return np.load(path)
+    (log or (lambda *_: None))(f"Ref-2 の {frames} フレームを計算中…")
+    x = model.simulate(vt.frame_offset(0), frames * n, pix, method="table").y.reshape(frames, n)
+    if cache:
+        CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        np.save(path, x)
+    return x
+
+
 def ref2_frames(model, pix: np.ndarray, n_frames: int, log=None) -> Iterator[np.ndarray]:
     """Ref-2 の 1 フレームを n_frames 回繰り返す (240p だけ。`ref1_frames` と同じ)。"""
     if model.gen.timing.lines_per_frame % 2:

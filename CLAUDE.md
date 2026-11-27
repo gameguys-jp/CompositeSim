@@ -30,7 +30,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   Vulkan では wgpu を通さずに、記録しておいたコマンドバッファを毎フレーム送る経路 (`native/runtime/src/vk.rs`) にして、
   1 フレームの CPU の仕事 (プロセス全体) が 1.1〜1.2 → 0.6〜0.65 ms (表示はビット単位で同じ)。
   参照回路 Ref-2 (デジタル位相選択型: 6fsc の両エッジで 12 相、2 レベルの切り替え) の Python 側を作り、ngspice・L0・受像機と比べた
-  (PLAN §6.1。本番ランタイムへの移植はまだ)。次は Phase 7 の残り (Ref-2 の移植、Ref-3 など)。
+  (PLAN §6.1)。Ref-2 を本番のランタイムに移した (生成側の GPU 0.18 ms、Ref2Model と 4.5e-6 V。PLAN §6.1・§9)。
+  次は Phase 7 の残り (Ref-3 など)。
 - 決定事項、根拠、ロードマップ、進捗は `docs/PLAN.md` にある。設計判断を変えたときは `docs/PLAN.md` も更新する。
 
 ## コマンド
@@ -44,6 +45,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   - GPU のテストは CUDA がなければスキップ
   - モード L (`test_ref1_light.py`) は係数を `out/cache` に保存して使い回す。なければ作成に 2 分ほど (非線形の鎖を数フレーム)。
   - 軽い受像機 (`test_receiver_light.py`) は 10 秒ほど。縮約の単体 (`test_reduce.py`) は数秒。本番のランタイムのテスト (`test_native_rt.py`) は 1 分ほど (cargo がなく DLL もなければスキップ。CUDA 版との比較は CUDA がなければスキップ)。
+    Ref-2 の本番の試験は Ref2Model の 2 フレームを `out/cache` に保存して使い回す (なければ 1 分ほど)。
     リンクの試験は `native/tv` を初回に cargo でビルドする (数分)。gcc がなければ C の例とリンクの試験はスキップ。
   - Ref-2 (`test_ref2.py`) は出力段の表と 1 フレームを `out/cache` に保存して使い回す (なければ 1 分ほど)。
   - ランタイムのテスト (`test_runtime.py`) は 15 秒ほど。受像機のテストは Rust の遅いパスを使う (cargo がなく DLL もなければスキップ)。
@@ -75,7 +77,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   - 例: ゴースト `--ch length=150 --ch r_source=37.5 --ch r_load=150`、縦流れ `--rx v_free=65`、
     ジェイルバー `--ch crosstalk=0.5`、ハム `--ch hum_v=0.03 --ch hum_freq=50 --rx clamp=false`。
   - `--switch SKIP`: 途中で位相のそろっていない信号源に切り替える。
-- 実時間ランタイム: `python -m compositesim runtime [--source ref1|l0] [--timing 240p|480i] [--yc trap|comb] [--ch …] [--rx …] [--passes N]`
+- 実時間ランタイム: `python -m compositesim runtime [--source ref1|ref2|l0] [--timing 240p|480i] [--yc trap|comb] [--ch …] [--rx …] [--passes N]`
   - 信号源 (Ref-1 の回路の GPU 版、または CPU で作った L0) → 伝送路 → 受像機を CUDA Graph と Rust の遅いパスで回す。
   - 1 フレームあたりの時間 (GPU 段 1、CPU、GPU 段 2、計) を表示し、表示を `--out` (既定 `out/runtime`) に出す。
   - `--passes 0`: OUT の固定点の回数を誤差の予算 (`--budget`、既定 1e-5) で自動選択する。
@@ -83,6 +85,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   - `--native`: 本番のランタイム (Rust + wgpu) で回す。バンドルを `--out`/bundle に書き、GPU の時間 (G1 / G2)、同期の 1 フレーム、
     パイプライン (`--emu-ms`、既定 8 ms のエミュレータの時間をはさむ) で CPU が止まる時間を表示する。`--backend vulkan|dx12`。
   - `--anim`: Ref-1 の鎖で、動く四角の画素を毎フレーム渡し (`set_pixels`)、表示を読み (`read_rgba`)、`anim.gif` を出す。
+  - `--source ref2`: Ref-2 の鎖 (`--native` だけ)。`--pattern palette` でパレットの全色、ほかの絵はパレットの最も近い色にする。
   - `--reduce [TOL]`: モード C。Ref-1 の線形ブロックを平衡化で縮め、変調器の表の弱い項を 16 ビットにするか落としたバンドルにする
     (誤差の上限 TOL [V]、既定 1e-7)。
   - `--light [DS]`: モード L。生成側を灰色の絵のまわりで線形化したバンドルにする (遅いモードの数 DS、既定 10)。
@@ -172,6 +175,21 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 - 回路全体が 1 つの DK のブロック (出力段のトランジスタだけが非線形、解の表 R3)。利得の調整は trim 1 つ (白 714 mV)。
   同期の深さは DAC のコードの比で決まる。
 - 理想の色 (`palette_yuv`) は方形波の直流と基本波。バーストは 38.2 IRE p-p (40 ではない)。
+- 本番のランタイム (`runtime/ref2_rt.py` の `Ref2Split` → `export.export_ref2` → `native/runtime/src/ref2.rs`。PLAN §6.1):
+  - Ref-1 の出力段と同じ分け方 (F 群 + 線形ブロック a・n + 固定点 2 回)。出力段の F 群のカーネルは `ref1.rs` の `out_kernels`
+    を入力の形 `OutIn::Ya { p }` (a の出力 [q0, q1, r, kw…] だけ、遅れなし、kw の履歴も a の出力から) で共用する。
+    F 群のカーネルを変えたら Ref-1 と Ref-2 の両方の試験で確かめる。
+  - 区間内のエッジは区間の偶奇で位置が決まる: ビットの語 = E_0 (偶数の区間の終わりの値) | E_1 << B | M << 2B (半クロックが
+    2 つある区間の間の値)。補数 (nd) のビット。タップ (信号, 遅れ) に対して時不変。前の値は (E_{1−φ}, 遅れ 1)。
+  - ロジックの RC のモード (速く、N に駆動されない) は状態にせずタップに畳む (`fold_err` を確かめる)。N の効きが最大の
+    `n_tol` 倍以下のモードは n に入れない。分けた形は `Ref2Split.simulate` (float64 の逐次) で Ref2Model と 1e-9 で一致させる。
+  - デジタル部 (`ref2.bits`) は `PhaseSelectGenerator.codes` と同じ式 (同期 > バースト > 画素 > ブランキング)。デジタル部を変えたら両方を直す。
+    副搬送波の相は (処理の先頭の相 + 処理の先頭からの h) mod 12。処理の先頭の相は G1 を送る前に `FramePhase::begin` が書く
+    (480i はフレームの半クロックの数が 12 の倍数でなく、フレームごとに 0 と 6。240p は常に 0 で書かない)。
+    G1 を送る経路 (`first_half`、`profile`、`ref1_run`) は必ず 1 回呼ぶ。
+  - フレームの先頭の前は区間 0 の終わりのコードが一定 (直流の定常状態)。`Ref2Model.simulate` (区間 0 のエッジを入れない) と同じ。
+  - 画素は回路のパレットの番号 (`PIX_INDEX8`、`PIX_CODE16` の下位 6 ビット)。RGBA8・パレットの設定はエラー。
+    `pixel_size` の DAC のビット数は 0。リンクで送るときもパレットの番号 (パレットは送らない)。
 
 ## 受像機・伝送路の規約 (`receiver/`、`channel.py`、`scenario.py`)
 

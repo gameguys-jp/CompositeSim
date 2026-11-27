@@ -30,12 +30,12 @@ pub fn lit(v: f32) -> String {
 }
 
 /// Σ c_i · v_i (0 の係数は省く)。
-fn dot(coefs: &[f32], vars: &[String]) -> String {
+pub(crate) fn dot(coefs: &[f32], vars: &[String]) -> String {
     let t: Vec<String> = coefs.iter().zip(vars).filter(|(c, _)| **c != 0.0).map(|(c, v)| format!("{} * {v}", lit(*c))).collect();
     if t.is_empty() { "0.0".into() } else { t.join(" + ") }
 }
 
-fn names(prefix: &str, n: usize) -> Vec<String> {
+pub(crate) fn names(prefix: &str, n: usize) -> Vec<String> {
     (0..n).map(|i| format!("{prefix}{i}")).collect()
 }
 
@@ -53,32 +53,34 @@ const BSPLINE: &str = r#"fn bw(t: f32) -> vec4<f32> {
 }
 "#;
 
-struct Consts {
-    n: u32,
-    hb: u32,
-    hy: u32,
-    warm: u32,
-    seg: u32,
-    passes: u32,
-    p: u32,
-    ns: u32,
-    j: u32,
-    nt: u32,
-    nv: u32,
-    r: u32,
-    nf: u32,
-    lo: f32,
-    inv: f32,
-    ph0: u32,
-    y_op: f32,
-    lo0: f32,
-    inv0: f32,
-    n0: u32,
-    lo1: f32,
-    inv1: f32,
-    n1: u32,
-    dac_bits: u32,
-    pix_shift: u32,
+/// カーネルに焼き込む次元と表の範囲 (Ref-2 は出力段の分だけを使い、ほかは 0)。
+#[derive(Default)]
+pub(crate) struct Consts {
+    pub(crate) n: u32,
+    pub(crate) hb: u32,
+    pub(crate) hy: u32,
+    pub(crate) warm: u32,
+    pub(crate) seg: u32,
+    pub(crate) passes: u32,
+    pub(crate) p: u32,
+    pub(crate) ns: u32,
+    pub(crate) j: u32,
+    pub(crate) nt: u32,
+    pub(crate) nv: u32,
+    pub(crate) r: u32,
+    pub(crate) nf: u32,
+    pub(crate) lo: f32,
+    pub(crate) inv: f32,
+    pub(crate) ph0: u32,
+    pub(crate) y_op: f32,
+    pub(crate) lo0: f32,
+    pub(crate) inv0: f32,
+    pub(crate) n0: u32,
+    pub(crate) lo1: f32,
+    pub(crate) inv1: f32,
+    pub(crate) n1: u32,
+    pub(crate) dac_bits: u32,
+    pub(crate) pix_shift: u32,
 }
 
 /// 画素の形式 (`set_pixels`)。
@@ -180,24 +182,7 @@ impl Ref1 {
         gpu.write(&ya, 0, &f("ya_hist")?);
         let nl = gpu.upload("nl", &f("N0")?);
         let src_mod = mod_src(&k, bd)?;
-        // 線形ブロック n の融合: 漸化式のブロックで、チャンクが区間と同じ (行 0 から)、入力は遅れのない N、直達項は 0
-        let rf = if nb.l == k.seg && nb.s == k.n / k.seg && nb.h == 0 { nb.rec_fuse(4) } else { None };
-        let fz = rf.as_ref().map(|r| (r, nb.c));
-        let mut src_out: [String; 4] = Default::default();
-        let env = |nm: &str, d: u32| std::env::var(nm).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
-        // 区間 28 で、n を融合するなら W 32・B 8、しないなら W 16・B 8 が最も速い (RTX 3090 Ti、2 回で 139 µs・177 µs)。
-        // 共有メモリは (融合なら 36 B、しないなら 52 B) × W × (B | 1)
-        let out_wg = env("CSRT_OUT_WG", if fz.is_some() { 32 } else { 16 });
-        let out_blk = env("CSRT_OUT_B", 8);
-        let slot_b = if fz.is_some() { 36 } else { 52 };
-        if out_wg == 0 || out_blk == 0 || slot_b * out_wg * (out_blk | 1) > OUT_SHARED_MAX {
-            return Err("ref1: 出力段のワークグループのメモリが 16 KB を超えます (CSRT_OUT_WG・CSRT_OUT_B)".into());
-        }
-        for (i, sv) in src_out.iter_mut().enumerate() {
-            // 数えるのは固定点の最後の回 (2 回なら later の版、1 回なら最初の版)
-            let later = i & 2 == 2;
-            *sv = out_src(&k, bd, i & 1 == 1, later, later || k.passes == 1, out_wg, out_blk, fz)?;
-        }
+        let (src_out, out_wg, fused) = out_kernels(&k, bd, "ref1", OutIn::Ref1, &nb)?;
         Ok(Ref1 {
             n: k.n,
             passes: k.passes,
@@ -211,7 +196,7 @@ impl Ref1 {
             ce: gpu.storage("ce", 4 * k.r as u64 * n),
             kw: gpu.storage("kw", 16 * (k.warm as u64 + n)),
             yb: gpu.storage("yb", 12 * n),
-            qn: gpu.storage("qn", if fz.is_some() { 16 } else { 12 * n }),
+            qn: gpu.storage("qn", if fused { 16 } else { 12 * n }),
             qc: gpu.storage("qc", 16),
             qh: gpu.storage("qh", 12 * k.warm as u64),
             qt: gpu.storage("qt", 12 * k.warm as u64),
@@ -221,12 +206,11 @@ impl Ref1 {
             gn: gpu.upload("gn", &f("Gn")?),
             y: gpu.storage("y", 4 * n),
             oor: gpu.storage("oor", 16),
-            // 融合: チャンクの終端の値 (S × c) と最後の行の N (4)
-            nout: gpu.storage("nout", if fz.is_some() { 4 * ((k.n / k.seg * nb.c) as u64 + 4) } else { 16 * n }),
+            nout: out_nout(gpu, &k, &nb, fused),
             src_mod,
             src_out,
             out_wg,
-            fused: fz.is_some(),
+            fused,
             a,
             b,
             nb,
@@ -298,13 +282,24 @@ pub struct Pixels {
 impl Pixels {
     /// `ref1.pw`・`ref1.ph`・`ref1.dac_bits` と最初の画素 `ref1.pix_raw` (DAC のコードの u16、2 画素 / 語) を読む。
     pub fn load(gpu: &Gpu, bd: &Bundle) -> Res<Pixels> {
-        let (pw, ph, dac_bits) = (bd.uint("ref1.pw")?, bd.uint("ref1.ph")?, bd.uint("ref1.dac_bits")?);
+        let dac_bits = bd.uint("ref1.dac_bits")?;
         if 3 * dac_bits > 16 {
             return Err("ref1: DAC のコードが u16 に収まりません".into());
         }
+        Pixels::load_with(gpu, bd, "ref1", PIX_CODE16, dac_bits)
+    }
+
+    /// `{pre}.pw`・`{pre}.ph` と最初の画素 `{pre}.pix_raw` (形式 fmt で詰めた語) を読む。dac_bits は `pixel_size` が返す値
+    /// (Ref-2 は 0: 画素は回路のパレットの番号)。
+    pub fn load_with(gpu: &Gpu, bd: &Bundle, pre: &str, fmt: u32, dac_bits: u32) -> Res<Pixels> {
+        let (pw, ph) = (bd.uint(&format!("{pre}.pw"))?, bd.uint(&format!("{pre}.ph"))?);
         let raw = gpu.storage("pix_raw", 4 * (pw * ph) as u64);
-        gpu.write(&raw, 0, &bd.u32("ref1.pix_raw")?);
-        Ok(Pixels { pw, ph, dac_bits, raw, pal: gpu.storage("palette", 4 * 256), fmt: gpu.upload("pix_fmt", &[PIX_CODE16, 0, 0, 0]) })
+        let init = bd.u32(&format!("{pre}.pix_raw"))?;
+        if init.len() > (pw * ph) as usize {
+            return Err(format!("{pre}: 最初の画素が大きすぎます"));
+        }
+        gpu.write(&raw, 0, &init);
+        Ok(Pixels { pw, ph, dac_bits, raw, pal: gpu.storage("palette", 4 * 256), fmt: gpu.upload("pix_fmt", &[fmt, 0, 0, 0]) })
     }
 
     /// 映像チップの出力の大きさ: (横の画素数、行数、DAC のビット数)。
@@ -413,7 +408,7 @@ fn main(@builtin(global_invocation_id) g: vec3<u32>) {{
     )
 }
 
-fn qconst_src(c: u32) -> String {
+pub(crate) fn qconst_src(c: u32) -> String {
     format!(
         r#"@group(0) @binding(0) var<storage, read> Z0: array<f32>;
 @group(0) @binding(1) var<storage, read> GZ: array<f32>;
@@ -619,6 +614,49 @@ fn main(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) wid
 /// 出力段のカーネルのワークグループのメモリの上限 (wgpu が保証する既定の下限。低い性能の GPU でも動くように)。
 const OUT_SHARED_MAX: u32 = 16384;
 
+/// 出力段の F 群のカーネルの入力の形。
+#[derive(Clone, Copy)]
+pub(crate) enum OutIn {
+    /// Ref-1: KW (vec4、前に warm 行)、YA (5 語 / 行、q は 2..4。行 HY + ii − 2)、YB (3 語 / 行)
+    Ref1,
+    /// 線形ブロック a の出力だけ (p 語 / 行: q0, q1, r, kw0.. (|F| 個)。行 HY + ii、遅れなし)。
+    /// ウォームアップの前のフレームの行の kw も YA の履歴から読む (HY ≥ WARM)。Ref-2
+    Ya { p: u32 },
+}
+
+/// 出力段の F 群のカーネル (最初のフレームか、2 回目以降か の 4 通り)、ワークグループの大きさ、線形ブロック n を融合したか。
+pub(crate) fn out_kernels(k: &Consts, bd: &Bundle, pre: &str, inp: OutIn, nb: &LinearBlock) -> Res<([String; 4], u32, bool)> {
+    // 線形ブロック n の融合: 漸化式のブロックで、チャンクが区間と同じ (行 0 から)、入力は遅れのない N、直達項は 0
+    let rf = if nb.l == k.seg && nb.s == k.n / k.seg && nb.h == 0 { nb.rec_fuse(4) } else { None };
+    let fz = rf.as_ref().map(|r| (r, nb.c));
+    let mut src_out: [String; 4] = Default::default();
+    let env = |nm: &str, d: u32| std::env::var(nm).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
+    // 区間 28 で、n を融合するなら W 32・B 8、しないなら W 16・B 8 が最も速い (RTX 3090 Ti、2 回で 139 µs・177 µs)。
+    // 共有メモリは (融合なら 36 B、しないなら 52 B) × W × (B | 1)
+    let out_wg = env("CSRT_OUT_WG", if fz.is_some() { 32 } else { 16 });
+    let out_blk = env("CSRT_OUT_B", 8);
+    let slot_b = if fz.is_some() { 36 } else { 52 };
+    if out_wg == 0 || out_blk == 0 || slot_b * out_wg * (out_blk | 1) > OUT_SHARED_MAX {
+        return Err(format!("{pre}: 出力段のワークグループのメモリが 16 KB を超えます (CSRT_OUT_WG・CSRT_OUT_B)"));
+    }
+    if let OutIn::Ya { p } = inp {
+        if p < 3 + k.nf || k.hy < k.warm {
+            return Err(format!("{pre}: 線形ブロック a の出力 ({p} 語) か履歴 ({} 行) が足りません", k.hy));
+        }
+    }
+    for (i, sv) in src_out.iter_mut().enumerate() {
+        // 数えるのは固定点の最後の回 (2 回なら later の版、1 回なら最初の版)
+        let later = i & 2 == 2;
+        *sv = out_src(k, bd, pre, inp, i & 1 == 1, later, later || k.passes == 1, out_wg, out_blk, fz)?;
+    }
+    Ok((src_out, out_wg, fz.is_some()))
+}
+
+/// F 群のカーネルが書く N (融合: チャンクの終端の値 (S × c) と最後の行の N (4)。しないなら行ごとの N)。
+pub(crate) fn out_nout(gpu: &Gpu, k: &Consts, nb: &LinearBlock, fused: bool) -> wgpu::Buffer {
+    gpu.storage("nout", if fused { 4 * ((k.n / k.seg * nb.c) as u64 + 4) } else { 16 * k.n as u64 })
+}
+
 /// OUT の F 群 (区間ごとのウォームアップつきの漸化式、R3 の表)。入力の和 q = yA (2 サンプル遅れ) + yB + qN を中で作る。
 /// first: 最初のフレーム (前のフレームの行は先頭の行で代える)。later: 2 回目以降 (1 回目の qN は一定の QC)。
 ///
@@ -633,9 +671,11 @@ const OUT_SHARED_MAX: u32 = 16384;
 /// - 2 回目からの qN は w[区間] · Pc[j] + C x_j (j は区間の中の行。ウォームアップの行は区間の先頭の値)。
 /// - 最後の行の N (次のフレームの nk の初期値) は NX[NSEG · NC ..] に書く。
 /// count: 表の範囲外の行を数える (固定点の最後の回)。
-fn out_src(k: &Consts, bd: &Bundle, first: bool, later: bool, count: bool, wg: u32, blk: u32, fz: Option<(&RecFuse, u32)>) -> Res<String> {
+#[allow(clippy::too_many_arguments)]
+fn out_src(k: &Consts, bd: &Bundle, pre: &str, inp: OutIn, first: bool, later: bool, count: bool, wg: u32, blk: u32,
+           fz: Option<(&RecFuse, u32)>) -> Res<String> {
     let nf = k.nf as usize;
-    let g = |nm: &str| bd.f32(&format!("ref1.{nm}"));
+    let g = |nm: &str| bd.f32(&format!("{pre}.{nm}"));
     let (ad, bn0, bn1, cv, dvn0, cy, dyn0, dyn1, xf0) =
         (g("Ad")?, g("BN0")?, g("BN1")?, g("Cv")?, g("DvN0")?, g("Cy")?, g("DyN0")?, g("DyN1")?, g("xF0")?);
     let xv = names("x", nf);
@@ -648,21 +688,49 @@ fn out_src(k: &Consts, bd: &Bundle, first: bool, later: bool, count: bool, wg: u
     let fused = fz.is_some();
     let nc = fz.map(|f| f.1).unwrap_or(0);
     let mut s = String::new();
+    // 入力の束縛 (Ref-1 は KW・YA・YB、Ya は YA だけ) の後ろに共通の束縛
+    let b0 = match inp {
+        OutIn::Ref1 => {
+            s.push_str(
+                "@group(0) @binding(0) var<storage, read> KW: array<vec4<f32>>;\n@group(0) @binding(1) var<storage, read> YA: array<f32>;\n@group(0) @binding(2) var<storage, read> YB: array<f32>;\n",
+            );
+            3
+        }
+        OutIn::Ya { .. } => {
+            s.push_str("@group(0) @binding(0) var<storage, read> YA: array<f32>;\n");
+            1
+        }
+    };
+    let common = [
+        "read> QN: array<f32>",
+        "read> QH: array<f32>",
+        "read> TAB: array<vec4<f32>>",
+        "read> NL: array<f32>",
+        "read_write> Y: array<f32>",
+        if fused { "read_write> NOUT: array<f32>" } else { "read_write> NOUT: array<vec4<f32>>" },
+        "read_write> QT: array<f32>",
+        "read> PC: array<f32>",
+        "read_write> OOR: array<atomic<u32>>",
+    ];
+    for (i, d) in common.iter().enumerate() {
+        let _ = writeln!(s, "@group(0) @binding({}) var<storage, {d};", b0 + i);
+    }
+    let q_at = match inp {
+        OutIn::Ref1 => {
+            "  let ra = (HY + ii - 2u) * 5u;\n  return vec3<f32>(YA[ra + 2u], YA[ra + 3u], YA[ra + 4u]) + vec3<f32>(YB[ii * 3u], YB[ii * 3u + 1u], YB[ii * 3u + 2u]) + qn;"
+                .to_string()
+        }
+        OutIn::Ya { p } => {
+            let kwc: Vec<String> = (0..4).map(|d| if d < nf { format!("YA[o + {d}u]") } else { "0.0".into() }).collect();
+            format!(
+                "  let ra = (HY + ii) * {p}u;\n  return vec3<f32>(YA[ra], YA[ra + 1u], YA[ra + 2u]) + qn;\n}}\n// 線形ブロック a の行 r (履歴を含む) の F 群への駆動\nfn kw_at(r: u32) -> vec4<f32> {{\n  let o = r * {p}u + 3u;\n  return vec4<f32>({});",
+                kwc.join(", ")
+            )
+        }
+    };
     let _ = write!(
         s,
-        r#"@group(0) @binding(0) var<storage, read> KW: array<vec4<f32>>;
-@group(0) @binding(1) var<storage, read> YA: array<f32>;
-@group(0) @binding(2) var<storage, read> YB: array<f32>;
-@group(0) @binding(3) var<storage, read> QN: array<f32>;
-@group(0) @binding(4) var<storage, read> QH: array<f32>;
-@group(0) @binding(5) var<storage, read> TAB: array<vec4<f32>>;
-@group(0) @binding(6) var<storage, read> NL: array<f32>;
-@group(0) @binding(7) var<storage, read_write> Y: array<f32>;
-@group(0) @binding(8) var<storage, read_write> NOUT: array<{nout_ty}>;
-@group(0) @binding(9) var<storage, read_write> QT: array<f32>;
-@group(0) @binding(10) var<storage, read> PC: array<f32>;
-@group(0) @binding(11) var<storage, read_write> OOR: array<atomic<u32>>;
-const N: i32 = {n};
+        r#"const N: i32 = {n};
 const WARM: i32 = {warm};
 const SEG: i32 = {seg};
 const T: i32 = {t_len};
@@ -679,14 +747,12 @@ var<workgroup> KS: array<vec4<f32>, {sz}>;
 var<workgroup> YS: array<f32, {sz}>;
 {ns_decl}{BSPLINE}
 fn q_at(ii: u32) -> vec3<f32> {{
-  let ra = (HY + ii - 2u) * 5u;
   let qn = {qn};
-  return vec3<f32>(YA[ra + 2u], YA[ra + 3u], YA[ra + 4u]) + vec3<f32>(YB[ii * 3u], YB[ii * 3u + 1u], YB[ii * 3u + 2u]) + qn;
+{q_at}
 }}
 // 行 i (区間の先頭の前のウォームアップは負になりうる) の入力を共有メモリの slot に
 fn fetch(i: i32, slot: u32) {{
 "#,
-        nout_ty = if fused { "f32" } else { "vec4<f32>" },
         n = k.n,
         warm = k.warm,
         seg = k.seg,
@@ -704,13 +770,21 @@ fn fetch(i: i32, slot: u32) {{
             "vec3<f32>(QN[0], QN[1], QN[2])"
         },
     );
+    // kw の行: Ref-1 は KW[WARM + i] (前に warm 行)、Ya は a の出力の行 HY + i (前に HY 行)
+    let (kw0, kwf) = match inp {
+        OutIn::Ref1 => ("WARM", "KW"),
+        OutIn::Ya { .. } => ("i32(HY)", "kw_at"),
+    };
+    let kwr = |r: &str| if kwf == "KW" { format!("KW[{r}]") } else { format!("kw_at({r})") };
     if first {
         // 前のフレームの行は使わない (先頭の行で代える)
-        let _ = writeln!(s, "  let ii = u32(max(i, 0));\n  QS[slot] = vec4<f32>(q_at(ii), 0.0);\n  KS[slot] = KW[u32(WARM) + ii];");
+        let _ = writeln!(s, "  let ii = u32(max(i, 0));\n  QS[slot] = vec4<f32>(q_at(ii), 0.0);\n  KS[slot] = {};", kwr(&format!("u32({kw0}) + ii")));
     } else {
         let _ = writeln!(
             s,
-            "  if (i < 0) {{\n    let h = u32(WARM + i);\n    QS[slot] = vec4<f32>(QH[h * 3u], QH[h * 3u + 1u], QH[h * 3u + 2u], 0.0);\n    KS[slot] = KW[h];\n  }} else {{\n    QS[slot] = vec4<f32>(q_at(u32(i)), 0.0);\n    KS[slot] = KW[u32(WARM + i)];\n  }}"
+            "  if (i < 0) {{\n    let h = u32(WARM + i);\n    QS[slot] = vec4<f32>(QH[h * 3u], QH[h * 3u + 1u], QH[h * 3u + 2u], 0.0);\n    KS[slot] = {};\n  }} else {{\n    QS[slot] = vec4<f32>(q_at(u32(i)), 0.0);\n    KS[slot] = {};\n  }}",
+            kwr(&format!("u32({kw0} + i)")),
+            kwr(&format!("u32({kw0} + i)"))
         );
     }
     let _ = writeln!(
@@ -918,15 +992,18 @@ fn main(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) wid
     Ok(s)
 }
 
-/// 生成側: Ref-1 の回路 (本番) か、軽い版 (モード L、バンドルの `ref1.light`)。
+/// 生成側: Ref-1 の回路 (本番) か、軽い版 (モード L、バンドルの `ref1.light`) か、Ref-2 (バンドルの `ref2.*`)。
 pub enum Generator {
     Full(Box<Ref1>),
     Light(Box<crate::light::Ref1Light>),
+    Ref2(Box<crate::ref2::Ref2>),
 }
 
 impl Generator {
     pub fn load(gpu: &Gpu, bd: &Bundle) -> Res<Generator> {
-        Ok(if bd.scalar("ref1.light").unwrap_or(0.0) != 0.0 {
+        Ok(if bd.scalar("ref2.n").is_ok() {
+            Generator::Ref2(Box::new(crate::ref2::Ref2::load(gpu, bd)?))
+        } else if bd.scalar("ref1.light").unwrap_or(0.0) != 0.0 {
             Generator::Light(Box::new(crate::light::Ref1Light::load(gpu, bd)?))
         } else {
             Generator::Full(Box::new(Ref1::load(gpu, bd)?))
@@ -937,6 +1014,7 @@ impl Generator {
         match self {
             Generator::Full(r) => r.n,
             Generator::Light(r) => r.n,
+            Generator::Ref2(r) => r.n,
         }
     }
 
@@ -945,6 +1023,7 @@ impl Generator {
         match self {
             Generator::Full(r) => &r.y,
             Generator::Light(r) => &r.y,
+            Generator::Ref2(r) => &r.y,
         }
     }
 
@@ -952,6 +1031,7 @@ impl Generator {
         match self {
             Generator::Full(r) => r.program(gpu, pipes, first),
             Generator::Light(r) => r.program(gpu, pipes, first, None),
+            Generator::Ref2(r) => r.program(gpu, pipes, first),
         }
     }
 
@@ -959,14 +1039,17 @@ impl Generator {
         match self {
             Generator::Full(r) => &r.pix_in,
             Generator::Light(r) => &r.pix_in,
+            Generator::Ref2(r) => &r.pix_in,
         }
     }
 
     /// 表の範囲外の数 (u32 × 2: 変調器のサンプル、出力段の行。作ってからの累計で、0 に戻さない)。軽い版は表がない。
+    /// Ref-2 は変調器がない (0 のまま)。
     pub fn oor(&self) -> Option<&wgpu::Buffer> {
         match self {
             Generator::Full(r) => Some(&r.oor),
             Generator::Light(_) => None,
+            Generator::Ref2(r) => Some(&r.oor),
         }
     }
 
@@ -977,16 +1060,44 @@ impl Generator {
     }
 
     pub fn set_pixels(&self, gpu: &Gpu, data: &[u8], format: u32, width: u32, height: u32, stride: usize) -> Res<()> {
+        self.check_format(format)?;
         self.pixels().set_pixels(gpu, data, format, width, height, stride)
     }
 
+    /// 画素の形式がこの生成側で使えるか (Ref-2 は回路のパレットの番号だけ)。
+    pub fn check_format(&self, format: u32) -> Res<()> {
+        match self {
+            Generator::Ref2(_) => crate::ref2::Ref2::check_format(format),
+            _ => Ok(()),
+        }
+    }
+
     pub fn set_palette(&self, gpu: &Gpu, rgba: &[u32]) -> Res<()> {
+        if let Generator::Ref2(_) = self {
+            return Err("Ref-2 のパレットは回路で決まっています (画素はパレットの番号)".into());
+        }
         self.pixels().set_palette(gpu, rgba)
     }
 
-    /// 線形ブロック n を出力段の F 群に融合したか (本番の Ref-1 だけ)
+    /// 線形ブロック n を出力段の F 群に融合したか (本番の Ref-1 と Ref-2)
     pub fn fused(&self) -> bool {
-        matches!(self, Generator::Full(r) if r.fused)
+        match self {
+            Generator::Full(r) => r.fused,
+            Generator::Light(_) => false,
+            Generator::Ref2(r) => r.fused,
+        }
+    }
+
+    pub fn ref2(&self) -> bool {
+        matches!(self, Generator::Ref2(_))
+    }
+
+    /// 毎回 G1 を送る前に書くフレームの定数 (Ref-2 の副搬送波の相。ほかは None)。
+    pub fn frame_phase(&self) -> Option<crate::ref2::FramePhase> {
+        match self {
+            Generator::Ref2(r) => Some(r.frame_phase()),
+            _ => None,
+        }
     }
 
     pub fn light(&self) -> bool {
@@ -1002,6 +1113,11 @@ impl Generator {
                 Ok(prog)
             }
             Generator::Light(r) => r.program(gpu, pipes, first, Some((dst, off))),
+            Generator::Ref2(r) => {
+                let mut prog = r.program(gpu, pipes, first)?;
+                prog.copy(&r.y, 0, dst, 4 * off as u64, 4 * r.n as u64);
+                Ok(prog)
+            }
         }
     }
 }

@@ -510,6 +510,27 @@ def cmd_runtime(args: argparse.Namespace) -> None:
         else:
             source = Ref1Source(Ref1Gpu(model, n, codes, start=vt.frame_offset(0) + LATENCY, passes=passes))
         print(f"信号源: Ref-1 GPU (格子 {args.grid}、固定点 {passes} 回)")
+    elif args.source == "ref2":
+        if not args.native:
+            raise SystemExit("Ref-2 は本番のランタイム (--native) だけ")
+        from .circuit.digital_ps import palette_chart
+        from .circuit.ref2_sim import Ref2Model
+        from .runtime.ref2_rt import Ref2Split
+
+        T = 1.0 / timing.fs
+        model = Ref2Model(timing, T, log=print)
+        gen = model.gen
+        fsc = 1.0 / (8 * T)
+        vt = gen.video_timing(fsc)
+        pic = gen.picture_window(fsc)
+        pix = palette_chart(gen) if args.pattern == "palette" and not args.image else gen.quantize(_make_input(args, timing.height, pic[1]))
+        n = vt.samples_per_frame
+        fs = 1.0 / T
+        cfg = ReceiverConfig.for_timing(vt, width=args.out_width, picture=pic, **rx_kw)
+        sp = Ref2Split(model, n, passes=args.passes or 2, pix=pix)
+        print(f"信号源: Ref-2 (固定点 {sp.passes} 回、線形ブロック a・n の状態 {sp.sys_a.d}・{sp.sys_n.d}、F 群 {len(sp.F)})")
+        _runtime_native(args, sp, fs, n, ChannelConfig(**ch_kw), cfg, timing.lines_per_frame % 2 == 1, t0, codes=pix)
+        return
     else:
         img = _make_input(args, timing.height, IdealEncoder(timing).picture_width)
         n = timing.samples_per_frame
@@ -557,8 +578,11 @@ def _anim_box(codes: np.ndarray, i: int, top: int) -> np.ndarray:
 def _runtime_native(args, source, fs: float, n: int, channel, cfg, interlaced: bool, t0: float, codes=None) -> None:
     """本番のランタイム (Rust + wgpu、`native/runtime`) で鎖を回す。
 
-    source は `Ref1Gpu` (device="cpu")、軽い版の `LightModel` (最初の画素は codes)、L0 のフレーム (frames, n) のどれか。
+    source は `Ref1Gpu` (device="cpu")、軽い版の `LightModel` (最初の画素は codes)、`Ref2Split` (画素は codes のパレットの番号)、
+    L0 のフレーム (frames, n) のどれか。
     """
+    from .runtime.ref2_rt import Ref2Split
+
     from .runtime import native_rt
     from .runtime.export import export_chain
 
@@ -592,7 +616,10 @@ def _runtime_native(args, source, fs: float, n: int, channel, cfg, interlaced: b
     nc = native_rt.NativeChain(bundle, backend=args.backend)
     rows = (0, 1) if interlaced else (0, 2)  # 240p はフィールドの行だけ読む
     pix = None
-    if not host:
+    if isinstance(source, Ref2Split):
+        base = np.asarray(codes, dtype=np.uint8)
+        pix = [_anim_box(base, i, 60) if args.anim else base for i in range(args.frames)]  # 60: 輝度 3 の灰色 (白)
+    elif not host:
         bits = nc.pixel_size()[2]
         codes0 = codes if codes is not None else source.digital.codes.cpu().numpy()
         frames = [_anim_box(codes0, i, (1 << bits) - 1) if args.anim else codes0 for i in range(args.frames)]
@@ -744,15 +771,15 @@ def main() -> None:
     rc.set_defaults(func=cmd_receive)
 
     ru = sub.add_parser("runtime", help="実時間ランタイム (GPU + Rust の遅いパス) で回し、1 フレームあたりの時間を測る")
-    ru.add_argument("--source", default="ref1", choices=["ref1", "l0"])
-    ru.add_argument("--pattern", default="bars75", help="bars75 | bars100 | ramp | multiburst | smooth")
+    ru.add_argument("--source", default="ref1", choices=["ref1", "ref2", "l0"], help="ref2 は本番のランタイム (--native) だけ")
+    ru.add_argument("--pattern", default="bars75", help="bars75 | bars100 | ramp | multiburst | smooth | palette (ref2: パレットの全色)")
     ru.add_argument("--image", help="入力画像のパス")
     ru.add_argument("--timing", default="240p", choices=sorted(TIMINGS))
     ru.add_argument("--width", type=int, default=256, help="入力画像の横画素数")
     ru.add_argument("--out-width", type=int, default=640, help="表示の横画素数")
     ru.add_argument("--frames", type=int, default=30)
     ru.add_argument("--grid", default="osc", choices=["osc", "nominal"], help="Ref-1 の格子")
-    ru.add_argument("--passes", type=int, default=2, help="Ref-1 の出力段の固定点の回数 (0 = 誤差の予算で自動選択)")
+    ru.add_argument("--passes", type=int, default=2, help="出力段の固定点の回数 (Ref-1 は 0 = 誤差の予算で自動選択)")
     ru.add_argument("--budget", type=float, default=1e-5, help="--passes 0 のときの誤差の予算 (出力の振れ幅比)")
     ru.add_argument("--yc", default="trap", choices=["trap", "comb"])
     ru.add_argument("--ch", action="append", metavar="KEY=VALUE", help="伝送路の設定 (ChannelConfig)")

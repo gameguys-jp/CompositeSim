@@ -18,6 +18,7 @@ pub mod link;
 pub mod receiver;
 pub mod light;
 pub mod ref1;
+pub mod ref2;
 pub mod vk;
 
 pub use wgpu;
@@ -137,10 +138,15 @@ fn ref1_run(dir: &str, backend: &str, checked: bool, frames: usize, pix: Option<
         return Err("出力の大きさが違います".into());
     }
     let (pw, ph, _) = r.pixel_size();
-    let fsz = (pw * ph * 4) as usize;
-    if pix.is_some_and(|p| p.len() != frames * fsz) {
-        return Err("画素の大きさが違います".into());
-    }
+    // 画素はフレームごとに RGBA8 (4 バイト / 画素) かパレットの番号 (1 バイト / 画素、Ref-2)
+    let np = (pw * ph) as usize;
+    let (fmt, bpp) = match pix.map(|p| p.len()) {
+        Some(l) if l == frames * np => (ref1::PIX_INDEX8, 1),
+        Some(l) if l == frames * np * 4 => (ref1::PIX_RGBA8, 4),
+        Some(_) => return Err("画素の大きさが違います".into()),
+        None => (ref1::PIX_RGBA8, 4),
+    };
+    let fsz = np * bpp;
     let mut pipes = Pipelines::default();
     let mut p_first = r.program(&gpu, &mut pipes, true)?;
     let mut p_next = r.program(&gpu, &mut pipes, false)?;
@@ -152,10 +158,14 @@ fn ref1_run(dir: &str, backend: &str, checked: bool, frames: usize, pix: Option<
     // 表の範囲外の数 (フレームごと: 変調器、出力段)
     let mut oor = receiver::OutOfRange::default();
     let mut oor_f = Vec::new();
+    let mut fphase = r.frame_phase();
     for f in 0..frames {
         let prog = if f == 0 { &p_first } else { &p_next };
         if let Some(p) = pix {
-            r.set_pixels(&gpu, &p[f * fsz..(f + 1) * fsz], ref1::PIX_RGBA8, pw, ph, 4 * pw as usize)?;
+            r.set_pixels(&gpu, &p[f * fsz..(f + 1) * fsz], fmt, pw, ph, bpp * pw as usize)?;
+        }
+        if let Some(fp) = &mut fphase {
+            fp.begin(&gpu);
         }
         let t0 = std::time::Instant::now();
         match (&prof, f + 1 == frames && f > 0) {

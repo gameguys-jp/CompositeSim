@@ -989,3 +989,106 @@ def test_link_tv_matches_local(ref1_bundle, tmp_path, fmt):
     ref = nc.rgba(0, 2)[..., :3]
     nc.close()
     assert img.shape == ref.shape and np.array_equal(img, ref)
+
+
+# ---- Ref-2 (デジタル位相選択型) ----
+
+
+@pytest.fixture(scope="module")
+def ref2_setup(tmp_path_factory):
+    """Ref-2 のモデル、ランダムな画素 (パレットの番号)、本番の形に分けたもの、生成側だけのバンドル。"""
+    from compositesim.circuit.ref2_sim import Ref2Model
+    from compositesim.runtime.export import export_ref2
+    from compositesim.runtime.ref2_rt import Ref2Split
+    from compositesim.timing import FSC_NTSC, ntsc_240p
+
+    tm = ntsc_240p()
+    model = Ref2Model(tm, 1 / (8 * FSC_NTSC))
+    pix = np.random.default_rng(1).integers(0, 64, size=(tm.height, 256))
+    sp = Ref2Split(model, pix=pix)
+    path = tmp_path_factory.mktemp("ref2")
+    export_ref2(sp, path, pix=pix)
+    return model, pix, sp, path
+
+
+def test_ref2_split_matches_model(ref2_setup):
+    """本番の形に分けたもの (ビットの語のタップの線形ブロック a・n と F 群、ロジックの RC はタップに畳む) を float64 で逐次に
+    解くと、Ref2Model (表) と一致する。区間内の 2 つ目のエッジは、偶奇で位置が決まったタップ (M) で厳密に入る。"""
+    model, pix, sp = ref2_setup[:3]
+    tm = model.gen.timing
+    n = tm.active_lines[2] * tm.samples_per_line + 1200  # 映像のラインの途中まで (同期・バースト・画素)
+    assert sp.sys_a.d <= 8 and sp.sys_n.d <= 8 and sp.fold_err < 1e-9
+    w = sp.words(0, n, pix)
+    assert ((w >> (2 * sp.B)) & ((1 << sp.B) - 1)).any()  # 間の値 M が実際に使われる
+    y = sp.simulate(pix, n)
+    r = model.simulate(0, n, pix, method="table").y
+    assert np.abs(y - r).max() < 1e-9
+
+
+def test_ref2_native_matches_model(ref2_setup):
+    """本番のランタイム (WGSL、固定点 2 回、float32) の最初の 2 フレームが、Ref2Model (float64、表) と一致する
+    (最初のフレームと、履歴を持ち越した 2 フレーム目)。1 回目の Ref2Model は 2 フレームで 1 分ほど (out/cache に保存)。"""
+    from compositesim.scenario import ref2_run
+
+    model, pix, sp, path = ref2_setup
+    yr = ref2_run(model, pix, 2)
+    y, info = native_rt.ref1_run(path, 2, sp.n, pixels=np.repeat(pix[None].astype(np.uint8), 2, axis=0))
+    assert info["fused"] and info["oor"] == [[0, 0], [0, 0]]
+    pp = np.ptp(yr)
+    for f in range(2):
+        assert np.abs(y[f] - yr[f]).max() < 1.5e-5 * pp, f  # 実測 3.4e-6 (固定点 3 回で 1.3e-6)
+
+
+def test_ref2_chain_matches_host_source(ref2_setup, tmp_path):
+    """Ref-2 の鎖 (生成側 → 受像機) の表示が、同じ生成側の出力をホストから渡した鎖とビット単位で同じ。
+    画素はパレットの番号で、u8 と u16 (下位 6 ビット) のどちらでもよい。RGBA8 とパレットの設定は使えない。"""
+    from compositesim.receiver import ReceiverConfig
+    from compositesim.runtime.export import export_chain
+
+    model, pix, sp = ref2_setup[:3]
+    fsc = 1.0 / (8 * model.T)
+    vt = model.gen.video_timing(fsc)
+    rcfg = ReceiverConfig.for_timing(vt, width=640, picture=model.gen.picture_window(fsc), yc="comb")
+    n, fs = sp.n, 1.0 / model.T
+    d = export_chain(tmp_path / "gen", fs, n, receiver=rcfg, ref1=sp, ref1_codes=pix)
+    assert d["source"] == "ref2"
+    export_chain(tmp_path / "host", fs, n, receiver=rcfg)
+    frames = [_moving_box(pix, f).astype(np.uint8) for f in range(3)]
+    y, _ = native_rt.ref1_run(tmp_path / "gen", 3, n, pixels=np.stack(frames))
+    a, b = native_rt.NativeChain(tmp_path / "gen"), native_rt.NativeChain(tmp_path / "host")
+    assert a.pixel_size() == (256, vt.height, 0) and not a.host_source
+    with pytest.raises(RuntimeError, match="パレットの番号"):
+        a.set_pixels(np.zeros((vt.height, 256, 4), dtype=np.uint8))
+    with pytest.raises(RuntimeError, match="パレット"):
+        a.set_palette(np.zeros((4, 4), dtype=np.uint8))
+    for f, p in enumerate(frames):
+        a.set_pixels(p if f % 2 else p.astype(np.uint16))
+        a.step()
+        b.step(y[f])
+    ya, yb = a.yuv(), b.yuv()
+    assert np.abs(ya).max() > 50 and np.array_equal(ya, yb)
+    assert a.info()["oor_out_total"] == 0
+    a.close()
+    b.close()
+
+
+def test_ref2_480i_frame_phase(tmp_path):
+    """480i はフレームの半クロックの数が 12 の倍数でなく、副搬送波の相がフレームごとに 6 (180°) 進む。1 フレームずつ回す
+    (処理の先頭の相を `FramePhase` が毎回書く) と、2 フレームずつ回す (相は常に 0) のと同じ出力になる (float32 の範囲)。"""
+    from compositesim.circuit.ref2_sim import Ref2Model
+    from compositesim.runtime.export import export_ref2
+    from compositesim.runtime.ref2_rt import Ref2Split
+    from compositesim.timing import FSC_NTSC, ntsc_480i
+
+    tm = ntsc_480i()
+    model = Ref2Model(tm, 1 / (8 * FSC_NTSC))
+    pix = np.random.default_rng(2).integers(0, 64, size=(tm.height, 256))
+    n = model.gen.video_timing(FSC_NTSC).samples_per_frame
+    assert (3 * n // 2) % 12 == 6
+    export_ref2(Ref2Split(model, n, pix=pix), tmp_path / "f1", pix=pix)
+    export_ref2(Ref2Split(model, 2 * n, pix=pix), tmp_path / "f2", pix=pix)
+    frames = 4
+    p = np.repeat(pix[None].astype(np.uint8), frames, axis=0)
+    y1, _ = native_rt.ref1_run(tmp_path / "f1", frames, n, pixels=p)
+    y2, _ = native_rt.ref1_run(tmp_path / "f2", frames // 2, 2 * n, pixels=p[: frames // 2])
+    assert np.abs(y1 - y2.reshape(frames, n)).max() < 1e-5

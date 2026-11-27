@@ -159,16 +159,17 @@ def linear_run(
 
 def ref1_run(bundle: Path, frames: int, n: int, backend: str = "", checked: bool = False,
              pixels: np.ndarray | None = None) -> tuple[np.ndarray, dict]:  # fmt: skip
-    """Ref-1 の生成側 (`export.export_ref1` のバンドル) を frames フレーム流す。返り値 (frames, n) [V]。
+    """生成側 (`export.export_ref1`・`export_ref1_light`・`export_ref2` のバンドル) を frames フレーム流す。返り値 (frames, n) [V]。
 
-    pixels: フレームごとの画素 (frames, 行, 横, 4) の RGBA8。なければバンドルの画素のまま。
+    pixels: フレームごとの画素。(frames, 行, 横, 4) の RGBA8 か、(frames, 行, 横) のパレットの番号 (Ref-2)。
+    なければバンドルの画素のまま。
     """
     lib = load()
     out = np.zeros((frames, n), dtype=np.float32)
     info = _info()
     pix = None if pixels is None else np.ascontiguousarray(pixels, dtype=np.uint8)
-    if pix is not None and (pix.ndim != 4 or len(pix) != frames or pix.shape[-1] != 4):
-        raise ValueError("pixels は (frames, 行, 横, 4) の RGBA8")
+    if pix is not None and (len(pix) != frames or not (pix.ndim == 3 or (pix.ndim == 4 and pix.shape[-1] == 4))):
+        raise ValueError("pixels は (frames, 行, 横, 4) の RGBA8 か (frames, 行, 横) のパレットの番号")
     rc = lib.csrt_ref1_run(
         str(bundle).encode(),
         backend.encode(),
