@@ -654,6 +654,19 @@ class DiscreteDK:
         yu = np.einsum("pm,bmk->kbp", self.Dyu, at)
         return w, pu, yu
 
+    def second_edge_ext(self, u: np.ndarray, tau: np.ndarray, tau2: np.ndarray, mid: np.ndarray) -> ExtDrive:
+        """区間内の 2 つ目のエッジ (tau2 > 0 で prev → mid (位置 tau) → u (位置 tau2)) の分の駆動 (M = 1 のみ)。
+
+        `simulate` (と `simulate_table`) は 1 つのエッジ (prev → u、位置 tau) として計算するので、その差を `ext` で足す。
+        端子電圧と出力の直達 (格子点の値) は変わらない (区間の最初の値はエッジの前の値)。u などは (m, N) の絶対値。
+        """
+        if self.M != 1:
+            raise NotImplementedError("区間内の 2 つ目のエッジは M = 1 だけ")
+        u = np.atleast_2d(np.asarray(u, dtype=float))
+        N = u.shape[1]
+        w = self._dm.state_to_real(self._dm.second_edge_drive(u, tau, tau2, mid))
+        return ExtDrive(np.asarray(w, dtype=float).reshape(self.d, N), np.zeros((self.nlc.n_v, N)), np.zeros((self.nlc.p, N)))
+
     def fine_drive_weights(self, j: int, M: int) -> FineDrive:
         """入力 j を、内部の刻みの区間ごとに M 等分した点の値 (その間は直線) で与えるときの、駆動の重み。
 

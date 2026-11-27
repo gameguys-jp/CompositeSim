@@ -63,6 +63,42 @@ def ref1_frames(model, image: np.ndarray, n_frames: int, log=None) -> Iterator[n
         yield x
 
 
+def ref2_frame(model, pix: np.ndarray, warmup: float = 0.25, cache: bool = True, log=None) -> np.ndarray:
+    """Ref-2 (`Ref2Model`、表で計算) の 1 フレーム (ボルト、75 Ω 終端)。pix はパレットの番号 (H, width_px)。
+
+    `ref1_frame` と同じく、前の `warmup` フレーム分を余分に計算して捨てる。結果は `out/cache` に保存する。
+    """
+    from .circuit.ref2_sim import CACHE_DIR, _hash
+
+    pix = np.asarray(pix, dtype=np.int64)
+    vt = model.gen.video_timing(1.0 / (8 * model.T))
+    n = vt.samples_per_frame
+    nw = int(round(warmup * n))
+    key = _hash("ref2-frame-v1", model.T, model.ref.p, model.gen.cfg, pix.tobytes(), nw)
+    path = CACHE_DIR / f"ref2frame_{key}.npy"
+    if cache and path.exists():
+        return np.load(path)
+    log = log or (lambda *_: None)
+    log("Ref-2 の 1 フレームを計算中…")
+    r = model.simulate(vt.frame_offset(0) - nw, n + nw, pix, method="table")
+    if r.extra["out_of_range"]:
+        log(f"警告: 出力段の表の範囲外の点 {r.extra['out_of_range']}")
+    x = r.y[nw:].copy()
+    if cache:
+        CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        np.save(path, x)
+    return x
+
+
+def ref2_frames(model, pix: np.ndarray, n_frames: int, log=None) -> Iterator[np.ndarray]:
+    """Ref-2 の 1 フレームを n_frames 回繰り返す (240p だけ。`ref1_frames` と同じ)。"""
+    if model.gen.timing.lines_per_frame % 2:
+        raise ValueError("繰り返しで正しいのは 240p (半ラインなし) だけです")
+    x = ref2_frame(model, pix, log=log)
+    for _ in range(n_frames):
+        yield x
+
+
 def switch_source(a: Iterable[np.ndarray], b: Iterable[np.ndarray], skip: int) -> Iterator[np.ndarray]:
     """a を出し切ったあと、b の最初の `skip` サンプルを捨てて続ける (切り替えの瞬間に H・V・副搬送波の位相が飛ぶ)。"""
     yield from a

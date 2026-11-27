@@ -1,4 +1,4 @@
-"""コマンドライン: python -m compositesim {roundtrip | golden | bench | dgdp | osc | ref1 | receive | runtime} ..."""
+"""コマンドライン: python -m compositesim {roundtrip | golden | bench | dgdp | osc | ref1 | ref2 | receive | runtime} ..."""
 
 from __future__ import annotations
 
@@ -289,6 +289,94 @@ def cmd_ref1(args: argparse.Namespace) -> None:
     clamped = IdealDecoder(vt, DecoderConfig(clamp=True)).restore_levels(ev.composite / VOLTS_PER_IRE) * VOLTS_PER_IRE
     plot_waveform(clamped, vt, outdir / "waveform.png", highlight_line=mid)
     plot_vectorscope(ev.demod_ref1, vt, outdir / "vectorscope.png")
+    np.save(outdir / "composite.npy", ev.composite.astype(np.float32))
+    print(f"出力: {outdir.resolve()}")
+
+
+def cmd_ref2(args: argparse.Namespace) -> None:
+    """Ref-2 (デジタル位相選択型の生成回路) を計算し、ngspice (短区間) または L0 (1 フレーム) と比べる。"""
+    from .circuit.digital_ps import palette_chart
+    from .circuit.ref2_sim import Ref2Model, calibrate, evaluate_frame, measure_levels
+    from .circuit.ref1_sim import plot_spice_compare
+    from .timing import VOLTS_PER_IRE
+
+    timing = TIMINGS[args.timing]()
+    T = 1.0 / timing.fs
+    if args.calibrate:
+        print("出力のレベルの調整 (白 714 mV):")
+        p, _ = calibrate(timing, T, log=print)
+        print(f"trim = {p.trim:.5f}")
+        return
+    model = Ref2Model(timing, T, log=print)
+    outdir = Path(args.out)
+    outdir.mkdir(parents=True, exist_ok=True)
+    gen = model.gen
+    if args.image or args.pattern != "palette":
+        pix = gen.quantize(_make_input(args, timing.height, gen.picture_window()[1]))
+    else:
+        pix = palette_chart(gen)
+    lv = measure_levels(model)
+    print(f"レベル (75 Ω 終端、ブランキング基準): 白 {lv.white * 1e3:.2f} mV、同期 {lv.sync * 1e3:.2f} mV、"
+          f"バースト {lv.burst_pp / VOLTS_PER_IRE:.2f} IRE p-p")  # fmt: skip
+
+    if args.spice is not None:
+        n0 = args.spice * timing.samples_per_line - args.pre
+        n = args.samples
+        t1 = time.perf_counter()
+        r = model.simulate(n0, n, pix)
+        t2 = time.perf_counter()
+        sp = model.run_spice(n0, n, pix, tmax=T / args.div)
+        t3 = time.perf_counter()
+        sk = args.skip
+        n2 = int((r.signals.tau2 > 0).any(axis=0).sum())
+        print(f"ライン {args.spice} の前 {args.pre} サンプルから {n} サンプル (最初の {sk} サンプルは比べない。区間内に 2 つのエッジがある"
+              f"区間 {n2})。モデル {t2 - t1:.1f} s、ngspice (最大刻み T/{args.div}) {t3 - t2:.1f} s")  # fmt: skip
+        print(f"{'信号':6s} {'p-p [V]':>8s} {'最大誤差':>10s} {'(p-p 比)':>9s} {'RMS (p-p 比)':>12s}")
+        for name in ("out", "base", "o_out"):
+            a, b = r.extra[name][sk:], sp[name][sk:]
+            e = a - b
+            pp = float(np.ptp(b))
+            print(f"{name:6s} {pp:8.4f} {np.abs(e).max() * 1e3:8.3f}mV {np.abs(e).max() / pp:9.2e} {np.sqrt(np.mean(e**2)) / pp:12.2e}")
+        tk = np.arange(n) * T
+        plot_spice_compare(tk[sk:], r.y[sk:], sp["out"][sk:], outdir / "spice_compare.png", f"Ref-2 composite, line {args.spice}")
+        np.savez(outdir / "spice_compare.npz", t=tk, model=r.y, spice=sp["out"])
+        print(f"出力: {outdir.resolve()}")
+        return
+
+    t1 = time.perf_counter()
+    ev = evaluate_frame(model, pix, yc=args.yc, log=print)
+    print(f"1 フレームの計算と復調 {time.perf_counter() - t1:.1f} s。回路の遅延 {ev.delay:.2f} サンプル ({ev.delay * T * 1e9:.1f} ns)")
+    for name, dm in (("Ref-2", ev.demod_ref2), ("L0", ev.demod_l0)):
+        amp = dm.burst_amplitude_pp
+        ok = ~np.isnan(amp)
+        print(f"  {name:5s} バースト {np.mean(amp[ok]):.2f} IRE p-p (ばらつき {np.std(amp[ok]):.3f})、位相の補正 {dm.phase_error_deg:+.2f}°")
+    if not args.image and args.pattern == "palette":
+        dec = ev.decoder
+        rows = np.asarray(dec.timing.active_lines)
+        pos = dec.sample_positions(pix.shape[1]).astype(int)
+        h = len(rows)
+        print("パレット (輝度・色相): Ref-2 の Y / 振幅 / 色相 (L0 の Y / 振幅 / 色相)。理想受像機には ACC がない")
+        for lum in range(4):
+            rs = rows[lum * h // 4 + h // 24 : (lum + 1) * h // 4 - h // 24]
+            for hue in range(14):
+                cs = pos[hue * 16 + 4 : hue * 16 + 12]
+                vals = []
+                for dm in (ev.demod_ref2, ev.demod_l0):
+                    y, u, v = (p[rs][:, cs].mean() for p in (dm.y, dm.u, dm.v))
+                    vals.append((y, np.hypot(u, v), np.degrees(np.arctan2(v, u)) % 360))
+                (ya, aa, ga), (yb, ab, gb) = vals
+                ang = f"{ga:6.1f}" if ab > 0.5 else "     -"
+                angb = f"{gb:6.1f}" if ab > 0.5 else "     -"
+                print(f"  {lum} {hue:2d}  {ya:7.2f} {aa:6.2f} {ang}   ({yb:6.2f} / {ab:6.2f} / {angb})")
+    print(f"L0 との差 (復調画像の PSNR、同期でそろえて): {ev.psnr:.1f} dB")
+    save_image(np.clip(gen.index_image(pix), 0, 1), outdir / "input.png", scale=args.scale)
+    save_image(ev.image_ref2, outdir / "decoded_ref2.png", scale=args.scale)
+    save_image(ev.image_l0, outdir / "decoded_l0.png", scale=args.scale)
+    vt = ev.decoder.timing
+    mid = vt.active_lines[vt.height // 2]
+    clamped = IdealDecoder(vt, DecoderConfig(clamp=True)).restore_levels(ev.composite / VOLTS_PER_IRE) * VOLTS_PER_IRE
+    plot_waveform(clamped, vt, outdir / "waveform.png", highlight_line=mid)
+    plot_vectorscope(ev.demod_ref2, vt, outdir / "vectorscope.png")
     np.save(outdir / "composite.npy", ev.composite.astype(np.float32))
     print(f"出力: {outdir.resolve()}")
 
@@ -617,6 +705,22 @@ def main() -> None:
     r1.add_argument("--scale", type=int, default=2)
     r1.add_argument("--out", default="out/ref1")
     r1.set_defaults(func=cmd_ref1)
+
+    r2 = sub.add_parser("ref2", help="Ref-2 (デジタル位相選択型の生成回路) を計算し、L0 (1 フレーム) または ngspice (短区間) と比べる")
+    r2.add_argument("--pattern", default="palette", help="palette (パレットの全色) | bars75 | bars100 | ramp | multiburst | smooth (パレットの最も近い色にする)")
+    r2.add_argument("--image", help="入力画像のパス (パレットの最も近い色にする)")
+    r2.add_argument("--timing", default="240p", choices=sorted(TIMINGS))
+    r2.add_argument("--width", type=int, default=256, help="画像の横画素数 (Ref-2 は 256 画素)")
+    r2.add_argument("--yc", default="comb", choices=["notch", "comb"])
+    r2.add_argument("--spice", type=int, metavar="LINE", help="ライン LINE の近くの短区間を ngspice (回路全体) と比べる")
+    r2.add_argument("--samples", type=int, default=1900, help="ngspice と比べるサンプル数")
+    r2.add_argument("--pre", type=int, default=40, help="ラインの先頭より前から始めるサンプル数")
+    r2.add_argument("--skip", type=int, default=20, help="最初に比べないサンプル数")
+    r2.add_argument("--div", type=int, default=64, help="ngspice の最大刻み = T / div")
+    r2.add_argument("--calibrate", action="store_true", help="利得の調整値 (trim) を求めて表示する")
+    r2.add_argument("--scale", type=int, default=2)
+    r2.add_argument("--out", default="out/ref2")
+    r2.set_defaults(func=cmd_ref2)
 
     rc = sub.add_parser("receive", help="信号源 → 伝送路 → 受像機 (同期・クランプ・色) を流し、表示を画像に出す")
     rc.add_argument("--source", default="l0", choices=["l0", "ref1"])

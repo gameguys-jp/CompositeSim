@@ -66,6 +66,22 @@ def test_subsample_edges_are_exact(block):
     assert _rel(y, ref) < 1e-9, name
 
 
+def test_two_subsample_edges_are_exact(block):
+    """1 つの区間にエッジが 2 つ (0.2T で mid、0.7T で u) ある入力: 連続時間の厳密解と一致する。"""
+    name, ss, ms, dm = block
+    m, n = len(ss.input_names), 200
+    u = _inputs(m, n, seed=3)
+    mid = _inputs(m, n, seed=4)
+    tau = np.zeros((m, n))
+    tau2 = np.zeros((m, n))
+    tau[:, 1:], tau2[:, 1:] = 0.2, 0.7
+    y, _ = dm.simulate(u, tau=tau, u_prev=u[:, 0], tau2=tau2, mid=mid)
+    tb = np.arange(n) * T
+    tp = np.r_[0.0, np.stack([tb[1:] + 0.2 * T, tb[1:] + 0.7 * T], axis=1).ravel()]
+    vp = np.concatenate([u[:, :1], np.stack([mid[:, 1:], u[:, 1:]], axis=2).reshape(m, -1)], axis=1)
+    assert _rel(y, ms.eval_pwc(tp, vp, tb)) < 1e-9, name
+
+
 def test_subsample_edge_matches_finer_grid():
     """エッジを含む格子の値は、エッジが格子点に乗る 4 倍細かい格子で計算した値と一致する (別経路の検算)。"""
     ss = compile_circuit(LINEAR_BLOCKS["chroma_bpf"]())

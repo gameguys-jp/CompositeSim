@@ -29,7 +29,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   作業のスレッドに移し、エミュレータのスレッドが止まるのは 1 フレーム 0.77〜0.93 → 0.15〜0.20 ms (`read_rgba`)、0.05 ms (`map_rgba`)。
   Vulkan では wgpu を通さずに、記録しておいたコマンドバッファを毎フレーム送る経路 (`native/runtime/src/vk.rs`) にして、
   1 フレームの CPU の仕事 (プロセス全体) が 1.1〜1.2 → 0.6〜0.65 ms (表示はビット単位で同じ)。
-  次は Phase 7 の残り (Ref-2 / Ref-3 など)。
+  参照回路 Ref-2 (デジタル位相選択型: 6fsc の両エッジで 12 相、2 レベルの切り替え) の Python 側を作り、ngspice・L0・受像機と比べた
+  (PLAN §6.1。本番ランタイムへの移植はまだ)。次は Phase 7 の残り (Ref-2 の移植、Ref-3 など)。
 - 決定事項、根拠、ロードマップ、進捗は `docs/PLAN.md` にある。設計判断を変えたときは `docs/PLAN.md` も更新する。
 
 ## コマンド
@@ -44,6 +45,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   - モード L (`test_ref1_light.py`) は係数を `out/cache` に保存して使い回す。なければ作成に 2 分ほど (非線形の鎖を数フレーム)。
   - 軽い受像機 (`test_receiver_light.py`) は 10 秒ほど。縮約の単体 (`test_reduce.py`) は数秒。本番のランタイムのテスト (`test_native_rt.py`) は 1 分ほど (cargo がなく DLL もなければスキップ。CUDA 版との比較は CUDA がなければスキップ)。
     リンクの試験は `native/tv` を初回に cargo でビルドする (数分)。gcc がなければ C の例とリンクの試験はスキップ。
+  - Ref-2 (`test_ref2.py`) は出力段の表と 1 フレームを `out/cache` に保存して使い回す (なければ 1 分ほど)。
   - ランタイムのテスト (`test_runtime.py`) は 15 秒ほど。受像機のテストは Rust の遅いパスを使う (cargo がなく DLL もなければスキップ)。
     Ref-1 のテストは表の参照の 1 フィールドを `out/cache` に保存して使い回す。
 - 1 件だけ: `python -m pytest -q "tests/test_roundtrip.py::test_bar_vectors"`
@@ -64,6 +66,9 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   - 1 フレームを生成し、同じ理想受像機 (直流再生 + AGC) で L0 と比べる (バー、バースト、遅延、PSNR)。画像と波形を `--out` (既定 `out/ref1`) に出す。
   - `--spice LINE`: ライン LINE の近くの短区間を回路全体の ngspice (最大刻み T/64) と比べる (1 ラインで 1.5 分ほど)。
   - `--calibrate`: 加算器の利得の調整値 (trim) を求める。
+- Ref-2 (デジタル位相選択型): `python -m compositesim ref2 [--pattern palette|bars75|…] [--spice LINE] [--calibrate]`
+  - パレットの全色の図 (既定) か、画像をパレットの最も近い色にしたものを 1 フレーム生成し、理想受像機で L0 (理想の色) と比べる。
+    `--spice LINE` で回路全体の ngspice と比べる。出力は `--out` (既定 `out/ref2`)。
 - 受像機: `python -m compositesim receive [--source l0|ref1] [--yc trap|comb] [--ch KEY=VALUE ...] [--rx KEY=VALUE ...]`
   - 信号源 → 伝送路 (`ChannelConfig`) → 受像機 (`ReceiverConfig`) を数フレーム流し、フィールドごとの同期・色の状態を表示する。
   - 表示を `field_NNN.png` (480i は `frame.png` も) として `--out` (既定 `out/receive`) に出す。
@@ -155,6 +160,18 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   - 表のキャッシュ (`out/cache`) のキーには、回路・格子・キャリア・表を作るコードの中身を含める。
 - 回路全体と ngspice を比べるときは、最大刻み T/64 にする (T/16 では ngspice の誤差が 3.5e-4 出る)。
   オペアンプを含む回路では ngspice 自身に 1e-4 V 程度の誤差がある (線形部は `eval_pwl` の厳密解で確かめる)。
+
+## Ref-2 の規約 (`digital_ps.py`、`ref2.py`、`ref2_sim.py`。PLAN §6.1)
+
+- デジタル部は 6fsc の両エッジ (半クロック h、12fsc) で動く。h の値は時刻 (2h/3)T + t_pd に出る。色相 i の方形波は (h + i) mod 12 < 6 で高
+  (バーストは色相 6)。画素はパレットの番号 (輝度 × 16 + 色相)、DAC のコードの補数 nd0〜 を出す (反転加算器で戻す)。
+- 半クロックは 2 サンプルに 3 つなので、1 つの区間にエッジが 2 つ入ることがある: `LogicSignals.tau2`・`mid`
+  (前の値 → mid (位置 tau) → values (位置 tau2))。線形は `DiscreteModal.simulate(…, tau2=, mid=)`、DK (M = 1) は
+  `DiscreteDK.second_edge_ext` の `ExtDrive` を `simulate` / `simulate_table` の `ext` に足す。ngspice のデッキも 2 つ目のエッジを入れる。
+  t_pd/T が 1/3 の倍数だと止める (エッジが格子点に乗る)。
+- 回路全体が 1 つの DK のブロック (出力段のトランジスタだけが非線形、解の表 R3)。利得の調整は trim 1 つ (白 714 mV)。
+  同期の深さは DAC のコードの比で決まる。
+- 理想の色 (`palette_yuv`) は方形波の直流と基本波。バーストは 38.2 IRE p-p (40 ではない)。
 
 ## 受像機・伝送路の規約 (`receiver/`、`channel.py`、`scenario.py`)
 

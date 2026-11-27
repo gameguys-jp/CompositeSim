@@ -53,12 +53,17 @@ class DigitalConfig:
 
 @dataclass
 class LogicSignals:
-    """ロジック出力の波形 (格子上の ZOH + 区間内のエッジ位置)。"""
+    """ロジック出力の波形 (格子上の ZOH + 区間内のエッジ位置)。
+
+    区間内のエッジは 2 つまで: tau2 > 0 の区間では、前の値 → mid (位置 tau) → values (位置 tau2) と変わる。
+    """
 
     names: list[str]
     values: np.ndarray  # (m, n) 0 / 1。区間 [nT, (n+1)T) の (エッジの後の) 値
     tau: np.ndarray  # (m, n) 区間内のエッジの位置 (0 ならエッジなし)
     n0: int  # 最初のサンプルの絶対番号
+    tau2: np.ndarray | None = None  # (m, n) 区間内の 2 つ目のエッジの位置 (0 ならなし)。None なら 2 つ目はない
+    mid: np.ndarray | None = None  # (m, n) 2 つのエッジの間の値 (tau2 > 0 のところだけ意味がある)
 
     def index(self, name: str) -> int:
         return self.names.index(name)

@@ -421,10 +421,12 @@ class DiscreteModal:
             g[s : s + k] = np.einsum("nij,njo->in", P2, G1)
         return g
 
-    def input_drive(self, u: np.ndarray, tau: np.ndarray | None = None, u_prev: np.ndarray | None = None) -> np.ndarray:
+    def input_drive(self, u: np.ndarray, tau: np.ndarray | None = None, u_prev: np.ndarray | None = None,
+                    tau2: np.ndarray | None = None, mid: np.ndarray | None = None) -> np.ndarray:  # fmt: skip
         """各サンプルの状態への駆動 v_k (z_{k+1} = Φ z_k + v_k)。形 (d, N)。
 
         tau[j, k] > 0 のとき、入力 j は区間 [t_k, t_k + τT) で u[j, k−1]、残りで u[j, k] をとる。
+        さらに tau2[j, k] > 0 なら、[t_k + τT, t_k + τ2 T) で mid[j, k]、残りで u[j, k] (区間内のエッジ 2 つ)。
         """
         u = np.atleast_2d(np.asarray(u, dtype=float))
         v = self.Gam @ u
@@ -436,17 +438,38 @@ class DiscreteModal:
                 k = np.nonzero(tau[j] > 0)[0]
                 if len(k):
                     v[:, k] += self.edge_weight(tau[j, k], j) * (prev[j, k] - u[j, k])[None, :]
+            if tau2 is not None:
+                v += self.second_edge_drive(u, tau, tau2, mid)
         return v
 
-    def simulate(self, u: np.ndarray, tau: np.ndarray | None = None, z0: np.ndarray | None = None, u_prev: np.ndarray | None = None) -> tuple[np.ndarray, np.ndarray]:
+    def second_edge_drive(self, u: np.ndarray, tau: np.ndarray, tau2: np.ndarray, mid: np.ndarray) -> np.ndarray:
+        """区間内の 2 つ目のエッジの分の駆動 (d, N)。
+
+        区間 k で入力 j が prev → mid (位置 τ) → u (位置 τ2) と変わるとき、駆動は g(τ)(prev − mid) + g(τ2)(mid − u)
+        (+ Γ u)。1 つのエッジ (prev → u、位置 τ) として計算した分との差 (g(τ2) − g(τ))(mid − u) を返す。
+        """
+        u, tau, tau2, mid = (np.atleast_2d(np.asarray(a, dtype=float)) for a in (u, tau, tau2, mid))
+        v = np.zeros((self.n_modes, u.shape[1]), complex)
+        for j in range(u.shape[0]):
+            k = np.nonzero(tau2[j] > 0)[0]
+            if len(k):
+                if np.any(tau2[j, k] <= tau[j, k]):
+                    raise ValueError("tau2 は tau より後にしてください")
+                dg = self.edge_weight(tau2[j, k], j) - self.edge_weight(tau[j, k], j)
+                v[:, k] += dg * (mid[j, k] - u[j, k])[None, :]
+        return v
+
+    def simulate(self, u: np.ndarray, tau: np.ndarray | None = None, z0: np.ndarray | None = None, u_prev: np.ndarray | None = None,
+                 tau2: np.ndarray | None = None, mid: np.ndarray | None = None) -> tuple[np.ndarray, np.ndarray]:  # fmt: skip
         """逐次の参照シミュレーション (float64)。返り値は (y (p, N), 終端の状態)。
 
         z0 の既定は u_prev (既定は u_dc) での定常状態。上三角ブロックは下の行から後退代入で解く。
+        tau2、mid は区間内の 2 つ目のエッジ (`input_drive`)。格子点の値 (D 項) は区間の最初の値 (エッジの前) のまま。
         """
         u = np.atleast_2d(np.asarray(u, dtype=float))
         up = self.u_dc if u_prev is None else np.asarray(u_prev, dtype=float)
         z0 = self.initial_state(up) if z0 is None else np.asarray(z0, dtype=complex)
-        v = self.input_drive(u, tau, up)
+        v = self.input_drive(u, tau, up, tau2, mid)
         w = advance(self.Phi, self.blocks, v, z0)
         z = np.concatenate([z0[:, None], w[:, :-1]], axis=1)
         z_end = w[:, -1].copy()
