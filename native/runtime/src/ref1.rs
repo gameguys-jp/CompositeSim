@@ -631,10 +631,13 @@ pub(crate) fn out_kernels(k: &Consts, bd: &Bundle, pre: &str, inp: OutIn, nb: &L
     let fz = rf.as_ref().map(|r| (r, nb.c));
     let mut src_out: [String; 4] = Default::default();
     let env = |nm: &str, d: u32| std::env::var(nm).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
-    // 区間 28 で、n を融合するなら W 32・B 8、しないなら W 16・B 8 が最も速い (RTX 3090 Ti、2 回で 139 µs・177 µs)。
+    // 区間 28 で、n を融合するなら W 32・B 2、しないなら W 16・B 8 (PLAN §9)。
+    // - RTX 3090 Ti: 融合は B 8 と B 2 がほぼ同じ (Ref-2 90 → 94 µs、モード C 167 → 150 µs)。融合しない (モード A) は B 2 で遅い
+    //   (200 → 255 µs)。
+    // - Adreno (Snapdragon G3x Gen 2): Ref-2 の F 群が B 8 → 2 で 1 GHz 換算 1.92 → 1.17 ms。モード C (1 GHz) は変わらない。
     // 共有メモリは (融合なら 36 B、しないなら 52 B) × W × (B | 1)
     let out_wg = env("CSRT_OUT_WG", if fz.is_some() { 32 } else { 16 });
-    let out_blk = env("CSRT_OUT_B", 8);
+    let out_blk = env("CSRT_OUT_B", if fz.is_some() { 2 } else { 8 });
     let slot_b = if fz.is_some() { 36 } else { 52 };
     if out_wg == 0 || out_blk == 0 || slot_b * out_wg * (out_blk | 1) > OUT_SHARED_MAX {
         return Err(format!("{pre}: 出力段のワークグループのメモリが 16 KB を超えます (CSRT_OUT_WG・CSRT_OUT_B)"));

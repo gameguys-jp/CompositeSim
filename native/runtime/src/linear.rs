@@ -1301,7 +1301,10 @@ fn rec_k_src(lb: &LinearBlock, rc: &RecCoef, row0: u32, c_base: u32, off: bool, 
     // 1 行の語数 (bits は 1 語)
     let nw = if lb.bits { 1 } else { lb.n_sig as usize };
     let pad = |x: usize| if x % 2 == 0 { x + 1 } else { x };
-    // U: L の約数で、入出力の段のメモリが 12 KB に入る最大
+    // U (内側のループの行数): L の約数で 4 以下 (調整用に CSRT_REC_U)、入出力の段のメモリが 12 KB に入る最大。
+    // Adreno (Snapdragon G3x Gen 2) では U を L (28・20) にすると遅い (段のメモリで同時に載るワークグループが減り、
+    // 段のない rec_k も内側のループが長いと遅い)。U ≤ 4 で Ref-2 の漸化式の計が 1 GHz 換算 2.14 → 1.61 ms、
+    // RTX 3090 Ti はほぼ同じ (PLAN §9)
     // 段を通すか (調整用に CSRT_REC_STAGE = 0: なし、1: 出力、2: 入力、3: 両方)
     let st: u32 = std::env::var("CSRT_REC_STAGE").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
     let (stage_out, stage_in) = (st & 1 != 0 && write_y, st & 2 != 0);
@@ -1318,7 +1321,8 @@ fn rec_k_src(lb: &LinearBlock, rc: &RecCoef, row0: u32, c_base: u32, off: bool, 
         && (l * nw).is_multiple_of(4)
         && std::env::var("CSRT_REC_VEC").map(|v| v != "0").unwrap_or(true);
     let need = |u: usize| 64 * (if stage_in { pad(u * nw) } else { 0 } + if stage_out { pad(u * p) } else { 0 }) * 4;
-    let u = (1..=l)
+    let umax: usize = std::env::var("CSRT_REC_U").ok().and_then(|v| v.parse().ok()).unwrap_or(4);
+    let u = (1..=l.min(umax.max(1)))
         .rev()
         .filter(|&u| l.is_multiple_of(u) && (!vin || u.is_multiple_of(gv)))
         .find(|&u| need(u) <= 12 * 1024)

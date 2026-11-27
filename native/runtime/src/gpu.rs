@@ -613,6 +613,11 @@ impl Pipelines {
         if let Some(p) = self.map.get(src) {
             return Ok(p.clone());
         }
+        // 調整用: 環境変数 CSRT_DUMP_WGSL = ディレクトリ なら、作るシェーダを {ラベル}.wgsl として書き出す
+        if let Ok(dir) = std::env::var("CSRT_DUMP_WGSL") {
+            let nm: String = label.chars().map(|c| if c.is_ascii_alphanumeric() || c == '.' { c } else { '_' }).collect();
+            let _ = std::fs::write(std::path::Path::new(&dir).join(format!("{nm}_{}.wgsl", self.map.len())), src);
+        }
         let p = gpu.pipeline(label, src)?;
         self.map.insert(src.to_string(), p.clone());
         Ok(p)

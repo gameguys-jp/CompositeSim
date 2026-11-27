@@ -33,6 +33,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   (PLAN §6.1)。Ref-2 を本番のランタイムに移した (生成側の GPU 0.18 ms、Ref2Model と 4.5e-6 V。PLAN §6.1・§9)。
   実機 (Snapdragon G3x Gen 2、AYANEO Pocket S) で測った: Ref-2 とモード L は 59.94 Hz に間に合う (1 GHz に換算した GPU の計
   6.3・4.0 ms)、モード C は間に合わない (16.5 ms)。携帯機の調速器は GPU が空く時間があるとクロックを上げない (PLAN §9)。
+  パイプラインで次のフレームの G1 を前のフレームの後半より先に送り (調速器がクロックを上げる)、Adreno 向けにカーネルの形を
+  調整して (共有メモリを減らす) Ref-2 5.15 ms、モード L 2.87 ms (1 GHz 換算)。
   次は Phase 7 の残り (Ref-3 など)。
 - 決定事項、根拠、ロードマップ、進捗は `docs/PLAN.md` にある。設計判断を変えたときは `docs/PLAN.md` も更新する。
 
@@ -97,6 +99,9 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   実行は `emu_demo BUNDLE FRAMES OUT.ppm [EMU_MS]` (DLL を PATH に置く)。BUNDLE は Ref-1 の鎖 (`runtime --native` の `--out`/bundle でよい)。
   EMU_MS (例 8) でエミュレータの 1 フレームの仕事の代わりに回り続け、1 フレームで CPU が止まる時間を測る。
 - 実機 (Android) での計測 (`native/runtime/examples/bench.rs`。PLAN §9):
+  - Adreno では共有メモリを多く使うカーネルが遅い (表を共有メモリに写さない、まとめて読み書きする行を少なく)。カーネルの形を
+    変えたら実機でも比べる。調速器が設定ごとに違うクロックを選ぶので、比べるのは同じクロックの計測どうし。
+  - 環境変数 `CSRT_DUMP_WGSL=ディレクトリ` で、作ったシェーダを書き出す。
   - ビルド: `native/runtime` で `cargo ndk -t arm64-v8a -P 33 build --release --example bench` (`ANDROID_NDK_HOME` に NDK
     (`%LOCALAPPDATA%\Android\Sdk\ndk\28.2.13676358`)。`aarch64-linux-android` のターゲットと cargo-ndk は入れてある)。
     adb は `%LOCALAPPDATA%\Android\Sdk\platform-tools\adb.exe`。
@@ -315,6 +320,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
     チャンクの中はゼロ状態から回す。チャンクの先頭の状態による分は w · Pc (float64 で作った表) で足す (大きな状態から float32 で回さない)。
     入力の行がチャンクの先頭で 16 B にそろうと (履歴 × 語数と L × 語数が 4 の倍数) rec_k は入力を vec4 で読む。そのため縮めた b は
     チャンク 56 (`export.NATIVE_CHUNK_B`)、受像機の r1・rd はチャンク 20 (`NATIVE_CHUNK_RX`) で履歴を 8 行にそろえる (`_pad_hist`)。
+  - 漸化式のカーネルの内側のループは U ≤ 4 行 (`CSRT_REC_U`。Adreno で U = L は遅い。PLAN §9)。
   - 入力の語数が出力の数の半分以下 (受像機の r1) なら、出力を 1 回だけ書く (rec_k → scan_fix → rec_out。rec_k は終端の値だけ、
     rec_out が漸化式を回し直して w · Pc を足して書く。足す順は rec_free と同じでビット単位で同じ。調整用に `CSRT_REC_SINGLE`)。
   - rec_free は倍率をかけてリングの面に書ける (`RingOut`、`program_ring`。受像機の rd → 表示のリング B2)。
@@ -344,7 +350,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   - 表を引くカーネル (変調器・出力段の F 群) の時間は絵柄で変わる (雑音が最悪)。速さは最悪の絵柄でも見る (PLAN §9)。
 - 出力段の F 群 (`ref1.out`、1 スレッド = 1 区間) は、ワークグループの区間の次の B 行の入出力をワークグループのメモリにまとめて
   読み書きする (スレッドごとに離れた行を読むと遅い)。本番の区間は 28 (`export.NATIVE_OUT_SEG`)、W は n を融合するとき 32・
-  しないとき 16、B 8 (`CSRT_OUT_WG`・`CSRT_OUT_B`)。ワークグループのメモリは 16 KB 以内 (wgpu の既定の下限)。
+  しないとき 16、B は融合するとき 2・しないとき 8 (`CSRT_OUT_WG`・`CSRT_OUT_B`。融合の B 2 は Adreno で 4 割速く、PC はほぼ同じ。PLAN §9)。
+  ワークグループのメモリは 16 KB 以内 (wgpu の既定の下限)。
 - 本番の F 群のウォームアップは 4 行 (`export.NATIVE_OUT_WARM`。CUDA 版の 8 行によらない)。誤差は 1 行で 1/300 以下に縮み、
   `test_out_warmup_converges` が全区間の先頭を float64 で流して押さえる。出力段の回路や表を変えたらこの試験で確かめる。
 - 線形ブロック n の直達項は、書き出しで F 群の DvN0・DyN1 に畳み込む (n の出力は C x だけ)。n が漸化式のブロックで、チャンクが

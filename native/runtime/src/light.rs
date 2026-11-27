@@ -225,21 +225,12 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
 
 /// 出力: y[i] = W0[i] + Σ_{t_p ∈ [sL − LF + 1, i]} HT[φ_p, i − t_p] · δv_p + w[s] · Pc[j] (s = i / L、j = i mod L)。
 /// ワークグループ (L の倍数のサンプル) の窓の画素を 1 回だけ読んで δv にする (ワークグループのメモリ)。
-/// 応答の表 HT も入れば (16 KB 以内) ワークグループのメモリに読む (表の読み出しが律速)。off: Y の先頭の位置 (語)。
+/// 応答の表 HT はバッファから直接読む (ワークグループのメモリに写すと、Adreno で 2.7 倍遅かった。RTX 3090 Ti でも 1 割遅い。
+/// PLAN §9)。off: Y の先頭の位置 (語)。
 fn out_src(k: &LConsts, px: &Pixels, off: u32) -> String {
     let (lf, le, dot, wg) = (k.lf, k.le, k.dot, k.wg);
     let bb = px.dac_bits;
     let np = (lf + wg - 1) / dot + 2;
-    let shared = 16 * (4 * le + np) + 64 <= 16384;
-    let (hs_decl, hs_load, ht) = if shared {
-        (
-            format!("var<workgroup> HS: array<vec4<f32>, {}>;", 4 * le),
-            format!("  for (var e = li; e < {}u; e = e + {wg}u) {{ HS[e] = HTV[e]; }}\n", 4 * le),
-            "HS",
-        )
-    } else {
-        (String::new(), String::new(), "HTV")
-    };
     format!(
         r#"@group(0) @binding(0) var<storage, read> RAW: array<u32>;
 @group(0) @binding(1) var<storage, read> PAL: array<u32>;
@@ -254,7 +245,6 @@ fn out_src(k: &LConsts, px: &Pixels, off: u32) -> String {
 // 窓の画素: δv と表の起点 φ·LE − t_p (サンプル i の項は HT[i + 起点])
 struct Px {{ d: vec3<f32>, base: i32 }}
 var<workgroup> DV: array<Px, {np}>;
-{hs_decl}
 // 行の部分 (2 つまで): 最初の画素の t_p、数、DV の位置
 var<workgroup> PT: array<i32, 2>;
 var<workgroup> PN: array<i32, 2>;
@@ -270,7 +260,7 @@ fn dv(p: u32) -> vec4<f32> {{
 @compute @workgroup_size({wg})
 fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) li: u32) {{
   let i0 = i32(wid.x * {wg}u);
-{hs_load}  if (li == 0u) {{
+  if (li == 0u) {{
     let lo = i0 - {lf}i + 1;
     let hi = i0 + {wg}i - 1;
     var r = row0(lo);
@@ -321,12 +311,12 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) 
   for (; m + 1 <= mb; m = m + 2) {{
     let d0 = DV[u32(m)];
     let d1 = DV[u32(m + 1)];
-    acc = acc + dot({ht}[u32(i + d0.base)].xyz, d0.d);
-    acc2 = acc2 + dot({ht}[u32(i + d1.base)].xyz, d1.d);
+    acc = acc + dot(HTV[u32(i + d0.base)].xyz, d0.d);
+    acc2 = acc2 + dot(HTV[u32(i + d1.base)].xyz, d1.d);
   }}
   if (m <= mb) {{
     let d0 = DV[u32(m)];
-    acc = acc + dot({ht}[u32(i + d0.base)].xyz, d0.d);
+    acc = acc + dot(HTV[u32(i + d0.base)].xyz, d0.d);
   }}
   acc = acc + acc2;
   // 自由応答 (チャンクの先頭の状態 w[s])
