@@ -273,6 +273,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   - 書き込み (`Gpu::write`) はステージングの区画に写してコピー (区画とコピーの並びが前と同じなら、コピーのコマンドバッファも使い回す)。
     読み戻し用のバッファ (`Gpu::readback`) は作ったときから map したまま。`Gpu::map_wait_sub`・`Gpu::unmap` を使う (直接 `unmap` しない)。
   - バッファは作るときに 0 を書く (wgpu の遅延の 0 初期化が効かない)。wgpu で送るとき (`Gpu::read`) は `Direct::quiesce` のロックを持つ。
+  - 束縛はバッファと読むだけのテクスチャ (SAMPLED_IMAGE)。テクスチャは `Gpu::table_tex` が作るときに wgpu の起動 1 回で
+    SHADER_READ_ONLY_OPTIMAL にし、記述子はその配置で読む (後から書くテクスチャは作らない。バリアに入れていない)。
   - 同期: 記録の先頭と最後に全体のバリア。中は、前のバリアの後に書いたバッファを読む・書く、または読んだバッファを書く操作の前だけ。
     書き込みのコピーは、同じ送信の中で前のコピーと書く範囲が重なるときだけ間にバリア。変えたら検証レイヤーの同期の検証で確かめる。
 - 雑音は WGSL の Philox4x32-10 で、Triton の `tl.randn` と同じ列 (CUDA 版と一致する。シードは [0, 2^31))。
@@ -352,6 +354,10 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   読み書きする (スレッドごとに離れた行を読むと遅い)。本番の区間は 28 (`export.NATIVE_OUT_SEG`)、W は n を融合するとき 32・
   しないとき 16、B は融合するとき 2・しないとき 8 (`CSRT_OUT_WG`・`CSRT_OUT_B`。融合の B 2 は Adreno で 4 割速く、PC はほぼ同じ。PLAN §9)。
   ワークグループのメモリは 16 KB 以内 (wgpu の既定の下限)。
+- 出力段の F 群の表は、`Gpu::tex_tables` (Qualcomm のアダプタで既定、`CSRT_TEX=0/1`) ならテクスチャ (rgba32float、幅 n1・
+  高さ n0) から `textureLoad` で読む (Adreno ではバッファの読み出しが L1 に乗らず、テクスチャが 1.9 倍速い。3090 Ti では遅い。
+  PLAN §9)。束縛はバッファ (TAB を抜く) の後ろ (`Program::dispatch_tex`)。表を引く式 (`tab_lookup`) はバッファと足す順を
+  同じにする (`test_tex_tables_match_buffer` がビット単位で比べる)。情報の `tex`。
 - 本番の F 群のウォームアップは 4 行 (`export.NATIVE_OUT_WARM`。CUDA 版の 8 行によらない)。誤差は 1 行で 1/300 以下に縮み、
   `test_out_warmup_converges` が全区間の先頭を float64 で流して押さえる。出力段の回路や表を変えたらこの試験で確かめる。
 - 線形ブロック n の直達項は、書き出しで F 群の DvN0・DyN1 に畳み込む (n の出力は C x だけ)。n が漸化式のブロックで、チャンクが

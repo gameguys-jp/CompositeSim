@@ -22,7 +22,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use ash::vk;
 use wgpu::naga;
 
-use crate::gpu::{Op, Res};
+use crate::gpu::{Op, Res, Tex};
 
 type HalVk = wgpu::hal::api::Vulkan;
 
@@ -134,6 +134,7 @@ pub struct Baked {
     desc_pool: vk::DescriptorPool,
     steps: Vec<Step>,
     _keep: Vec<wgpu::Buffer>,
+    _keep_tex: Vec<Tex>,
     /// これを最後に送った送信 (壊す前に待つ)
     last: AtomicU64,
 }
@@ -447,7 +448,16 @@ impl Direct {
                     (vk::DescriptorType::STORAGE_BUFFER, access.contains(naga::StorageAccess::STORE))
                 }
                 naga::AddressSpace::Uniform => (vk::DescriptorType::UNIFORM_BUFFER, false),
-                _ => return Err(format!("シェーダ {label}: バッファ以外の束縛")),
+                // 読むだけのテクスチャ (`textureLoad`、標本器なし)
+                naga::AddressSpace::Handle
+                    if matches!(
+                        module.types[var.ty].inner,
+                        naga::TypeInner::Image { class: naga::ImageClass::Sampled { multi: false, .. }, arrayed: false, .. }
+                    ) =>
+                {
+                    (vk::DescriptorType::SAMPLED_IMAGE, false)
+                }
+                _ => return Err(format!("シェーダ {label}: バッファと読むだけのテクスチャ以外の束縛")),
             };
             binds.push((rb.binding, ty, w));
         }
@@ -500,15 +510,16 @@ impl Direct {
     pub fn bake(&self, ops: &[Op]) -> Res<Baked> {
         let dev = &self.sh.dev;
         let mut keep: Vec<wgpu::Buffer> = Vec::new();
-        let (mut n_sets, mut n_st, mut n_un) = (0u32, 0u32, 0u32);
+        let mut keep_tex: Vec<Tex> = Vec::new();
+        let (mut n_sets, mut n_st, mut n_un, mut n_img) = (0u32, 0u32, 0u32, 0u32);
         for op in ops {
             if let Op::Dispatch { pipe, .. } = op {
                 n_sets += 1;
                 for &(_, ty, _) in &pipe.vk()?.binds {
-                    if ty == vk::DescriptorType::UNIFORM_BUFFER {
-                        n_un += 1
-                    } else {
-                        n_st += 1
+                    match ty {
+                        vk::DescriptorType::UNIFORM_BUFFER => n_un += 1,
+                        vk::DescriptorType::SAMPLED_IMAGE => n_img += 1,
+                        _ => n_st += 1,
                     }
                 }
             }
@@ -519,6 +530,9 @@ impl Direct {
         }
         if n_un > 0 {
             sizes.push(vk::DescriptorPoolSize { ty: vk::DescriptorType::UNIFORM_BUFFER, descriptor_count: n_un });
+        }
+        if n_img > 0 {
+            sizes.push(vk::DescriptorPoolSize { ty: vk::DescriptorType::SAMPLED_IMAGE, descriptor_count: n_img });
         }
         if sizes.is_empty() {
             sizes.push(vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_BUFFER, descriptor_count: 1 });
@@ -538,7 +552,7 @@ impl Direct {
         };
         // ここから先のエラーは Baked の Drop で片付ける
         let mut baked =
-            Baked { sh: self.sh.clone(), cmd_pool, cb: vk::CommandBuffer::null(), desc_pool, steps: Vec::new(), _keep: Vec::new(), last: AtomicU64::new(0) };
+            Baked { sh: self.sh.clone(), cmd_pool, cb: vk::CommandBuffer::null(), desc_pool, steps: Vec::new(), _keep: Vec::new(), _keep_tex: Vec::new(), last: AtomicU64::new(0) };
         let layouts: Vec<vk::DescriptorSetLayout> =
             ops.iter().filter_map(|op| if let Op::Dispatch { pipe, .. } = op { pipe.vk().ok().map(|p| p.dsl) } else { None }).collect();
         let sets = if layouts.is_empty() {
@@ -548,20 +562,41 @@ impl Direct {
                 .map_err(vkerr("allocate_descriptor_sets"))?
         };
         let mut infos: Vec<vk::DescriptorBufferInfo> = Vec::new();
-        let mut targets: Vec<(vk::DescriptorSet, u32, vk::DescriptorType)> = Vec::new();
+        let mut img_infos: Vec<vk::DescriptorImageInfo> = Vec::new();
+        // (記述子セット, 番号, 種類, infos か img_infos の位置)
+        let mut targets: Vec<(vk::DescriptorSet, u32, vk::DescriptorType, usize)> = Vec::new();
         let mut si = 0;
         for op in ops {
             match op {
-                Op::Dispatch { label, pipe, buffers, groups, .. } => {
+                Op::Dispatch { label, pipe, buffers, textures, groups, .. } => {
                     let p = pipe.vk()?.clone();
                     let set = sets[si];
                     si += 1;
                     let (mut reads, mut writes) = (Vec::new(), Vec::new());
                     for (i, &(b, ty, w)) in p.binds.iter().enumerate() {
+                        if ty == vk::DescriptorType::SAMPLED_IMAGE {
+                            // テクスチャはバッファの後ろの番号。読むだけで、作ったときから書かないのでバリアは要らない
+                            // (配置は `Gpu::table_tex` が wgpu で SHADER_READ_ONLY_OPTIMAL にしてある)
+                            let t = (b as usize)
+                                .checked_sub(buffers.len())
+                                .and_then(|j| textures.get(j))
+                                .ok_or_else(|| format!("{label}: 束縛 {b} のテクスチャがありません"))?;
+                            let view = unsafe { t.view.as_hal::<HalVk>() }
+                                .map(|h| unsafe { h.raw_handle() })
+                                .ok_or("Vulkan のテクスチャではありません")?;
+                            targets.push((set, i as u32, ty, img_infos.len()));
+                            img_infos.push(vk::DescriptorImageInfo {
+                                sampler: vk::Sampler::null(),
+                                image_view: view,
+                                image_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                            });
+                            keep_tex.push(t.clone());
+                            continue;
+                        }
                         let buf = buffers.get(b as usize).ok_or_else(|| format!("{label}: 束縛 {b} のバッファがありません"))?;
                         let raw = raw_buffer(buf)?;
+                        targets.push((set, i as u32, ty, infos.len()));
                         infos.push(vk::DescriptorBufferInfo { buffer: raw, offset: 0, range: buf.size() });
-                        targets.push((set, i as u32, ty));
                         reads.push(raw);
                         if w {
                             writes.push(raw);
@@ -583,19 +618,20 @@ impl Direct {
         }
         let writes: Vec<vk::WriteDescriptorSet> = targets
             .iter()
-            .zip(&infos)
-            .map(|(&(set, b, ty), info)| {
-                vk::WriteDescriptorSet::default()
-                    .dst_set(set)
-                    .dst_binding(b)
-                    .descriptor_type(ty)
-                    .buffer_info(std::slice::from_ref(info))
+            .map(|&(set, b, ty, j)| {
+                let w = vk::WriteDescriptorSet::default().dst_set(set).dst_binding(b).descriptor_type(ty);
+                if ty == vk::DescriptorType::SAMPLED_IMAGE {
+                    w.image_info(std::slice::from_ref(&img_infos[j]))
+                } else {
+                    w.buffer_info(std::slice::from_ref(&infos[j]))
+                }
             })
             .collect();
         if !writes.is_empty() {
             unsafe { dev.update_descriptor_sets(&writes, &[]) };
         }
         baked._keep = keep;
+        baked._keep_tex = keep_tex;
         baked.cb = unsafe {
             dev.allocate_command_buffers(
                 &vk::CommandBufferAllocateInfo::default().command_pool(cmd_pool).level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(1),

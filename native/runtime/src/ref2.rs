@@ -15,9 +15,9 @@
 use std::fmt::Write as _;
 
 use crate::bundle::Bundle;
-use crate::gpu::{Gpu, Pipelines, Program, Res};
+use crate::gpu::{Gpu, Pipelines, Program, Res, Tex};
 use crate::linear::{copy_within, LinearBlock};
-use crate::ref1::{out_kernels, out_nout, qconst_src, Consts, OutIn, Pixels, PIX_CODE16, PIX_INDEX8};
+use crate::ref1::{out_kernels, out_nout, out_table, qconst_src, Consts, OutIn, Pixels, PIX_CODE16, PIX_INDEX8};
 
 pub struct Ref2 {
     pub n: u32,
@@ -35,7 +35,8 @@ pub struct Ref2 {
     qc: wgpu::Buffer,
     qh: wgpu::Buffer,
     qt: wgpu::Buffer,
-    tab: wgpu::Buffer,
+    tab: Option<wgpu::Buffer>,
+    tab_tex: Option<Tex>,
     nl: wgpu::Buffer,
     gz: wgpu::Buffer,
     gn: wgpu::Buffer,
@@ -92,7 +93,8 @@ impl Ref2 {
         gpu.write(&ya, 0, &f("ya_hist")?);
         let src_bits = bits_src(bd, &k)?;
         let fp = FramePhase { buf: gpu.storage("frame_phase", 16), inc: (3 * k.n / 2) % 12, k: 0 };
-        let (src_out, out_wg, fused) = out_kernels(&k, bd, "ref2", OutIn::Ya { p }, &nb)?;
+        let (src_out, out_wg, fused) = out_kernels(&k, bd, "ref2", OutIn::Ya { p }, &nb, gpu.tex_tables)?;
+        let (tab, tab_tex) = out_table(gpu, &k, &f("tab")?)?;
         Ok(Ref2 {
             n: k.n,
             passes: k.passes,
@@ -105,7 +107,8 @@ impl Ref2 {
             qc: gpu.storage("qc", 16),
             qh: gpu.storage("qh", 12 * k.warm as u64),
             qt: gpu.storage("qt", 12 * k.warm as u64),
-            tab: gpu.upload("tab", &f("tab")?),
+            tab,
+            tab_tex,
             nl: gpu.upload("nl", &f("N0")?),
             gz: gpu.upload("gz", &f("Gz")?),
             gn: gpu.upload("gn", &f("Gn")?),
@@ -161,8 +164,11 @@ impl Ref2 {
                 (true, true) => &self.nb.w,
             };
             let pc = if self.fused { self.nb.pc() } else { &self.qc };
-            prog.dispatch(gpu, "ref2.out", &p, &[&self.ya, q, &self.qh, &self.tab, &self.nl, &self.y, &self.nout, &self.qt, pc, &self.oor],
-                          [nseg.div_ceil(self.out_wg), 1, 1]);
+            let mut bufs = vec![&self.ya, q, &self.qh];
+            bufs.extend(self.tab.iter());
+            bufs.extend([&self.nl, &self.y, &self.nout, &self.qt, pc, &self.oor]);
+            let tex: Vec<&Tex> = self.tab_tex.iter().collect();
+            prog.dispatch_tex(gpu, "ref2.out", &p, &bufs, &tex, [nseg.div_ceil(self.out_wg), 1, 1]);
             let last = it + 1 == k.passes;
             if self.fused {
                 prog.append(self.nb.program_scan(gpu, pipes, &self.nout, last)?);

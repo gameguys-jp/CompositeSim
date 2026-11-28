@@ -1156,3 +1156,46 @@ def test_chain_lookahead_host_source(tmp_path):
     assert b.info()["lines"] == a.info()["lines"]
     a.close()
     b.close()
+
+
+# ---- 出力段の表をテクスチャから読む (Adreno の既定。CSRT_TEX=1 で強制) ----
+
+
+def test_tex_tables_match_buffer(ref1_bundle, ref2_setup, tmp_path, monkeypatch):
+    """出力段の F 群の表をテクスチャから読んでも (CSRT_TEX=1)、バッファから読むのと表示がビット単位で同じ
+    (Ref-1 (n を融合しない、入力 KW・YA・YB) と Ref-2 (融合、入力 YA)。Vulkan を直接使う経路 (記述子のテクスチャ) と wgpu の経路)。"""
+    from compositesim.receiver import ReceiverConfig
+    from compositesim.runtime.export import export_chain
+
+    model1, codes = ref1_bundle[:2]
+    p1 = tmp_path / "ref1"
+    _ref1_chain(model1, codes, p1)
+    model2, pix, sp = ref2_setup[:3]
+    p2 = tmp_path / "ref2"
+    fsc = 1.0 / (8 * model2.T)
+    vt = model2.gen.video_timing(fsc)
+    rcfg = ReceiverConfig.for_timing(vt, width=640, picture=model2.gen.picture_window(fsc), yc="comb")
+    export_chain(p2, 1.0 / model2.T, sp.n, receiver=rcfg, ref1=sp, ref1_codes=pix)
+    cases = {
+        "ref1": (p1, lambda c, f: c.set_pixels(_code16(_moving_box(codes, f), c.pixel_size()[2]))),
+        "ref2": (p2, lambda c, f: c.set_pixels(_moving_box(pix, f).astype(np.uint8))),
+    }
+    for name, (path, put) in cases.items():
+        for vk in ("1", "0"):
+            monkeypatch.setenv("CSRT_VK", vk)
+            out = {}
+            for tex in ("0", "1"):
+                monkeypatch.setenv("CSRT_TEX", tex)
+                c = native_rt.NativeChain(path)
+                got = []
+                for f in range(3):
+                    put(c, f)
+                    c.step()
+                    got.append(c.rgba())
+                got.append(c.yuv())
+                info = c.info()
+                assert info["tex"] == int(tex) and info["late"] == 0, (name, vk, info)
+                out[tex] = got
+                c.close()
+            for i, (x, y) in enumerate(zip(out["0"], out["1"])):
+                assert np.array_equal(x, y), (name, vk, i)

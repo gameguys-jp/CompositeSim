@@ -56,6 +56,16 @@ pub struct Gpu {
     pub timestamps: bool,
     /// シェーダの配列の範囲検査 (true は安全だが遅い。試験用)
     pub checked: bool,
+    /// 表を引くカーネル (出力段の F 群) の表をテクスチャから読む。Adreno ではバッファの読み出しが L1 に乗らず、テクスチャが
+    /// 1.9 倍速い (RTX 3090 Ti では 3 割遅い。PLAN §9)。既定は Qualcomm のアダプタだけ、環境変数 CSRT_TEX = 0 / 1 で変える
+    pub tex_tables: bool,
+}
+
+/// 読むだけの表のテクスチャ (rgba32float、`Gpu::table_tex`)。シェーダはバッファの束縛の後ろの番号で `textureLoad` する。
+#[derive(Clone)]
+pub struct Tex {
+    pub tex: wgpu::Texture,
+    pub view: wgpu::TextureView,
 }
 
 impl Gpu {
@@ -117,7 +127,13 @@ impl Gpu {
         if let Some(d) = &vk {
             timestamps = d.timestamps();
         }
+        let tex_tables = match std::env::var("CSRT_TEX").ok().as_deref() {
+            Some("0") => false,
+            Some("1") => true,
+            _ => ai.vendor == 0x5143 || ai.name.contains("Adreno"),
+        };
         Ok(Arc::new(Gpu {
+            tex_tables,
             info: format!(
                 "{} ({:?}, {:?}{})",
                 ai.name,
@@ -181,6 +197,82 @@ impl Gpu {
             d.mark_dirty();
         }
         b
+    }
+
+    /// 読むだけの表のテクスチャ (rgba32float、幅 width・高さ height のテクセル。data はテクセルの行の順に 4 語ずつ)。
+    /// 作った後に wgpu で 1 回読む起動を送って待つ (書き込みを済ませ、Vulkan では配置を SHADER_READ_ONLY_OPTIMAL にする。
+    /// Vulkan を直接使う経路の記述子はその配置で読む)。
+    pub fn table_tex(&self, label: &str, width: u32, height: u32, data: &[f32]) -> Res<Tex> {
+        if data.len() != 4 * (width * height) as usize || width == 0 || height == 0 {
+            return Err(format!("{label}: テクスチャの大きさが合いません"));
+        }
+        let lim = self.device.limits().max_texture_dimension_2d;
+        if width > lim || height > lim {
+            return Err(format!("{label}: テクスチャが大きすぎます ({width} × {height}、上限 {lim})"));
+        }
+        let size = wgpu::Extent3d { width, height, depth_or_array_layers: 1 };
+        let tex = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some(label),
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba32Float,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let view = tex.create_view(&Default::default());
+        // Vulkan を直接使う経路: 送ったものを済ませ、ロックを持ったまま wgpu で送る (`read` と同じ)
+        let _quiet = match &self.vk {
+            Some(d) => Some(d.quiesce()?),
+            None => None,
+        };
+        self.queue.write_texture(
+            wgpu::TexelCopyTextureInfo { texture: &tex, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+            bytemuck::cast_slice(data),
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(16 * width), rows_per_image: Some(height) },
+            size,
+        );
+        let module = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("tex-prime"),
+            source: wgpu::ShaderSource::Wgsl(
+                "@group(0) @binding(0) var T: texture_2d<f32>;\n@group(0) @binding(1) var<storage, read_write> O: array<f32>;\n@compute @workgroup_size(1)\nfn main() { O[0] = textureLoad(T, vec2<i32>(0, 0), 0).x; }\n".into(),
+            ),
+        });
+        let p = self.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("tex-prime"),
+            layout: None,
+            module: &module,
+            entry_point: Some("main"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        let dummy = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("tex-prime"),
+            size: 16,
+            usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        });
+        let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &p.get_bind_group_layout(0),
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) },
+                wgpu::BindGroupEntry { binding: 1, resource: dummy.as_entire_binding() },
+            ],
+        });
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        {
+            let mut pass = enc.begin_compute_pass(&Default::default());
+            pass.set_pipeline(&p);
+            pass.set_bind_group(0, &bg, &[]);
+            pass.dispatch_workgroups(1, 1, 1);
+        }
+        self.queue.submit([enc.finish()]);
+        self.device
+            .poll(wgpu::PollType::Wait { submission_index: None, timeout: None })
+            .map_err(|e| format!("poll: {e}"))?;
+        Ok(Tex { tex, view })
     }
 
     /// buf に書く (次の送信の前に効く)。
@@ -352,13 +444,21 @@ impl Gpu {
         Ok(Pipe::Wgpu(p))
     }
 
-    pub fn bind(&self, p: &wgpu::ComputePipeline, buffers: &[&wgpu::Buffer]) -> wgpu::BindGroup {
+    /// buffers を束縛 0.. に、textures をその後ろの番号に。
+    pub fn bind(&self, p: &wgpu::ComputePipeline, buffers: &[&wgpu::Buffer], textures: &[&Tex]) -> wgpu::BindGroup {
         let layout = p.get_bind_group_layout(0);
-        let entries: Vec<wgpu::BindGroupEntry> = buffers
+        let nb = buffers.len();
+        let mut entries: Vec<wgpu::BindGroupEntry> = buffers
             .iter()
             .enumerate()
             .map(|(i, b)| wgpu::BindGroupEntry { binding: i as u32, resource: b.as_entire_binding() })
             .collect();
+        entries.extend(
+            textures
+                .iter()
+                .enumerate()
+                .map(|(i, t)| wgpu::BindGroupEntry { binding: (nb + i) as u32, resource: wgpu::BindingResource::TextureView(&t.view) }),
+        );
         self.device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &layout, entries: &entries })
     }
 }
@@ -369,8 +469,8 @@ fn numbered(src: &str) -> String {
 
 /// 1 フレームの処理の 1 つの操作。
 pub enum Op {
-    /// buffers[i] を束縛 i に (bind は wgpu のときだけ)
-    Dispatch { label: String, pipe: Pipe, buffers: Vec<wgpu::Buffer>, bind: Option<wgpu::BindGroup>, groups: [u32; 3] },
+    /// buffers[i] を束縛 i に、textures[j] を束縛 buffers.len() + j に (bind は wgpu のときだけ)
+    Dispatch { label: String, pipe: Pipe, buffers: Vec<wgpu::Buffer>, textures: Vec<Tex>, bind: Option<wgpu::BindGroup>, groups: [u32; 3] },
     /// 別々のバッファの間のコピー (バイト単位)
     Copy { src: wgpu::Buffer, src_off: u64, dst: wgpu::Buffer, dst_off: u64, bytes: u64 },
 }
@@ -400,13 +500,19 @@ impl Program {
     }
 
     pub fn dispatch(&mut self, gpu: &Gpu, label: &str, p: &Pipe, buffers: &[&wgpu::Buffer], groups: [u32; 3]) {
+        self.dispatch_tex(gpu, label, p, buffers, &[], groups);
+    }
+
+    /// テクスチャも束縛する起動 (テクスチャの束縛の番号はバッファの後ろ)。
+    pub fn dispatch_tex(&mut self, gpu: &Gpu, label: &str, p: &Pipe, buffers: &[&wgpu::Buffer], textures: &[&Tex], groups: [u32; 3]) {
         assert!(groups.iter().all(|&g| (1..=65535).contains(&g)), "{label}: groups {groups:?}");
         let bind = match p {
-            Pipe::Wgpu(w) => Some(gpu.bind(w, buffers)),
+            Pipe::Wgpu(w) => Some(gpu.bind(w, buffers, textures)),
             Pipe::Vk(_) => None,
         };
         let buffers = buffers.iter().map(|b| (*b).clone()).collect();
-        self.ops.push(Op::Dispatch { label: label.to_string(), pipe: p.clone(), buffers, bind, groups });
+        let textures = textures.iter().map(|t| (*t).clone()).collect();
+        self.ops.push(Op::Dispatch { label: label.to_string(), pipe: p.clone(), buffers, textures, bind, groups });
         self.changed();
     }
 

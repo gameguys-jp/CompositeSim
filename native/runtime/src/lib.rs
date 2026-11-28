@@ -484,7 +484,7 @@ pub unsafe extern "C" fn csrt_chain_info(c: *const chain::Chain, info: *mut c_ch
         info,
         info_len,
         &format!(
-            "{{\"gpu\": \"{}\", \"frames\": {}, \"late\": {}, \"lines\": {}, \"worker\": {}, \"vk\": {}, \"oor_mod\": {}, \"oor_out\": {}, \"oor_mod_total\": {}, \"oor_out_total\": {}, \"encode1_us\": {:.1}, \"wait1_us\": {:.1}, \"slow_us\": {:.1}, \"tables_us\": {:.1}, \"encode2_us\": {:.1}, \"total_us\": {:.1}, \"wait_worker_us\": {:.1}, \"ahead\": {}}}",
+            "{{\"gpu\": \"{}\", \"frames\": {}, \"late\": {}, \"lines\": {}, \"worker\": {}, \"vk\": {}, \"oor_mod\": {}, \"oor_out\": {}, \"oor_mod_total\": {}, \"oor_out_total\": {}, \"encode1_us\": {:.1}, \"wait1_us\": {:.1}, \"slow_us\": {:.1}, \"tables_us\": {:.1}, \"encode2_us\": {:.1}, \"total_us\": {:.1}, \"wait_worker_us\": {:.1}, \"ahead\": {}, \"tex\": {}}}",
             c.gpu.info.replace('"', "'"),
             c.frames,
             c.late,
@@ -503,6 +503,7 @@ pub unsafe extern "C" fn csrt_chain_info(c: *const chain::Chain, info: *mut c_ch
             t.total,
             t.wait_worker,
             c.ahead,
+            c.gpu.tex_tables as u32,
         ),
     );
 }

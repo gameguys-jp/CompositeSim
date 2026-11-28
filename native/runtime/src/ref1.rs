@@ -17,7 +17,7 @@
 use std::fmt::Write as _;
 
 use crate::bundle::Bundle;
-use crate::gpu::{Gpu, Pipelines, Program, Res};
+use crate::gpu::{Gpu, Pipelines, Program, Res, Tex};
 use crate::linear::{copy_within, LinearBlock, RecFuse};
 
 /// f32 の値を WGSL の定数に (最短で元に戻る表記)。
@@ -111,7 +111,9 @@ pub struct Ref1 {
     qc: wgpu::Buffer,
     qh: wgpu::Buffer,
     qt: wgpu::Buffer,
-    tab: wgpu::Buffer,
+    /// 出力段の表 (バッファか、`Gpu::tex_tables` ならテクスチャのどちらか)
+    tab: Option<wgpu::Buffer>,
+    tab_tex: Option<Tex>,
     nl: wgpu::Buffer,
     gz: wgpu::Buffer,
     gn: wgpu::Buffer,
@@ -182,7 +184,8 @@ impl Ref1 {
         gpu.write(&ya, 0, &f("ya_hist")?);
         let nl = gpu.upload("nl", &f("N0")?);
         let src_mod = mod_src(&k, bd)?;
-        let (src_out, out_wg, fused) = out_kernels(&k, bd, "ref1", OutIn::Ref1, &nb)?;
+        let (src_out, out_wg, fused) = out_kernels(&k, bd, "ref1", OutIn::Ref1, &nb, gpu.tex_tables)?;
+        let (tab, tab_tex) = out_table(gpu, &k, &f("tab")?)?;
         Ok(Ref1 {
             n: k.n,
             passes: k.passes,
@@ -200,7 +203,8 @@ impl Ref1 {
             qc: gpu.storage("qc", 16),
             qh: gpu.storage("qh", 12 * k.warm as u64),
             qt: gpu.storage("qt", 12 * k.warm as u64),
-            tab: gpu.upload("tab", &f("tab")?),
+            tab,
+            tab_tex,
             nl,
             gz: gpu.upload("gz", &f("Gz")?),
             gn: gpu.upload("gn", &f("Gn")?),
@@ -247,9 +251,11 @@ impl Ref1 {
                 (true, true) => &self.nb.w,
             };
             let pc = if self.fused { self.nb.pc() } else { &self.qc };
-            prog.dispatch(gpu, "ref1.out", &p,
-                          &[&self.kw, &self.ya, &self.yb, q, &self.qh, &self.tab, &self.nl, &self.y, &self.nout, &self.qt, pc, &self.oor],
-                          [nseg.div_ceil(self.out_wg), 1, 1]);
+            let mut bufs = vec![&self.kw, &self.ya, &self.yb, q, &self.qh];
+            bufs.extend(self.tab.iter());
+            bufs.extend([&self.nl, &self.y, &self.nout, &self.qt, pc, &self.oor]);
+            let tex: Vec<&Tex> = self.tab_tex.iter().collect();
+            prog.dispatch_tex(gpu, "ref1.out", &p, &bufs, &tex, [nseg.div_ceil(self.out_wg), 1, 1]);
             let last = it + 1 == k.passes;
             if self.fused {
                 prog.append(self.nb.program_scan(gpu, pipes, &self.nout, last)?);
@@ -611,6 +617,34 @@ fn main(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) wid
     Ok(s)
 }
 
+/// F 群の表を引く式 (4 × 4 セルの 3 次 B スプライン、行 i0 − 1.. と列 i1 − 1..、重み wa・wb)。
+/// 足す順はバッファとテクスチャで同じ (読む値も同じなので結果はビット単位で同じ)。
+fn tab_lookup(tex: bool) -> String {
+    let mut s = String::new();
+    if !tex {
+        s.push_str("let t0 = u32((i0 - 1) * N1S + i1 - 1);\n      let t1 = t0 + u32(N1S);\n      let t2 = t1 + u32(N1S);\n      let t3 = t2 + u32(N1S);\n      ");
+    }
+    let ld = |r: usize, c: usize| {
+        if tex {
+            format!("textureLoad(TABT, vec2<i32>(i1 + {}, i0 + {}), 0)", c as i32 - 1, r as i32 - 1)
+        } else if c == 0 {
+            format!("TAB[t{r}]")
+        } else {
+            format!("TAB[t{r} + {c}u]")
+        }
+    };
+    let rows: Vec<String> = ["wa.x", "wa.y", "wa.z", "wa.w"]
+        .iter()
+        .enumerate()
+        .map(|(r, wr)| {
+            let cols: Vec<String> = ["wb.x", "wb.y", "wb.z", "wb.w"].iter().enumerate().map(|(c, wc)| format!("{} * {wc}", ld(r, c))).collect();
+            format!("{wr} * ({})", cols.join(" + "))
+        })
+        .collect();
+    s.push_str(&format!("let acc = {};", rows.join("\n              + ")));
+    s
+}
+
 /// 出力段のカーネルのワークグループのメモリの上限 (wgpu が保証する既定の下限。低い性能の GPU でも動くように)。
 const OUT_SHARED_MAX: u32 = 16384;
 
@@ -625,7 +659,8 @@ pub(crate) enum OutIn {
 }
 
 /// 出力段の F 群のカーネル (最初のフレームか、2 回目以降か の 4 通り)、ワークグループの大きさ、線形ブロック n を融合したか。
-pub(crate) fn out_kernels(k: &Consts, bd: &Bundle, pre: &str, inp: OutIn, nb: &LinearBlock) -> Res<([String; 4], u32, bool)> {
+/// tex: 表をテクスチャから読む (`Gpu::tex_tables`。束縛は TAB を抜いた残りのバッファの後ろ)。
+pub(crate) fn out_kernels(k: &Consts, bd: &Bundle, pre: &str, inp: OutIn, nb: &LinearBlock, tex: bool) -> Res<([String; 4], u32, bool)> {
     // 線形ブロック n の融合: 漸化式のブロックで、チャンクが区間と同じ (行 0 から)、入力は遅れのない N、直達項は 0
     let rf = if nb.l == k.seg && nb.s == k.n / k.seg && nb.h == 0 { nb.rec_fuse(4) } else { None };
     let fz = rf.as_ref().map(|r| (r, nb.c));
@@ -650,9 +685,17 @@ pub(crate) fn out_kernels(k: &Consts, bd: &Bundle, pre: &str, inp: OutIn, nb: &L
     for (i, sv) in src_out.iter_mut().enumerate() {
         // 数えるのは固定点の最後の回 (2 回なら later の版、1 回なら最初の版)
         let later = i & 2 == 2;
-        *sv = out_src(k, bd, pre, inp, i & 1 == 1, later, later || k.passes == 1, out_wg, out_blk, fz)?;
+        *sv = out_src(k, bd, pre, inp, i & 1 == 1, later, later || k.passes == 1, out_wg, out_blk, fz, tex)?;
     }
     Ok((src_out, out_wg, fz.is_some()))
+}
+
+/// 出力段の表 (n0 × n1 セルの vec4): `Gpu::tex_tables` ならテクスチャ (幅 n1・高さ n0)、でなければバッファ。
+pub(crate) fn out_table(gpu: &Gpu, k: &Consts, tab: &[f32]) -> Res<(Option<wgpu::Buffer>, Option<Tex>)> {
+    if tab.len() != 4 * (k.n0 * k.n1) as usize {
+        return Err("出力段の表の大きさが合いません".into());
+    }
+    Ok(if gpu.tex_tables { (None, Some(gpu.table_tex("tab", k.n1, k.n0, tab)?)) } else { (Some(gpu.upload("tab", tab)), None) })
 }
 
 /// F 群のカーネルが書く N (融合: チャンクの終端の値 (S × c) と最後の行の N (4)。しないなら行ごとの N)。
@@ -674,9 +717,10 @@ pub(crate) fn out_nout(gpu: &Gpu, k: &Consts, nb: &LinearBlock, fused: bool) -> 
 /// - 2 回目からの qN は w[区間] · Pc[j] + C x_j (j は区間の中の行。ウォームアップの行は区間の先頭の値)。
 /// - 最後の行の N (次のフレームの nk の初期値) は NX[NSEG · NC ..] に書く。
 /// count: 表の範囲外の行を数える (固定点の最後の回)。
+/// tex: 表をテクスチャ TABT (幅 n1・高さ n0) から読む。束縛はバッファ (TAB を抜く) の後ろ。読む値はバッファと同じ。
 #[allow(clippy::too_many_arguments)]
 fn out_src(k: &Consts, bd: &Bundle, pre: &str, inp: OutIn, first: bool, later: bool, count: bool, wg: u32, blk: u32,
-           fz: Option<(&RecFuse, u32)>) -> Res<String> {
+           fz: Option<(&RecFuse, u32)>, tex: bool) -> Res<String> {
     let nf = k.nf as usize;
     let g = |nm: &str| bd.f32(&format!("{pre}.{nm}"));
     let (ad, bn0, bn1, cv, dvn0, cy, dyn0, dyn1, xf0) =
@@ -715,8 +759,12 @@ fn out_src(k: &Consts, bd: &Bundle, pre: &str, inp: OutIn, first: bool, later: b
         "read> PC: array<f32>",
         "read_write> OOR: array<atomic<u32>>",
     ];
+    let common: Vec<&str> = common.into_iter().filter(|d| !(tex && d.contains("TAB"))).collect();
     for (i, d) in common.iter().enumerate() {
         let _ = writeln!(s, "@group(0) @binding({}) var<storage, {d};", b0 + i);
+    }
+    if tex {
+        let _ = writeln!(s, "@group(0) @binding({}) var TABT: texture_2d<f32>;", b0 + common.len());
     }
     let q_at = match inp {
         OutIn::Ref1 => {
@@ -924,14 +972,8 @@ fn main(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) wid
       let u1 = (p1 - {lo1}) * {inv1};
       let i1 = clamp(i32(floor(u1)), 1, N1S - 3);
       let wb = bw(clamp(u1 - f32(i1), 0.0, 1.0));
-      {cnt}let t0 = u32((i0 - 1) * N1S + i1 - 1);
-      let t1 = t0 + u32(N1S);
-      let t2 = t1 + u32(N1S);
-      let t3 = t2 + u32(N1S);
-      let acc = wa.x * (TAB[t0] * wb.x + TAB[t0 + 1u] * wb.y + TAB[t0 + 2u] * wb.z + TAB[t0 + 3u] * wb.w)
-              + wa.y * (TAB[t1] * wb.x + TAB[t1 + 1u] * wb.y + TAB[t1 + 2u] * wb.z + TAB[t1 + 3u] * wb.w)
-              + wa.z * (TAB[t2] * wb.x + TAB[t2 + 1u] * wb.y + TAB[t2 + 2u] * wb.z + TAB[t2 + 3u] * wb.w)
-              + wa.w * (TAB[t3] * wb.x + TAB[t3 + 1u] * wb.y + TAB[t3 + 2u] * wb.z + TAB[t3 + 3u] * wb.w);"#,
+      {cnt}{tab}"#,
+        tab = tab_lookup(tex),
         lo0 = lit(k.lo0),
         inv0 = lit(k.inv0),
         lo1 = lit(k.lo1),
