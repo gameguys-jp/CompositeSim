@@ -52,6 +52,10 @@ pub struct GemmSpec {
     pub z0: bool,
     /// 窓を画素の種類ごとのスロットにした (bits のみ)
     pub typed: Option<TypedSpec>,
+    /// B を列を 4 本ずつ詰めた vec4 の配列 (行の間隔 ⌈N/4⌉、余りの列は 0) で読み、ワークグループのメモリに vec4 のまま書く。
+    /// bits の窓の語も 4 行ずつ vec4<u32> で置き、ビットは内側のループで取り出す (Adreno では vec4 の成分を選んで
+    /// ワークグループのメモリに書くのが遅い。PLAN §9)。結果はビット単位で同じ
+    pub bvec: bool,
 }
 
 /// 窓を画素の種類ごとのスロットにした行列積 (bits のみ。`compositesim/runtime/export.py` の `window_plan`)。
@@ -187,8 +191,11 @@ pub fn gemm_src(g: &GemmSpec) -> String {
         let _ = writeln!(s, "@group(0) @binding({bind}) {txt}");
         bind += 1;
     };
+    let bv = g.bvec;
+    // bits の窓の語を 4 行ずつ vec4<u32> で置く
+    let wv = bv && g.bits;
     decl(&mut s, &format!("var<storage, read> A: array<{a_ty}>;"));
-    decl(&mut s, "var<storage, read> B: array<f32>;");
+    decl(&mut s, if bv { "var<storage, read> B: array<vec4<f32>>;" } else { "var<storage, read> B: array<f32>;" });
     if g.kw > 0 {
         decl(&mut s, "var<storage, read> Wst: array<f32>;");
     }
@@ -214,10 +221,18 @@ pub fn gemm_src(g: &GemmSpec) -> String {
     }
     let _ = writeln!(
         s,
-        "const M: u32 = {}u;\nconst N: u32 = {}u;\nconst KA: u32 = {}u;\nconst KW: u32 = {}u;\nconst BN: u32 = {bn}u;\nconst BK: u32 = {bk}u;\nconst NAS: u32 = {n_as4}u;",
-        g.m, g.n, g.ka, g.kw
+        "const M: u32 = {}u;\nconst N: u32 = {}u;\nconst NV: u32 = {}u;\nconst KA: u32 = {}u;\nconst KW: u32 = {}u;\nconst BN: u32 = {bn}u;\nconst BK: u32 = {bk}u;\nconst NAS: u32 = {n_as4}u;",
+        g.m,
+        g.n,
+        g.n.div_ceil(4),
+        g.ka,
+        g.kw
     );
     let _ = writeln!(s, "var<workgroup> Sm: array<vec4<f32>, {sm4}>;");
+    if wv {
+        assert!(bm % 4 == 0);
+        let _ = writeln!(s, "var<workgroup> Sw: array<vec4<u32>, {}>;", bm / 4);
+    }
     if let Some(t) = ty {
         // 論理信号の模様の表 (チャンク 0 は履歴の行の論理信号を語から足す)
         let (o_pat, o_pt, o_ht) = (t.o_pat(), t.o_pt(g.m), t.o_ht(g.m, g.n));
@@ -298,9 +313,13 @@ pub fn gemm_src(g: &GemmSpec) -> String {
             let _ = writeln!(s, "  let kend = KA;");
         }
     }
-    let n_bs = |part: u32| ((if part == 0 { nbt } else { 1 }) * bk * bn).div_ceil(nt);
-    let n_as = (bm * bk).div_ceil(nt);
-    let n_rw = bm.div_ceil(nt);
+    // B のタイルの要素 (bv なら vec4) の数と、1 スレッドが読む数
+    let b_cnt = |part: u32| (if part == 0 { nbt } else { 1 }) * bk * if bv { sb } else { bn };
+    let n_bs = |part: u32| b_cnt(part).div_ceil(nt);
+    // f32 の A のタイルの要素 (bv なら 4 行の組の vec4) の数
+    let n_as = if bv { (bm / 4 * bk).div_ceil(nt) } else { (bm * bk).div_ceil(nt) };
+    // bits の窓の語: 1 スレッドが 1 行 (wv なら 4 行の組)
+    let n_rw = if wv { (bm / 4).div_ceil(nt) } else { bm.div_ceil(nt) };
     let sh = ty.map_or(0, |t| t.sh);
     // 窓の部分と状態の部分。次の刻みの値をレジスタに先読みしてから計算する (グローバルの待ちを隠す)
     for part in 0..2 {
@@ -330,6 +349,21 @@ pub fn gemm_src(g: &GemmSpec) -> String {
                     (None, None) => format!("{kx} / BK"),
                 };
                 for q in 0..n_rw {
+                    if wv {
+                        // 4 行の組 g4 (行 4·g4 + r の語を成分 r に。窓の行は組の 4 行で同じ)
+                        let _ = write!(s, "    {{\n      let g4 = t + {}u;\n      let mm = g4 * 4u;\n      rw{q} = vec4<u32>(0u);\n      if (g4 < {}u && {kx} < kend) {{\n        let row = {row};\n", q * nt, bm / 4);
+                        for (r, cp) in ["x", "y", "z", "w"].iter().enumerate() {
+                            let _ = writeln!(
+                                s,
+                                "        {{\n          let s = {};\n          if (s < M) {{ rw{q}.{cp} = A[{}u + s * {}u + row]; }}\n        }}",
+                                srow(&format!("mm + {r}u")),
+                                g.a_base,
+                                g.lda
+                            );
+                        }
+                        let _ = writeln!(s, "      }}\n    }}");
+                        continue;
+                    }
                     let _ = writeln!(
                         s,
                         "    {{\n      let mm = t + {}u;\n      rw{q} = 0u;\n      if (mm < {bm}u && {kx} < kend) {{\n        let s = {};\n        if (s < M) {{ rw{q} = A[{}u + s * {}u + {row}]; }}\n      }}\n    }}",
@@ -338,6 +372,20 @@ pub fn gemm_src(g: &GemmSpec) -> String {
                         g.a_base,
                         g.lda
                     );
+                }
+            } else if bv {
+                // 4 行の組 g4 の 1 列 (行 4·g4 + r を成分 r に)
+                for i in 0..n_as {
+                    let _ = write!(
+                        s,
+                        "    {{\n      let e = t + {}u;\n      let g4 = e / BK;\n      let k = {kx} + e % BK;\n      ra{i} = vec4<f32>(0.0);\n      if (g4 < {}u && k < {kmax}) {{\n",
+                        i * nt,
+                        bm / 4
+                    );
+                    for (r, cp) in ["x", "y", "z", "w"].iter().enumerate() {
+                        let _ = writeln!(s, "        {{\n          let s = {};\n          if (s < M) {{ ra{i}.{cp} = {a_expr}; }}\n        }}", srow(&format!("g4 * 4u + {r}u")));
+                    }
+                    let _ = writeln!(s, "      }}\n    }}");
                 }
             } else {
                 for i in 0..n_as {
@@ -350,6 +398,15 @@ pub fn gemm_src(g: &GemmSpec) -> String {
                 }
             }
             for i in 0..n_bs(part) {
+                if bv {
+                    let _ = writeln!(
+                        s,
+                        "    {{\n      let e = t + {}u;\n      let kr = e / {sb}u;\n      let k = {kx} + kr % BK;\n      let c4 = wid.x * {sb}u + e % {sb}u;\n      rb{i} = vec4<f32>(0.0);\n      if (e < {}u && k < {kmax} && c4 < NV) {{ rb{i} = B[{b_row} * NV + c4]; }}\n    }}",
+                        i * nt,
+                        b_cnt(part)
+                    );
+                    continue;
+                }
                 let _ = writeln!(
                     s,
                     "    {{\n      let e = t + {}u;\n      let kr = e / BN;\n      let k = {kx} + kr % BK;\n      let col = n0 + e % BN;\n      rb{i} = 0.0;\n      if (e < {}u && k < {kmax} && col < N) {{ rb{i} = B[{b_row} * N + col]; }}\n    }}",
@@ -360,24 +417,32 @@ pub fn gemm_src(g: &GemmSpec) -> String {
         };
         if part == 0 {
             for q in 0..n_rw {
-                let _ = writeln!(s, "  var rw{q} = 0u;");
+                let _ = writeln!(s, "  var rw{q} = {};", if wv { "vec4<u32>(0u)" } else { "0u" });
             }
             for i in 0..n_as {
-                let _ = writeln!(s, "  var ra{i} = 0.0;");
+                let _ = writeln!(s, "  var ra{i} = {};", if bv { "vec4<f32>(0.0)" } else { "0.0" });
             }
             for i in 0..n_bs(0).max(n_bs(1)) {
-                let _ = writeln!(s, "  var rb{i} = 0.0;");
+                let _ = writeln!(s, "  var rb{i} = {};", if bv { "vec4<f32>(0.0)" } else { "0.0" });
             }
         }
         load(&mut s, "0u");
         let _ = writeln!(s, "  for (var k0 = 0u; k0 < {kmax}; k0 = k0 + BK) {{");
-        if bits {
+        if bits && wv {
+            for q in 0..n_rw {
+                let _ = writeln!(s, "    {{\n      let g4 = t + {}u;\n      if (g4 < {}u) {{ Sw[g4] = rw{q}; }}\n    }}", q * nt, bm / 4);
+            }
+        } else if bits {
             for q in 0..n_rw {
                 let _ = writeln!(
                     s,
                     "    {{\n      let mm = t + {}u;\n      if (mm < {bm}u) {{\n        for (var kk = 0u; kk < BK; kk = kk + 1u) {{ Sm[kk * {sa}u + mm / 4u][mm % 4u] = f32((rw{q} >> ({sh}u + kk)) & 1u); }}\n      }}\n    }}",
                     q * nt
                 );
+            }
+        } else if bv {
+            for i in 0..n_as {
+                let _ = writeln!(s, "    {{\n      let e = t + {}u;\n      let g4 = e / BK;\n      if (g4 < {}u) {{ Sm[(e % BK) * {sa}u + g4] = ra{i}; }}\n    }}", i * nt, bm / 4);
             }
         } else {
             for i in 0..n_as {
@@ -389,6 +454,11 @@ pub fn gemm_src(g: &GemmSpec) -> String {
             }
         }
         for i in 0..n_bs(part) {
+            if bv {
+                // B のタイルは行 kr ごとに sb 個の vec4 (読んだ並びのまま)
+                let _ = writeln!(s, "    {{\n      let e = t + {}u;\n      if (e < {}u) {{ Sm[NAS + e] = rb{i}; }}\n    }}", i * nt, b_cnt(part));
+                continue;
+            }
             let _ = writeln!(
                 s,
                 "    {{\n      let e = t + {}u;\n      if (e < {}u) {{ Sm[NAS + (e / BN) * {sb}u + (e % BN) / 4u][e % 4u] = rb{i}; }}\n    }}",
@@ -398,9 +468,19 @@ pub fn gemm_src(g: &GemmSpec) -> String {
         }
         let _ = writeln!(s, "    workgroupBarrier();");
         load(&mut s, "(k0 + BK)");
+        let word_a = bits && wv;
+        if word_a {
+            for i4 in 0..tm / 4 {
+                let _ = writeln!(s, "    let w{i4} = Sw[{}u + ty];", i4 * tym);
+            }
+        }
         let _ = writeln!(s, "    for (var kk = 0u; kk < BK; kk = kk + 1u) {{");
         for i4 in 0..tm / 4 {
-            let _ = writeln!(s, "      let a{i4} = Sm[kk * {sa}u + {}u + ty];", i4 * tym);
+            if word_a {
+                let _ = writeln!(s, "      let a{i4} = vec4<f32>((w{i4} >> vec4<u32>({sh}u + kk)) & vec4<u32>(1u));");
+            } else {
+                let _ = writeln!(s, "      let a{i4} = Sm[kk * {sa}u + {}u + ty];", i4 * tym);
+            }
         }
         let bt = match ty {
             Some(t) if t.per_thread && part == 0 => "gtt * BK + ",
@@ -572,6 +652,11 @@ pub fn gemm_groups(g: &GemmSpec) -> [u32; 3] {
 
 /// スレッドの並び (txn, tym, tm, tn) (tym = 0 なら 256 / txn)。環境変数 CSRT_GEMM_Y / CSRT_GEMM_K = "txn,tm,tn[,tym]" で
 /// 変えられる (調整用)。
+/// 行列積の B を vec4 で読み、窓の語を vec4<u32> で置くか (`GemmSpec::bvec`。調整用に `CSRT_GEMM_BV=0` で前の形)
+fn gemm_bvec() -> bool {
+    std::env::var("CSRT_GEMM_BV").map_or(true, |v| v != "0")
+}
+
 fn gemm_shape(var: &str, n: u32, scan: bool) -> (u32, u32, u32, u32) {
     if let Ok(v) = std::env::var(var) {
         let f: Vec<u32> = v.split(',').filter_map(|x| x.trim().parse().ok()).collect();
@@ -631,6 +716,9 @@ pub struct LinearBlock {
     c_scan: u32,
     kc: wgpu::Buffer,
     tp: wgpu::Buffer,
+    /// 行列積のブロックの Kc・TP の列を 4 本ずつ vec4 に詰めたもの (行の間隔 ⌈列/4⌉、`GemmSpec::bvec`)
+    kcv: Option<wgpu::Buffer>,
+    tpv: Option<wgpu::Buffer>,
     /// 漸化式のブロックの Pc を、(行 j、出力 q) ごとに列を vec4 に詰めたもの (rec_out 用。PCV[(j · p + q) · ⌈c/4⌉ + col / 4])
     pcv: Option<wgpu::Buffer>,
     pub z0: wgpu::Buffer,
@@ -930,6 +1018,21 @@ impl LinearBlock {
         } else {
             None
         };
+        // 行列積の B (Kc・TP) を列 4 本ずつ vec4 に詰めた写し (余りの列は 0)
+        let pad4 = |v: &[f32], cols: usize| -> Vec<f32> {
+            let (rows, nv) = (v.len() / cols.max(1), cols.div_ceil(4));
+            let mut o = vec![0f32; rows * nv * 4];
+            for r in 0..rows {
+                o[r * nv * 4..r * nv * 4 + cols].copy_from_slice(&v[r * cols..(r + 1) * cols]);
+            }
+            o
+        };
+        let (kcv, tpv) = if rec.is_none() {
+            let kcv = (c > 0).then(|| gpu.upload(&k("KCV"), &pad4(&kc, c as usize)));
+            (kcv, Some(gpu.upload(&k("TPV"), &pad4(&tp, (l * p) as usize))))
+        } else {
+            (None, None)
+        };
         let f = 4u64;
         Ok(LinearBlock {
             name: name.to_string(),
@@ -948,6 +1051,8 @@ impl LinearBlock {
             c_scan,
             kc: gpu.upload(&k("Kc"), &kc),
             tp: gpu.upload(&k("TP"), &tp),
+            kcv,
+            tpv,
             pcv,
             z0: gpu.upload(&k("z0"), &z0),
             mm: gpu.upload(&k("M"), &mm),
@@ -1088,9 +1193,11 @@ impl LinearBlock {
                 scan: Some(ScanEpi { s, c, nu: self.n_scan, ncopy: self.n_units - self.n_scan, c_scan: self.c_scan, tiles: t }),
                 z0: false,
                 typed: self.typed.as_ref().map(|tb| tb.spec_k.clone()),
+                bvec: gemm_bvec(),
             };
             let mut g1 = g1;
-            let mut bufs: Vec<&wgpu::Buffer> = vec![input, &self.kc, &self.w, &self.e, &self.units, &self.mu];
+            let kc = if g1.bvec { self.kcv.as_ref().ok_or("gemm_k: KCV がない")? } else { &self.kc };
+            let mut bufs: Vec<&wgpu::Buffer> = vec![input, kc, &self.w, &self.e, &self.units, &self.mu];
             if let Some(tb) = &self.typed {
                 // 1 ワークグループ = 1 タイル (R チャンク)、1 スレッド = 種類のそろった 4 行
                 let tn = if c <= 64 { 4 } else { 8 };
@@ -1128,6 +1235,7 @@ impl LinearBlock {
             scan: None,
             z0: self.c > 0 && commit,
             typed: self.typed.as_ref().map(|tb| tb.spec_y.clone()),
+            bvec: gemm_bvec(),
         };
         let mut g2 = g2;
         (g2.txn, g2.ty, g2.tm, g2.tn) = gemm_shape("CSRT_GEMM_Y", self.l * self.p, false);
@@ -1137,7 +1245,8 @@ impl LinearBlock {
             }
         }
         let p2 = pipes.get(gpu, &format!("{nm}.gemm_y"), &gemm_src(&g2))?;
-        let mut bufs: Vec<&wgpu::Buffer> = vec![input, &self.tp];
+        let tp = if g2.bvec { self.tpv.as_ref().ok_or("gemm_y: TPV がない")? } else { &self.tp };
+        let mut bufs: Vec<&wgpu::Buffer> = vec![input, tp];
         if self.c > 0 {
             bufs.push(&self.w);
         }

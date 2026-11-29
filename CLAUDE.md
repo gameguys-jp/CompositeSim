@@ -37,6 +37,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   調整して (共有メモリを減らす。出力段の表は Adreno ではテクスチャから読む。漸化式の Pc を vec4 で読み、ビットのタップを
   DAC のコードにまとめる) Ref-2 5.15 → 4.9 ms ほど、モード L 2.87 ms (1 GHz 換算)。
   実機の表示が PC と最大 6〜9 IRE 違い毎回も違っていたのを、同期分離のループの形を直して最大 3e-3 IRE・毎回同じにした。
+  行列積のワークグループのメモリに vec4 を丸ごと書く形にして、モード C の GPU の計 16.2 → 11.2 ms ほど (1 GHz 換算。
+  59.94 Hz にそろえると 746 MHz で 15.35 ms、600 フレーム中 28 が間に合わない)。
   次は Phase 7 の残り (Ref-3 など)。
 - 決定事項、根拠、ロードマップ、進捗は `docs/PLAN.md` にある。設計判断を変えたときは `docs/PLAN.md` も更新する。
 
@@ -326,6 +328,10 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   何通りかで比べる (環境変数 `CSRT_PAD=ラベル=バイト数,…` で、そのラベルのバッファの前に足す。PLAN §9)。
 - 線形ブロックは 2 通り (`export.linear_block` が選ぶ。`linear.rs`):
   - 行列積 (gemm_k → scan_fix → gemm_y): 窓 · Kc、テプリッツ Tw。
+    ワークグループのメモリには vec4 を丸ごと書く (`GemmSpec::bvec`。Adreno では vec4 の成分を選んで書くと遅く、モード C の
+    a.gemm_k が 5 倍遅かった)。B は列を 4 本ずつ詰めた写し (`KCV`・`TPV`、余りの列は 0) から vec4 で読み、f32 の A は
+    4 行の組を vec4 で、ビットの窓は 4 行の語を vec4<u32> で置いて内側のループでビットを取り出す。ビット単位で同じ
+    (`CSRT_GEMM_BV=0` で前の形)。
   - 漸化式 (rec_k → scan_fix → rec_free): 状態 ≤ `REC_MAX_D` (8) のとき。係数 (rA・rB・rC・rD・rX0) をシェーダに焼き込み、
     チャンクの中はゼロ状態から回す。チャンクの先頭の状態による分は w · Pc (float64 で作った表) で足す (大きな状態から float32 で回さない)。
     入力の行がチャンクの先頭で 16 B にそろうと (履歴 × 語数と L × 語数が 4 の倍数) rec_k は入力を vec4 で読む。そのため縮めた b は
