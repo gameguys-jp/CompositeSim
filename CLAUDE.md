@@ -338,7 +338,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
     チャンクの中はゼロ状態から回す。チャンクの先頭の状態による分は w · Pc (float64 で作った表) で足す (大きな状態から float32 で回さない)。
     入力の行がチャンクの先頭で 16 B にそろうと (履歴 × 語数と L × 語数が 4 の倍数) rec_k は入力を vec4 で読む。そのため縮めた b は
     チャンク 56 (`export.NATIVE_CHUNK_B`)、受像機の r1・rd はチャンク 20 (`NATIVE_CHUNK_RX`) で履歴を 8 行にそろえる (`_pad_hist`)。
-  - 漸化式のカーネルの内側のループは U ≤ 4 行 (`CSRT_REC_U`。Adreno で U = L は遅い。PLAN §9)。
+  - 漸化式のカーネルの内側のループは、rec_k が U ≤ 8 行、rec_out が U ≤ 4 行 (L の約数。`CSRT_REC_U` で上限を全部に。Adreno で
+    U = L は遅く、rec_out は U 7 でも遅い。モード C の b.rec_k (L 56) は U 8 で 2 割速い。PLAN §9)。
   - 入力の語数が出力の数の半分以下 (受像機の r1) なら、出力を 1 回だけ書く (rec_k → scan_fix → rec_out。rec_k は終端の値だけ、
     rec_out が漸化式を回し直して w · Pc を足して書く。足す順は rec_free と同じでビット単位で同じ。調整用に `CSRT_REC_SINGLE`)。
     rec_out は Pc を (行、出力) ごとに列を vec4 に詰めた表 (`LinearBlock::pcv`) から読む (ビット単位で同じ。`CSRT_REC_PCV=0` でスカラー)。
