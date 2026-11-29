@@ -1,11 +1,13 @@
 //! 計測用: 鎖のバンドル (`runtime --native` の `--out`/bundle) を回して、GPU の時間 (カーネルごと) と、同期・パイプラインの
 //! CPU の時間を出す。Python のない実機 (Android など) で、PC の `runtime --native` と同じ計り方をする。
 //!
-//!     csrt_bench BUNDLE [--frames N] [--emu-ms MS] [--profiles R] [--pix FILE] [--rows interlaced|field] [--backend B] [--warm S] [--unpaced]
+//!     csrt_bench BUNDLE [--frames N] [--emu-ms MS] [--profiles R] [--pix FILE] [--rows interlaced|field] [--backend B] [--warm S] [--unpaced] [--dump FILE]
 //!
 //! - `--warm S`: 測る前に S 秒、同期で回し続ける (携帯機の GPU は負荷が続かないとクロックが上がらない)。
 //! - `--unpaced`: パイプラインを 59.94 Hz にそろえずに続けて回す (1 フレームの周期 = GPU の仕事 + GPU が空く時間)。
 //!   環境変数 `CSRT_LOOKAHEAD=0` (次のフレームの G1 を先に送らない) と比べる。
+//! - `--dump FILE`: カーネルの時間を測った後の表示の YUV (f32、2H × W × 3) を書き出す。`--warm 0` なら 8 + R フレーム目で、
+//!   ほかの GPU (PC) の結果と比べられる。
 //! - GPU: 同期で 8 フレーム回した後、カーネルごとの時間を R 回 (既定 10) 測り、カーネルごとの中央値の和を G1・G2 とする。
 //! - 同期 (step) の 1 フレーム: その 8 フレームのうち 2 フレーム目からの中央値。
 //! - パイプライン (エミュレータの使い方): [エミュレータの 1 フレーム (MS ミリ秒眠る)] → 表示を読む → 画素を渡す → submit を
@@ -71,6 +73,7 @@ fn run() -> Res<()> {
     let (mut frames, mut emu_ms, mut profiles, mut pix_file, mut rows_mode, mut backend, mut warm_s) =
         (600usize, 16.0f64, 10usize, None::<String>, None::<String>, String::new(), 0.0f64);
     let mut unpaced = false;
+    let mut dump: Option<String> = None;
     let mut i = 2;
     while i < args.len() {
         if args[i] == "--unpaced" {
@@ -87,6 +90,7 @@ fn run() -> Res<()> {
             "--rows" => rows_mode = Some(v),
             "--backend" => backend = v,
             "--warm" => warm_s = v.parse().map_err(|e| format!("--warm: {e}"))?,
+            "--dump" => dump = Some(v),
             a => return Err(format!("不明な引数 {a}")),
         }
         i += 2;
@@ -176,6 +180,14 @@ fn run() -> Res<()> {
         r2.push(t2);
     }
     let clk_prof = gpu_clock();
+    // 表示の YUV (f32、2H × W × 3) を書き出す (--warm 0 なら 8 + R フレーム目。ほかの GPU の結果と比べる用)
+    if let Some(f) = &dump {
+        let (h2, w) = c.shape();
+        let mut v = vec![0f32; (h2 * w * 3) as usize];
+        c.read_yuv(&mut v)?;
+        std::fs::write(f, bytemuck::cast_slice::<f32, u8>(&v)).map_err(|e| format!("{f}: {e}"))?;
+        println!("表示の YUV を {f} に書いた ({h2} × {w} × 3、f32)");
+    }
     let (k1, k2) = (kernel_medians(&r1), kernel_medians(&r2));
     let (g1, g2): (f64, f64) = (k1.iter().map(|x| x.1).sum(), k2.iter().map(|x| x.1).sum());
     let tot = |r: &[Vec<(String, f64)>]| -> Vec<f64> { r.iter().map(|x| x.iter().map(|y| y.1).sum()).collect() };

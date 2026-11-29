@@ -963,13 +963,16 @@ fn scan_e(t: u32, e0: i32) -> i32 {{
 /// しきい値の路の状態 M (2 本目と 3 本目が同じ式で作る)。ブロック b の先頭の M を、前のブロックの集約 AGG[0..b) の合成から
 /// 作り直し (ワークグループごとに 256 本のスキャン)、ブロックの中のスキャンでスレッドの 8 サンプルの前の M にする。
 /// 返り値: (スレッドの先頭の M、ブロックの先頭の M)。
+/// スレッドが AGG を畳むループの回数はスレッドによらない形 (select で選ぶ) にする: 回数がスレッドで違うループの後の
+/// バリアは、Adreno (A32) ではウェーブをまたいで効かず、スキャンがほかのウェーブの書く前の値を読む (PLAN §9)。
 const SYNC_M: &str = r#"fn vin(i: u32) -> f32 { return VB[i]; }
 fn m_start(t: u32, b: u32, base: u32, m0: f32) -> vec2<f32> {
   let per = (NB + 255u) / 256u;
-  let b0 = min(t * per, b);
-  let b1 = min(b0 + per, b);
   var pa = vec2<f32>(0.0, BIG);
-  for (var q = b0; q < b1; q = q + 1u) { pa = comp(pa, AGG[q]); }
+  for (var j = 0u; j < per; j = j + 1u) {
+    let q = t * per + j;
+    pa = select(pa, comp(pa, AGG[min(q, NB - 1u)]), q < b);
+  }
   _ = scan_a(t, pa);
   let pre = SA[255];
   let mst = min(exp(pre.x) * m0, pre.y);
@@ -1045,10 +1048,11 @@ fn main(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) wid
   let p = FP[1];
   let low0 = bitcast<i32>(ST[p * 8u + 1u]);
   let per = (NB + 255u) / 256u;
-  let b0 = min(t * per, b);
-  let b1 = min(b0 + per, b);
   var pe = -1;
-  for (var q = b0; q < b1; q = q + 1u) { pe = last_ev(pe, AGE[q]); }
+  for (var j = 0u; j < per; j = j + 1u) {
+    let q = t * per + j;
+    pe = select(pe, last_ev(pe, AGE[min(q, NB - 1u)]), q < b);
+  }
   _ = scan_e(t, pe);
   let pre = SE[255];
   let sb = select(low0, pre, pre >= 0);

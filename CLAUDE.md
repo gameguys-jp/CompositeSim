@@ -36,6 +36,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   パイプラインで次のフレームの G1 を前のフレームの後半より先に送り (調速器がクロックを上げる)、Adreno 向けにカーネルの形を
   調整して (共有メモリを減らす。出力段の表は Adreno ではテクスチャから読む。漸化式の Pc を vec4 で読み、ビットのタップを
   DAC のコードにまとめる) Ref-2 5.15 → 4.9 ms ほど、モード L 2.87 ms (1 GHz 換算)。
+  実機の表示が PC と最大 6〜9 IRE 違い毎回も違っていたのを、同期分離のループの形を直して最大 3e-3 IRE・毎回同じにした。
   次は Phase 7 の残り (Ref-3 など)。
 - 決定事項、根拠、ロードマップ、進捗は `docs/PLAN.md` にある。設計判断を変えたときは `docs/PLAN.md` も更新する。
 
@@ -111,6 +112,12 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
     `--unpaced` で 59.94 Hz にそろえずに続けて回す (`CSRT_LOOKAHEAD=0` と比べる)。
   - 携帯機の GPU は負荷が続かないとクロックが上がらない (`--warm`)。時間はクロックにほぼ反比例するので、出力のクロックと一緒に見る。
     端末の性能モードで CPU・GPU の上限が変わる。adb のシェルから起動したプロセスは小さいコアに置かれやすい。
+  - 結果の確かめ: `csrt_bench … --dump FILE` で最後の表示の YUV (2H × W × 3、f32) を書き出し、PC の同じ実行と比べる
+    (直した後は Y の差が最大 3e-3 IRE、実機で 2 回回してもビット単位で同じ)。生成側だけは `examples/gendump.rs`
+    (`csrt_gendump BUNDLE FRAMES OUT --pix random`、最後のフレームのコンポジット電圧)。カーネルを変えたら実機でも PC と比べる。
+  - Adreno (A32) では、スレッドで回数の違うループの後のワークグループのスキャンが、ほかのウェーブの書く前の値を読んで壊れた
+    (同期分離の `m_start`。回数をそろえて select で選ぶ形に直した。整数の小さな試験では再現せず、きっかけはまだ狭められて
+    いない。PLAN §9)。バリアの前のループは、できるだけ回数をスレッドによらない形にする。
 - Vulkan の検証レイヤー (Vulkan SDK 1.4.363.1 を入れてある): 環境変数 `VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation`、
   同期の検証は `VK_KHRONOS_VALIDATION_VALIDATE_SYNC=1`・`VK_KHRONOS_VALIDATION_SYNCVAL_FULL_VALIDATION=1`、
   出力は `VK_KHRONOS_VALIDATION_DEBUG_ACTION=VK_DBG_LAYER_ACTION_LOG_MSG` で標準出力に (`..._LOG_FILENAME` はインスタンスを作るたびに
