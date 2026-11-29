@@ -2,6 +2,7 @@
 name = "compositesim_slow"
 version = "0.1.0"
 edition = "2021"
+license = "MIT"
 description = "受像機の遅いパス (ライン単位の逐次処理) の実行時実装"
 
 [lib]
