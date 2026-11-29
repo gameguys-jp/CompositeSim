@@ -34,7 +34,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   実機 (Snapdragon G3x Gen 2、AYANEO Pocket S) で測った: Ref-2 とモード L は 59.94 Hz に間に合う (1 GHz に換算した GPU の計
   6.3・4.0 ms)、モード C は間に合わない (16.5 ms)。携帯機の調速器は GPU が空く時間があるとクロックを上げない (PLAN §9)。
   パイプラインで次のフレームの G1 を前のフレームの後半より先に送り (調速器がクロックを上げる)、Adreno 向けにカーネルの形を
-  調整して (共有メモリを減らす。出力段の表は Adreno ではテクスチャから読む) Ref-2 5.03 ms、モード L 2.87 ms (1 GHz 換算)。
+  調整して (共有メモリを減らす。出力段の表は Adreno ではテクスチャから読む。漸化式の Pc を vec4 で読み、ビットのタップを
+  DAC のコードにまとめる) Ref-2 5.15 → 4.9 ms ほど、モード L 2.87 ms (1 GHz 換算)。
   次は Phase 7 の残り (Ref-3 など)。
 - 決定事項、根拠、ロードマップ、進捗は `docs/PLAN.md` にある。設計判断を変えたときは `docs/PLAN.md` も更新する。
 
@@ -325,6 +326,10 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   - 漸化式のカーネルの内側のループは U ≤ 4 行 (`CSRT_REC_U`。Adreno で U = L は遅い。PLAN §9)。
   - 入力の語数が出力の数の半分以下 (受像機の r1) なら、出力を 1 回だけ書く (rec_k → scan_fix → rec_out。rec_k は終端の値だけ、
     rec_out が漸化式を回し直して w · Pc を足して書く。足す順は rec_free と同じでビット単位で同じ。調整用に `CSRT_REC_SINGLE`)。
+    rec_out は Pc を (行、出力) ごとに列を vec4 に詰めた表 (`LinearBlock::pcv`) から読む (ビット単位で同じ。`CSRT_REC_PCV=0` でスカラー)。
+  - ビット入力の漸化式は、同じ遅れの続いたビットの係数の列 [B; D] が 2 の累乗の比 (DAC のコードの重み) なら、読み込むときに
+    1 つのタップにまとめる (`merge_bit_taps`。値 = (語 >> sig) & (2^w − 1)、Ref-2 の a は 40 → 8 タップ)。まとめるのは、ずれが
+    組の列の最大の 1e-9 以下のときだけ。式は同じだが足す順が変わり、表示は前と f32 の丸めの分だけ違う (`CSRT_REC_MERGE=0` でまとめない)。
   - rec_free は倍率をかけてリングの面に書ける (`RingOut`、`program_ring`。受像機の rd → 表示のリング B2)。
 - 受像機 (`receiver.rs`) の DRAM の読み書きを減らす形 (PLAN §9。カーネルを変えたら、モード A・C・L で表示が前とビット単位で同じかを見る):
   - 同期分離: sync1 が vin を詰めて書き (VB)、sync2・sync3 が読む。sync3 はしきい値を sync2 と同じ式 (`SYNC_M`) で作り直す

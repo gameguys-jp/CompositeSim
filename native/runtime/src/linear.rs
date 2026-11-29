@@ -631,6 +631,8 @@ pub struct LinearBlock {
     c_scan: u32,
     kc: wgpu::Buffer,
     tp: wgpu::Buffer,
+    /// 漸化式のブロックの Pc を、(行 j、出力 q) ごとに列を vec4 に詰めたもの (rec_out 用。PCV[(j · p + q) · ⌈c/4⌉ + col / 4])
+    pcv: Option<wgpu::Buffer>,
     pub z0: wgpu::Buffer,
     mm: wgpu::Buffer,
     units: wgpu::Buffer,
@@ -709,7 +711,60 @@ pub struct RecCoef {
     dm: Vec<f32>,
     /// タップ (信号、遅れ) の組を並べたもの
     taps: Vec<u32>,
+    /// ビット入力のタップの幅 w (値 = (語 >> 信号) & (2^w − 1)。`merge_bit_taps`)。ビット入力でなければ 1
+    wid: Vec<u32>,
     x0: Vec<f32>,
+}
+
+/// ビット入力の漸化式で、同じ遅れの続いたビット (sig, sig + 1, …) の係数の列 [B; D] が 2 の累乗の比 (DAC のコードの重み) なら、
+/// 1 つのタップ (sig、幅 w、係数はビット sig の列) にまとめる (Ref-2 の a: 40 → 8 タップ)。式は同じで、足す順が変わる
+/// (結果は f32 の丸めの分だけ変わる)。まとめるのは、ずれ Σ_k |col_{sig+k} − 2^k col_sig| が組の列の最大の 1e-9 以下
+/// (f32 の丸め 6e-8 より十分小さい) のときだけ。
+fn merge_bit_taps(rc: RecCoef, p: usize) -> RecCoef {
+    let (d, m) = (rc.d, rc.m);
+    let col = |q: usize| -> Vec<f64> { (0..d).map(|i| rc.b[i * m + q] as f64).chain((0..p).map(|r| rc.dm[r * m + q] as f64)).collect() };
+    let amax = |v: &[f64]| v.iter().fold(0f64, |a, &x| a.max(x.abs()));
+    let find = |sig: u32, lag: u32| (0..m).find(|&q| rc.taps[2 * q] == sig && rc.taps[2 * q + 1] == lag);
+    let mut used = vec![false; m];
+    let mut groups: Vec<(usize, u32)> = Vec::new();
+    for q in 0..m {
+        if used[q] {
+            continue;
+        }
+        used[q] = true;
+        let (sig, lag) = (rc.taps[2 * q], rc.taps[2 * q + 1]);
+        let c0 = col(q);
+        let mut dev = vec![0f64; d + p];
+        let mut big = amax(&c0);
+        let mut w = 1u32;
+        while sig + w < 32 && w < 16 {
+            let Some(q2) = find(sig + w, lag).filter(|&q2| !used[q2]) else { break };
+            let (c2, s) = (col(q2), (1u32 << w) as f64);
+            let nd: Vec<f64> = c2.iter().zip(&c0).zip(&dev).map(|((&x, &y), &e)| e + (x - s * y).abs()).collect();
+            let nbig = big.max(amax(&c2));
+            if amax(&nd) > 1e-9 * nbig {
+                break;
+            }
+            dev = nd;
+            big = nbig;
+            used[q2] = true;
+            w += 1;
+        }
+        groups.push((q, w));
+    }
+    let m2 = groups.len();
+    let (mut b, mut dm, mut taps, mut wid) = (vec![0f32; d * m2], vec![0f32; p * m2], Vec::new(), Vec::new());
+    for (g, &(q, w)) in groups.iter().enumerate() {
+        for i in 0..d {
+            b[i * m2 + g] = rc.b[i * m + q];
+        }
+        for r in 0..p {
+            dm[r * m2 + g] = rc.dm[r * m + q];
+        }
+        taps.extend([rc.taps[2 * q], rc.taps[2 * q + 1]]);
+        wid.push(w);
+    }
+    RecCoef { d, m: m2, a: rc.a, b, cm: rc.cm, dm, taps, wid, x0: rc.x0 }
 }
 
 /// 漸化式のブロックを外のカーネルに融合するための係数 (`ref1` の出力段の F 群に線形ブロック n を入れる)。
@@ -830,7 +885,7 @@ impl LinearBlock {
             let d = (a.len() as f64).sqrt().round() as usize;
             let taps = bd.u32(&k("rtaps"))?;
             let m = taps.len() / 2;
-            let rc = RecCoef { d, m, a, b: bd.f32(&k("rB"))?, cm: bd.f32(&k("rC"))?, dm: bd.f32(&k("rD"))?, taps, x0: bd.f32(&k("rX0"))? };
+            let rc = RecCoef { d, m, a, b: bd.f32(&k("rB"))?, cm: bd.f32(&k("rC"))?, dm: bd.f32(&k("rD"))?, taps, wid: vec![1; m], x0: bd.f32(&k("rX0"))? };
             let pu = p as usize;
             if d == 0 || rc.a.len() != d * d || rc.b.len() != d * m || rc.cm.len() != pu * d || rc.dm.len() != pu * m || rc.x0.len() != d * c as usize {
                 return Err(format!("{name}: 漸化式の係数の大きさ"));
@@ -841,7 +896,12 @@ impl LinearBlock {
             if rc.taps.chunks(2).any(|t| t[1] > h || (bits && t[0] >= 32) || (!bits && t[0] >= n_sig)) {
                 return Err(format!("{name}: 漸化式のタップが範囲外"));
             }
-            Some(rc)
+            // ビットのタップを DAC のコードにまとめる (調整用に CSRT_REC_MERGE = 0 でまとめない)
+            if bits && std::env::var("CSRT_REC_MERGE").map_or(true, |v| v != "0") {
+                Some(merge_bit_taps(rc, pu))
+            } else {
+                Some(rc)
+            }
         } else {
             None
         };
@@ -853,6 +913,22 @@ impl LinearBlock {
                 Some(load_typed(gpu, bd, name, nt, (l, s, h, p, c, r))?)
             }
             None => None,
+        };
+        // rec_out は 1 行ごとに Pc の c × p 個を読む (スレッドで同じ番地)。列を vec4 に詰めて読む命令を 1/4 にする
+        let pcv = if rec.is_some() {
+            let (nv, lp) = (c.div_ceil(4) as usize, (l * p) as usize);
+            if tp.len() != c as usize * lp {
+                return Err(format!("{name}.Pc の大きさ"));
+            }
+            let mut v = vec![0f32; lp * nv * 4];
+            for col in 0..c as usize {
+                for e in 0..lp {
+                    v[(e * nv + col / 4) * 4 + col % 4] = tp[col * lp + e];
+                }
+            }
+            Some(gpu.upload(&k("PCV"), &v))
+        } else {
+            None
         };
         let f = 4u64;
         Ok(LinearBlock {
@@ -872,6 +948,7 @@ impl LinearBlock {
             c_scan,
             kc: gpu.upload(&k("Kc"), &kc),
             tp: gpu.upload(&k("TP"), &tp),
+            pcv,
             z0: gpu.upload(&k("z0"), &z0),
             mm: gpu.upload(&k("M"), &mm),
             units: gpu.upload(&k("units"), &if units.is_empty() { vec![0u32] } else { units }),
@@ -956,9 +1033,12 @@ impl LinearBlock {
                           [self.t, 1, 1]);
             if single {
                 // 3'. 漸化式を回し直し、強制応答 + 自由応答 w[s] · Pc を 1 回で書く (と次のフレームの z0)
-                let os = rec_k_src(self, rc, in_row0, out_row0 * self.p, off.is_some(), RecMode::Out { commit });
+                // Pc を vec4 で読む (調整用に CSRT_REC_PCV = 0 でスカラー)
+                let vec = std::env::var("CSRT_REC_PCV").map_or(true, |v| v != "0");
+                let os = rec_k_src(self, rc, in_row0, out_row0 * self.p, off.is_some(), RecMode::Out { commit, vec });
                 let p3 = pipes.get(gpu, &format!("{nm}.rec_out{}", if commit { "" } else { "_nc" }), &os)?;
-                let mut bufs: Vec<&wgpu::Buffer> = vec![input, &self.w, &self.tp, out];
+                let pc = if vec { self.pcv.as_ref().ok_or("rec_out: PCV がない")? } else { &self.tp };
+                let mut bufs: Vec<&wgpu::Buffer> = vec![input, &self.w, pc, out];
                 if let Some(o) = off {
                     bufs.push(o);
                 }
@@ -1286,11 +1366,12 @@ pub struct RingOut<'a> {
 
 /// 漸化式のカーネルの種類。Full: 強制応答を出力に書き、終端 → b (局所のスキャン)。Ends: 終端 → b だけ (出力は書かない)。
 /// Out: 強制応答 + 自由応答 w[s] · Pc を出力に書く (scan_fix の後。commit ならワークグループ 0 が次のフレームの z0)。
+/// vec なら Pc を列を詰めた vec4 の表 (`LinearBlock::pcv`) から読む (足す順は同じで、結果はビット単位で同じ)。
 #[derive(Clone, Copy, PartialEq)]
 enum RecMode {
     Full,
     Ends,
-    Out { commit: bool },
+    Out { commit: bool, vec: bool },
 }
 
 fn rec_k_src(lb: &LinearBlock, rc: &RecCoef, row0: u32, c_base: u32, off: bool, mode: RecMode) -> String {
@@ -1341,10 +1422,13 @@ fn rec_k_src(lb: &LinearBlock, rc: &RecCoef, row0: u32, c_base: u32, off: bool, 
     }
     let mut s = String::new();
     let a_decl = if vin { "vec4<f32>".to_string() } else { a_ty.to_string() };
-    if let RecMode::Out { commit } = mode {
+    let pc_vec = matches!(mode, RecMode::Out { vec: true, .. });
+    let nv = c.div_ceil(4);
+    if let RecMode::Out { commit, .. } = mode {
+        let pc_decl = if pc_vec { "PCV: array<vec4<f32>>" } else { "PC: array<f32>" };
         let _ = writeln!(
             s,
-            "@group(0) @binding(0) var<storage, read> A: array<{a_decl}>;\n@group(0) @binding(1) var<storage, read> Wt: array<f32>;\n@group(0) @binding(2) var<storage, read> PC: array<f32>;\n@group(0) @binding(3) var<storage, read_write> Y: array<f32>;"
+            "@group(0) @binding(0) var<storage, read> A: array<{a_decl}>;\n@group(0) @binding(1) var<storage, read> Wt: array<f32>;\n@group(0) @binding(2) var<storage, read> {pc_decl};\n@group(0) @binding(3) var<storage, read_write> Y: array<f32>;"
         );
         let mut b = 4;
         if off {
@@ -1398,7 +1482,7 @@ fn rec_k_src(lb: &LinearBlock, rc: &RecCoef, row0: u32, c_base: u32, off: bool, 
                 s.push_str("  _ = &OFF;\n");
             }
         }
-        RecMode::Out { commit } => {
+        RecMode::Out { commit, .. } => {
             if commit {
                 s.push_str("  if (wid.x == 0u) {\n    for (var col = t; col < C; col = col + 64u) {\n      var acc = 0.0;\n      for (var i = 0u; i < C; i = i + 1u) { acc = fma(Wt[S * C + i], MM[i * C + col], acc); }\n      Z0[col] = acc;\n    }\n  }\n");
             }
@@ -1432,7 +1516,8 @@ fn rec_k_src(lb: &LinearBlock, rc: &RecCoef, row0: u32, c_base: u32, off: bool, 
         let g = sig_of(q);
         let src = if lag == 0 { format!("c{g}") } else { format!("h{g}_{lag}") };
         if lb.bits {
-            let _ = writeln!(s, "        let v{q} = f32(({src} >> {sig}u) & 1u);");
+            let mask = (1u64 << rc.wid[q]) - 1;
+            let _ = writeln!(s, "        let v{q} = f32(({src} >> {sig}u) & {mask}u);");
         } else {
             let _ = writeln!(s, "        let v{q} = {src};");
         }
@@ -1447,8 +1532,17 @@ fn rec_k_src(lb: &LinearBlock, rc: &RecCoef, row0: u32, c_base: u32, off: bool, 
         let val = if out_mode {
             // 強制応答 f と自由応答 a (rec_free と同じ順の fma) の和
             let _ = writeln!(s, "        let f{q} = {}{o};\n        var a{q} = 0.0;", lin(&tm));
+            if pc_vec {
+                for g in 0..nv {
+                    let _ = writeln!(s, "        let pv{q}_{g} = PCV[((jb + jj) * {p}u + {q}u) * {nv}u + {g}u];");
+                }
+            }
             for col in 0..c {
-                let _ = writeln!(s, "        a{q} = fma(wv{col}, PC[{}u + (jb + jj) * {p}u + {q}u], a{q});", col * l * p);
+                if pc_vec {
+                    let _ = writeln!(s, "        a{q} = fma(wv{col}, pv{q}_{}.{}, a{q});", col / 4, ["x", "y", "z", "w"][col % 4]);
+                } else {
+                    let _ = writeln!(s, "        a{q} = fma(wv{col}, PC[{}u + (jb + jj) * {p}u + {q}u], a{q});", col * l * p);
+                }
             }
             format!("f{q} + a{q}")
         } else {
