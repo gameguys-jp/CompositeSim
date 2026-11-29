@@ -92,7 +92,7 @@ impl Ref2 {
         let ya = gpu.storage("ya", 4 * p as u64 * (k.hy as u64 + n));
         gpu.write(&ya, 0, &f("ya_hist")?);
         let src_bits = bits_src(bd, &k)?;
-        let fp = FramePhase { buf: gpu.storage("frame_phase", 16), inc: (3 * k.n / 2) % 12, k: 0 };
+        let fp = FramePhase::new(gpu, (3 * k.n / 2) % 12, 12);
         let (src_out, out_wg, fused) = out_kernels(&k, bd, "ref2", OutIn::Ya { p }, &nb, gpu.tex_tables, gpu.adreno)?;
         let (tab, tab_tex) = out_table(gpu, &k, &f("tab")?)?;
         Ok(Ref2 {
@@ -186,21 +186,34 @@ impl Ref2 {
     }
 }
 
-/// 処理の先頭の副搬送波の相 (絶対の半クロック 3K/2 mod 12) を、ビットのカーネルが読む語に書く。
+/// 処理の先頭の副搬送波の相 (Ref-2: 絶対の半クロック 3K/2 mod 12、Ref-1: 絶対のサンプル番号の分 n·処理の数 mod 8) を、
+/// カーネルが読む語に書く。
 #[derive(Clone)]
 pub struct FramePhase {
-    buf: wgpu::Buffer,
-    /// 1 回の処理で進む相 (3n/2 mod 12)。0 (240p) なら書かない (作ったときの 0 のまま)
+    pub(crate) buf: wgpu::Buffer,
+    /// 1 回の処理で進む相 (Ref-2: 3n/2 mod 12、Ref-1: n mod 8)。0 (240p) なら書かない (作ったときの 0 のまま)
     inc: u32,
+    /// 相の法 (Ref-2: 12、Ref-1: 8)
+    modulus: u32,
     /// これまでに始めた処理の数
     k: u64,
 }
 
 impl FramePhase {
+    pub(crate) fn new(gpu: &Gpu, inc: u32, modulus: u32) -> FramePhase {
+        FramePhase { buf: gpu.storage("frame_phase", 16), inc: inc % modulus, modulus, k: 0 }
+    }
+
+    /// 1 回の処理で相が進むか (進まなければ、カーネルは相を読まなくてよい)
+    pub fn moves(&self) -> bool {
+        self.inc != 0
+    }
+
     /// 次の処理の G1 を送る前に 1 回呼ぶ (画素の書き込みと同じところ)。
     pub fn begin(&mut self, gpu: &Gpu) {
         if self.inc != 0 {
-            gpu.write(&self.buf, 0, &[(self.k % 12) as u32 * self.inc % 12, 0, 0, 0]);
+            let m = self.modulus as u64;
+            gpu.write(&self.buf, 0, &[((self.k % m) * self.inc as u64 % m) as u32, 0, 0, 0]);
         }
         self.k += 1;
     }

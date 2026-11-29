@@ -690,8 +690,9 @@ def export_ref1(g, path: str | Path | None, seg: int | None = None, bw: BundleWr
     NN = dk.BN0.shape[1]
     if np.any(dk.state_rates()[g.F] ** warm >= 1e-7):  # `Ref1Gpu` が F 群を選ぶ基準 (線形部) をウォームアップの行数で
         raise ValueError("出力段の F 群の状態がウォームアップの行数に対して遅すぎます")
-    if n % P or n % seg or J > 4 or nF > 4 or NN != 4 or len(g.sig_names) > 32:
-        raise NotImplementedError("n は位相の数と区間長の倍数、表の記憶 J ≤ 4、|F| ≤ 4、NN = 4、信号 ≤ 32 本")
+    # n が P の倍数でない (480i) と、変調器の表の相は処理ごとに n mod P 進む (ランタイムの `FramePhase` が処理の先頭の相を書く)
+    if n % seg or J > 4 or nF > 4 or NN != 4 or len(g.sig_names) > 32:
+        raise NotImplementedError("n は区間長の倍数、表の記憶 J ≤ 4、|F| ≤ 4、NN = 4、信号 ≤ 32 本")
     iv = g.init_vals
     L = g.lti_a.chunk
     HB, HY = 4, -(-max(J + 3, LATENCY) // 4) * 4  # HY は 4 の倍数 (a の出力の行列積が vec4 で書ける)

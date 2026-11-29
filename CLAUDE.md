@@ -31,6 +31,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   1 フレームの CPU の仕事 (プロセス全体) が 1.1〜1.2 → 0.6〜0.65 ms (表示はビット単位で同じ)。
   参照回路 Ref-2 (デジタル位相選択型: 6fsc の両エッジで 12 相、2 レベルの切り替え) の Python 側を作り、ngspice・L0・受像機と比べた
   (PLAN §6.1)。Ref-2 を本番のランタイムに移した (生成側の GPU 0.18 ms、Ref2Model と 4.5e-6 V。PLAN §6.1・§9)。
+  本番の Ref-1 の 480i で奇数のフレームの副搬送波の相が逆になっていたのを、Ref-2 と同じ `FramePhase` で直した (2026-11-29)。
   実機 (Snapdragon G3x Gen 2、AYANEO Pocket S) で測った: Ref-2 とモード L は 59.94 Hz に間に合う (1 GHz に換算した GPU の計
   6.3・4.0 ms)、モード C は間に合わない (16.5 ms)。携帯機の調速器は GPU が空く時間があるとクロックを上げない (PLAN §9)。
   パイプラインで次のフレームの G1 を前のフレームの後半より先に送り (調速器がクロックを上げる)、Adreno 向けにカーネルの形を
@@ -214,7 +215,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   - デジタル部 (`ref2.bits`) は `PhaseSelectGenerator.codes` と同じ式 (同期 > バースト > 画素 > ブランキング)。デジタル部を変えたら両方を直す。
     副搬送波の相は (処理の先頭の相 + 処理の先頭からの h) mod 12。処理の先頭の相は G1 を送る前に `FramePhase::begin` が書く
     (480i はフレームの半クロックの数が 12 の倍数でなく、フレームごとに 0 と 6。240p は常に 0 で書かない)。
-    G1 を送る経路 (`first_half`、`profile`、`ref1_run`) は必ず 1 回呼ぶ。
+    G1 を送る経路 (`first_half`、`profile`、`ref1_run`) は必ず 1 回呼ぶ (Ref-1 の 480i も同じ `FramePhase` を使う)。
   - フレームの先頭の前は区間 0 の終わりのコードが一定 (直流の定常状態)。`Ref2Model.simulate` (区間 0 のエッジを入れない) と同じ。
   - 画素は回路のパレットの番号 (`PIX_INDEX8`、`PIX_CODE16` の下位 6 ビット)。RGBA8・パレットの設定はエラー。
     `pixel_size` の DAC のビット数は 0。リンクで送るときもパレットの番号 (パレットは送らない)。
@@ -405,6 +406,9 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   - 回路・表・線形化を変えたら、`test_ref1_light.py` (float64 の式・線形化した鎖・非線形の鎖) と `test_native_rt.py` の
     `test_light_*` (WGSL と float64、鎖の表示をモード A と) で確かめる。
 - 試験用の `native_rt.ref1_run(pixels=…)` で、Ref-1 の生成側にフレームごとの画素 (RGBA8) を渡せる。
+- 480i の Ref-1 はフレームのサンプル数 mod 8 = 4 で、副搬送波と変調器の表の相が処理ごとに 4 進む。n mod P ≠ 0 のときだけ
+  変調器のカーネルが処理の先頭の相 FP[0] を足す (Ref-2 と同じ `FramePhase`、相の法 8。束縛はバッファの最後)。タイミングの
+  ビットは処理がフレームの倍数なので毎回同じ。モード L は 480i に対応しない (`build_light` で止める)。
 - 生成側の表の範囲外の数 (`ref1.oor`、PLAN §4.3): 変調器と出力段 (固定点の最後の回) のカーネルが u32 の累計に足す (0 に戻さない)。
   G1 の最後に `Receiver::copy_oor` で `rb_e` の後ろへ写し、遅いパスが差を取る (`OutOfRange`)。情報の `oor_mod`・`oor_out`
   (最後のフレーム)・`*_total`。表を引く式や範囲 (`lo`・`inv`・`NS`・`n0`・`n1`) を変えたら、数える条件

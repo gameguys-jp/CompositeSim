@@ -1110,6 +1110,32 @@ def test_ref2_480i_frame_phase(tmp_path):
     assert np.abs(y1 - y2.reshape(frames, n)).max() < 1e-5
 
 
+@pytest.mark.parametrize("reduce", [None, 1e-7])
+def test_ref1_480i_frame_phase(tmp_path, reduce):
+    """480i はフレームのサンプル数が 8 の倍数でなく、Ref-1 の副搬送波 (ジョンソンカウンタ) と変調器の表の相がフレームごとに
+    4 サンプル (180°) 進む。1 フレームずつ回す (処理の先頭の相を `FramePhase` が毎回書く) と、2 フレームずつ回す (相は常に同じ) のと
+    同じ出力になる (float32 の範囲。直す前は奇数のフレームで 0.8 V 違った)。"""
+    from compositesim.circuit.ref1_sim import Ref1Model, oscillator_grid
+    from compositesim.runtime.export import export_ref1
+    from compositesim.runtime.ref1_gpu import LATENCY, Ref1Gpu
+    from compositesim.timing import ntsc_480i
+
+    tm = ntsc_480i()
+    T, _ = oscillator_grid()
+    model = Ref1Model(tm, T)
+    vt = model.gen.video_timing(1.0 / (8 * T))
+    codes = np.random.default_rng(3).integers(0, 1 << model.gen.cfg.dac_bits, size=(tm.height, model.gen.cfg.width_px, 3))
+    n = vt.samples_per_frame
+    assert n % 8 == 4
+    start = vt.frame_offset(0) + LATENCY
+    for m in (1, 2):
+        export_ref1(Ref1Gpu(model, m * n, codes, start=start, passes=2, device="cpu"), tmp_path / f"f{m}", reduce=reduce)
+    frames = 4
+    y1, _ = native_rt.ref1_run(tmp_path / "f1", frames, n)
+    y2, _ = native_rt.ref1_run(tmp_path / "f2", frames // 2, 2 * n)
+    assert np.abs(np.asarray(y1) - np.asarray(y2).reshape(frames, n)).max() < 1e-5
+
+
 # ---- G1 を 1 ブロック先に送るパイプライン ----
 
 

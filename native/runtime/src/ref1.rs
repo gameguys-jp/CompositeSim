@@ -128,6 +128,8 @@ pub struct Ref1 {
     pub out_wg: u32,
     /// 線形ブロック n を F 群のカーネルに融合したか
     pub fused: bool,
+    /// 処理の先頭の副搬送波の相 (n が P の倍数でない 480i で、処理ごとに n mod P 進む。変調器のカーネルが FP[0] を足す)
+    fp: crate::ref2::FramePhase,
 }
 
 impl Ref1 {
@@ -186,7 +188,8 @@ impl Ref1 {
         gpu.write(&ya, 0, &f("ya_hist")?);
         let nl = gpu.upload("nl", &f("N0")?);
         let mtex = mod_tex(gpu);
-        let src_mod = mod_src(&k, bd, mtex)?;
+        let fp = crate::ref2::FramePhase::new(gpu, k.n % k.p, k.p);
+        let src_mod = mod_src(&k, bd, mtex, fp.moves())?;
         let pkv = bd.u32("ref1.mod_pk")?;
         let (coef, coef_tex) = if mtex {
             (None, Some(gpu.table_tex_u32("mod_pk", k.ns * k.nv, k.p * k.ns, &pkv)?))
@@ -225,6 +228,7 @@ impl Ref1 {
             src_out,
             out_wg,
             fused,
+            fp,
             a,
             b,
             nb,
@@ -244,11 +248,16 @@ impl Ref1 {
         prog.append(self.a.program(gpu, pipes, &self.bits, k.hb, &self.ya, k.hy, Some(&self.offa))?);
         // 3. 変調器
         let p = pipes.get(gpu, "ref1.mod", &self.src_mod)?;
-        match (&self.coef, &self.coef_tex) {
-            (_, Some(t)) => prog.dispatch_tex(gpu, "ref1.mod", &p, &[&self.ya, &self.bits, &self.ce, &self.kw, &self.oor], &[t], [n.div_ceil(63), 1, 1]),
-            (Some(c), None) => prog.dispatch(gpu, "ref1.mod", &p, &[&self.ya, &self.bits, c, &self.ce, &self.kw, &self.oor], [n.div_ceil(63), 1, 1]),
-            _ => unreachable!(),
+        let mut bufs: Vec<&wgpu::Buffer> = vec![&self.ya, &self.bits];
+        if let Some(c) = &self.coef {
+            bufs.push(c);
         }
+        bufs.extend([&self.ce, &self.kw, &self.oor]);
+        if self.fp.moves() {
+            bufs.push(&self.fp.buf);
+        }
+        let tex: Vec<&Tex> = self.coef_tex.iter().collect();
+        prog.dispatch_tex(gpu, "ref1.mod", &p, &bufs, &tex, [n.div_ceil(63), 1, 1]);
         // 4. 線形ブロック b
         prog.append(self.b.program(gpu, pipes, &self.ce, 0, &self.yb, 0, None)?);
         // 5. 固定点
@@ -492,7 +501,8 @@ fn mod_tex(gpu: &Gpu) -> bool {
 
 /// tex: 表をテクスチャ COEFT (束縛はバッファの後ろ) から読む。読む値と足す順はバッファと同じだが、ドライバの式の縮約の
 /// 選び方が変わり、表示が f32 の丸めの分だけ違うことがある (`test_mod_tex_matches_buffer`)。
-fn mod_src(k: &Consts, bd: &Bundle, tex: bool) -> Res<String> {
+/// fp: 処理の先頭の相 FP[0] を足す (n が P の倍数でないとき。束縛はバッファの最後、テクスチャの前)。
+fn mod_src(k: &Consts, bd: &Bundle, tex: bool, fp: bool) -> Res<String> {
     let (r, nt, nf, j) = (k.r as usize, k.nt as usize, k.nf as usize, k.j as usize);
     let slots = mod_slots(k, bd)?;
     let q0 = bd.f32("ref1.Q0")?;
@@ -533,10 +543,19 @@ fn main(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) wid
         p = k.p,
         lo = lit(k.lo),
         inv = lit(k.inv),
-        bind = if tex {
-            "@group(0) @binding(2) var<storage, read_write> CE: array<f32>;\n@group(0) @binding(3) var<storage, read_write> KW: array<vec4<f32>>;\n@group(0) @binding(4) var<storage, read_write> OOR: array<atomic<u32>>;\n@group(0) @binding(5) var COEFT: texture_2d<u32>;"
-        } else {
-            "@group(0) @binding(2) var<storage, read> COEF: array<vec4<u32>>;\n@group(0) @binding(3) var<storage, read_write> CE: array<f32>;\n@group(0) @binding(4) var<storage, read_write> KW: array<vec4<f32>>;\n@group(0) @binding(5) var<storage, read_write> OOR: array<atomic<u32>>;"
+        bind = {
+            let mut v = Vec::new();
+            if !tex {
+                v.push("var<storage, read> COEF: array<vec4<u32>>;");
+            }
+            v.extend(["var<storage, read_write> CE: array<f32>;", "var<storage, read_write> KW: array<vec4<f32>>;", "var<storage, read_write> OOR: array<atomic<u32>>;"]);
+            if fp {
+                v.push("var<storage, read> FP: array<u32>;");
+            }
+            if tex {
+                v.push("var COEFT: texture_2d<u32>;");
+            }
+            v.iter().enumerate().map(|(i, d)| format!("@group(0) @binding({}) {d}", i + 2)).collect::<Vec<_>>().join("\n")
         }
     );
     for t in 0..nt {
@@ -567,7 +586,7 @@ fn main(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) wid
             r#"      let s0 = sp{j};
       let s1 = sp{jm};
       let fac = vec4<f32>({f});
-      let ph = (u32(k + 1) + {ph0}u + {w2}u + P - 1u) % P;
+      let ph = (u32(k + 1) + {ph0}u{fpa} + {w2}u + P - 1u) % P;
       let u0 = (s0 - LO) * INV;
       oor = oor || u0 < 1.0 || u0 > f32(NS - 2);
       let i0 = clamp(i32(floor(u0)), 1, NS - 3);
@@ -582,6 +601,7 @@ fn main(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) wid
             jm = j - 1,
             f = fac.join(", "),
             ph0 = k.ph0,
+            fpa = if fp { " + FP[0]" } else { "" },
             w2 = 2 * w,
             base = if tex {
                 format!("let tr = i32(ph) * NS + i0 - 1 + ia;\n          let tc = (i1 - 1 + ib) * {};", k.nv)
@@ -1176,10 +1196,11 @@ impl Generator {
         matches!(self, Generator::Ref2(_))
     }
 
-    /// 毎回 G1 を送る前に書くフレームの定数 (Ref-2 の副搬送波の相。ほかは None)。
+    /// 毎回 G1 を送る前に書くフレームの定数 (副搬送波の相: Ref-2 と、1 回の処理で相が進む Ref-1 (480i)。ほかは None)。
     pub fn frame_phase(&self) -> Option<crate::ref2::FramePhase> {
         match self {
             Generator::Ref2(r) => Some(r.frame_phase()),
+            Generator::Full(r) if r.fp.moves() => Some(r.fp.clone()),
             _ => None,
         }
     }
