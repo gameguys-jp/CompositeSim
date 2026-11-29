@@ -38,7 +38,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   DAC のコードにまとめる) Ref-2 5.15 → 4.9 ms ほど、モード L 2.87 ms (1 GHz 換算)。
   実機の表示が PC と最大 6〜9 IRE 違い毎回も違っていたのを、同期分離のループの形を直して最大 3e-3 IRE・毎回同じにした。
   行列積のワークグループのメモリに vec4 を丸ごと書く形にして、モード C の GPU の計 16.2 → 11.2 ms ほど (1 GHz 換算。
-  59.94 Hz にそろえると 746 MHz で 15.35 ms、600 フレーム中 28 が間に合わない)。
+  59.94 Hz にそろえると 746 MHz で 15.35 ms、600 フレーム中 28 が間に合わない)。変調器の表も Adreno ではテクスチャから読んで
+  ref1.mod 3.34 → 2.77 ms (まだ 600 フレーム中 22〜28 が間に合わない)。
   次は Phase 7 の残り (Ref-3 など)。
 - 決定事項、根拠、ロードマップ、進捗は `docs/PLAN.md` にある。設計判断を変えたときは `docs/PLAN.md` も更新する。
 
@@ -376,6 +377,10 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   高さ n0) から `textureLoad` で読む (Adreno ではバッファの読み出しが L1 に乗らず、テクスチャが 1.9 倍速い。3090 Ti では遅い。
   実機の F 群は Ref-2 で 1 割速く、表が 3.9 MB のモード C は変わらない。PLAN §9)。束縛はバッファ (TAB を抜く) の後ろ (`Program::dispatch_tex`)。表を引く式 (`tab_lookup`) はバッファと足す順を
   同じにする (`test_tex_tables_match_buffer` がビット単位で比べる)。情報の `tex`。
+- 変調器 (ref1.mod) の表も、`Gpu::tex_tables` ならテクスチャ (rgba32uint、幅 NS·nv・高さ P·NS) から読む (`mod_tex`、
+  `CSRT_TEX_MOD=0/1`。実機で 3.34 → 2.77 ms。読み出しの回数で律速されている。PLAN §9)。読む値と足す順はバッファと同じだが、
+  シェーダが違うとドライバの式の縮約の選び方が変わり、ビット単位では一致しないことがある (3090 Ti のモード A で Y 1.5e-5 IRE。
+  `test_mod_tex_matches_buffer` は f32 の丸めの許容で比べる)。
 - 本番の F 群のウォームアップは 4 行 (`export.NATIVE_OUT_WARM`。CUDA 版の 8 行によらない)。誤差は 1 行で 1/300 以下に縮み、
   `test_out_warmup_converges` が全区間の先頭を float64 で流して押さえる。出力段の回路や表を変えたらこの試験で確かめる。
 - 線形ブロック n の直達項は、書き出しで F 群の DvN0・DyN1 に畳み込む (n の出力は C x だけ)。n が漸化式のブロックで、チャンクが

@@ -203,7 +203,22 @@ impl Gpu {
     /// 作った後に wgpu で 1 回読む起動を送って待つ (書き込みを済ませ、Vulkan では配置を SHADER_READ_ONLY_OPTIMAL にする。
     /// Vulkan を直接使う経路の記述子はその配置で読む)。
     pub fn table_tex(&self, label: &str, width: u32, height: u32, data: &[f32]) -> Res<Tex> {
-        if data.len() != 4 * (width * height) as usize || width == 0 || height == 0 {
+        if data.len() != 4 * (width * height) as usize {
+            return Err(format!("{label}: テクスチャの大きさが合いません"));
+        }
+        self.table_tex_fmt(label, width, height, bytemuck::cast_slice(data), wgpu::TextureFormat::Rgba32Float, "f32")
+    }
+
+    /// `table_tex` の u32 版 (rgba32uint。シェーダは texture_2d<u32> で、ビットのまま読む)。
+    pub fn table_tex_u32(&self, label: &str, width: u32, height: u32, data: &[u32]) -> Res<Tex> {
+        if data.len() != 4 * (width * height) as usize {
+            return Err(format!("{label}: テクスチャの大きさが合いません"));
+        }
+        self.table_tex_fmt(label, width, height, bytemuck::cast_slice(data), wgpu::TextureFormat::Rgba32Uint, "u32")
+    }
+
+    fn table_tex_fmt(&self, label: &str, width: u32, height: u32, data: &[u8], format: wgpu::TextureFormat, ty: &str) -> Res<Tex> {
+        if width == 0 || height == 0 {
             return Err(format!("{label}: テクスチャの大きさが合いません"));
         }
         let lim = self.device.limits().max_texture_dimension_2d;
@@ -217,7 +232,7 @@ impl Gpu {
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba32Float,
+            format,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
@@ -229,14 +244,14 @@ impl Gpu {
         };
         self.queue.write_texture(
             wgpu::TexelCopyTextureInfo { texture: &tex, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
-            bytemuck::cast_slice(data),
+            data,
             wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(16 * width), rows_per_image: Some(height) },
             size,
         );
         let module = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("tex-prime"),
             source: wgpu::ShaderSource::Wgsl(
-                "@group(0) @binding(0) var T: texture_2d<f32>;\n@group(0) @binding(1) var<storage, read_write> O: array<f32>;\n@compute @workgroup_size(1)\nfn main() { O[0] = textureLoad(T, vec2<i32>(0, 0), 0).x; }\n".into(),
+                format!("@group(0) @binding(0) var T: texture_2d<{ty}>;\n@group(0) @binding(1) var<storage, read_write> O: array<{ty}>;\n@compute @workgroup_size(1)\nfn main() {{ O[0] = textureLoad(T, vec2<i32>(0, 0), 0).x; }}\n").into(),
             ),
         });
         let p = self.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {

@@ -1163,7 +1163,9 @@ def test_chain_lookahead_host_source(tmp_path):
 
 def test_tex_tables_match_buffer(ref1_bundle, ref2_setup, tmp_path, monkeypatch):
     """出力段の F 群の表をテクスチャから読んでも (CSRT_TEX=1)、バッファから読むのと表示がビット単位で同じ
-    (Ref-1 (n を融合しない、入力 KW・YA・YB) と Ref-2 (融合、入力 YA)。Vulkan を直接使う経路 (記述子のテクスチャ) と wgpu の経路)。"""
+    (Ref-1 (n を融合しない、入力 KW・YA・YB) と Ref-2 (融合、入力 YA)。Vulkan を直接使う経路 (記述子のテクスチャ) と wgpu の経路)。
+    変調器の表はバッファのまま (CSRT_TEX_MOD=0。テクスチャ版は `test_mod_tex_matches_buffer`)。"""
+    monkeypatch.setenv("CSRT_TEX_MOD", "0")
     from compositesim.receiver import ReceiverConfig
     from compositesim.runtime.export import export_chain
 
@@ -1199,3 +1201,29 @@ def test_tex_tables_match_buffer(ref1_bundle, ref2_setup, tmp_path, monkeypatch)
                 c.close()
             for i, (x, y) in enumerate(zip(out["0"], out["1"])):
                 assert np.array_equal(x, y), (name, vk, i)
+
+
+def test_mod_tex_matches_buffer(ref1_bundle, tmp_path, monkeypatch):
+    """Ref-1 の変調器の表をテクスチャから読んでも (CSRT_TEX_MOD=1、Adreno の既定)、バッファから読むのと表示が f32 の丸めの分
+    しか違わない。読む値と足す順は同じだが、シェーダが違うとドライバの式の縮約 (a·b + c を fma にするか) の選び方が変わり、
+    ビット単位では一致しない (3090 Ti で Y 1.5e-5 IRE)。Vulkan を直接使う経路と wgpu の経路。"""
+    model1, codes = ref1_bundle[:2]
+    p1 = tmp_path / "ref1"
+    _ref1_chain(model1, codes, p1)
+    monkeypatch.setenv("CSRT_TEX", "0")
+    for vk in ("1", "0"):
+        monkeypatch.setenv("CSRT_VK", vk)
+        out = {}
+        for tex in ("0", "1"):
+            monkeypatch.setenv("CSRT_TEX_MOD", tex)
+            c = native_rt.NativeChain(p1)
+            for f in range(3):
+                c.set_pixels(_code16(_moving_box(codes, f), c.pixel_size()[2]))
+                c.step()
+            info = c.info()
+            assert info["late"] == 0 and info["oor_mod_total"] == 0, (vk, info)
+            out[tex] = (c.rgba().astype(np.int16), c.yuv())
+            c.close()
+        assert np.abs(out["0"][0] - out["1"][0]).max() <= 1, vk
+        d = np.abs(out["0"][1] - out["1"][1]).reshape(-1, 3).max(axis=0)
+        assert (d <= [1e-3, 2e-4, 2e-4]).all(), (vk, d)

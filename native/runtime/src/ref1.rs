@@ -103,7 +103,9 @@ pub struct Ref1 {
     bits: wgpu::Buffer,
     ya: wgpu::Buffer,
     offa: wgpu::Buffer,
-    coef: wgpu::Buffer,
+    /// 変調器の表 (バッファか、`mod_tex` ならテクスチャ (rgba32uint、幅 NS·nv・高さ P·NS) のどちらか)
+    coef: Option<wgpu::Buffer>,
+    coef_tex: Option<Tex>,
     ce: wgpu::Buffer,
     kw: wgpu::Buffer,
     yb: wgpu::Buffer,
@@ -183,7 +185,14 @@ impl Ref1 {
         let ya = gpu.storage("ya", 4 * 5 * (k.hy as u64 + n));
         gpu.write(&ya, 0, &f("ya_hist")?);
         let nl = gpu.upload("nl", &f("N0")?);
-        let src_mod = mod_src(&k, bd)?;
+        let mtex = mod_tex(gpu);
+        let src_mod = mod_src(&k, bd, mtex)?;
+        let pkv = bd.u32("ref1.mod_pk")?;
+        let (coef, coef_tex) = if mtex {
+            (None, Some(gpu.table_tex_u32("mod_pk", k.ns * k.nv, k.p * k.ns, &pkv)?))
+        } else {
+            (Some(gpu.upload("mod_pk", &pkv)), None)
+        };
         let (src_out, out_wg, fused) = out_kernels(&k, bd, "ref1", OutIn::Ref1, &nb, gpu.tex_tables)?;
         let (tab, tab_tex) = out_table(gpu, &k, &f("tab")?)?;
         Ok(Ref1 {
@@ -195,7 +204,8 @@ impl Ref1 {
             bits,
             ya,
             offa: gpu.upload("off_a", &f("off_a")?),
-            coef: gpu.upload("mod_pk", &bd.u32("ref1.mod_pk")?),
+            coef,
+            coef_tex,
             ce: gpu.storage("ce", 4 * k.r as u64 * n),
             kw: gpu.storage("kw", 16 * (k.warm as u64 + n)),
             yb: gpu.storage("yb", 12 * n),
@@ -234,7 +244,11 @@ impl Ref1 {
         prog.append(self.a.program(gpu, pipes, &self.bits, k.hb, &self.ya, k.hy, Some(&self.offa))?);
         // 3. 変調器
         let p = pipes.get(gpu, "ref1.mod", &self.src_mod)?;
-        prog.dispatch(gpu, "ref1.mod", &p, &[&self.ya, &self.bits, &self.coef, &self.ce, &self.kw, &self.oor], [n.div_ceil(63), 1, 1]);
+        match (&self.coef, &self.coef_tex) {
+            (_, Some(t)) => prog.dispatch_tex(gpu, "ref1.mod", &p, &[&self.ya, &self.bits, &self.ce, &self.kw, &self.oor], &[t], [n.div_ceil(63), 1, 1]),
+            (Some(c), None) => prog.dispatch(gpu, "ref1.mod", &p, &[&self.ya, &self.bits, c, &self.ce, &self.kw, &self.oor], [n.div_ceil(63), 1, 1]),
+            _ => unreachable!(),
+        }
         // 4. 線形ブロック b
         prog.append(self.b.program(gpu, pipes, &self.ce, 0, &self.yb, 0, None)?);
         // 5. 固定点
@@ -467,7 +481,18 @@ fn mod_slots(k: &Consts, bd: &Bundle) -> Res<Vec<ModSlot>> {
         .collect()
 }
 
-fn mod_src(k: &Consts, bd: &Bundle) -> Res<String> {
+/// 変調器の表をテクスチャから読むか (既定は `Gpu::tex_tables`。調整用に環境変数 CSRT_TEX_MOD = 0 / 1)
+fn mod_tex(gpu: &Gpu) -> bool {
+    match std::env::var("CSRT_TEX_MOD").as_deref() {
+        Ok("0") => false,
+        Ok("1") => true,
+        _ => gpu.tex_tables,
+    }
+}
+
+/// tex: 表をテクスチャ COEFT (束縛はバッファの後ろ) から読む。読む値と足す順はバッファと同じだが、ドライバの式の縮約の
+/// 選び方が変わり、表示が f32 の丸めの分だけ違うことがある (`test_mod_tex_matches_buffer`)。
+fn mod_src(k: &Consts, bd: &Bundle, tex: bool) -> Res<String> {
     let (r, nt, nf, j) = (k.r as usize, k.nt as usize, k.nf as usize, k.j as usize);
     let slots = mod_slots(k, bd)?;
     let q0 = bd.f32("ref1.Q0")?;
@@ -481,10 +506,7 @@ fn mod_src(k: &Consts, bd: &Bundle) -> Res<String> {
         s,
         r#"@group(0) @binding(0) var<storage, read> YA: array<f32>;
 @group(0) @binding(1) var<storage, read> BITS: array<u32>;
-@group(0) @binding(2) var<storage, read> COEF: array<vec4<u32>>;
-@group(0) @binding(3) var<storage, read_write> CE: array<f32>;
-@group(0) @binding(4) var<storage, read_write> KW: array<vec4<f32>>;
-@group(0) @binding(5) var<storage, read_write> OOR: array<atomic<u32>>;
+{bind}
 const N: i32 = {n};
 const HY: i32 = {hy};
 const HB: i32 = {hb};
@@ -510,7 +532,12 @@ fn main(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) wid
         ns = k.ns,
         p = k.p,
         lo = lit(k.lo),
-        inv = lit(k.inv)
+        inv = lit(k.inv),
+        bind = if tex {
+            "@group(0) @binding(2) var<storage, read_write> CE: array<f32>;\n@group(0) @binding(3) var<storage, read_write> KW: array<vec4<f32>>;\n@group(0) @binding(4) var<storage, read_write> OOR: array<atomic<u32>>;\n@group(0) @binding(5) var COEFT: texture_2d<u32>;"
+        } else {
+            "@group(0) @binding(2) var<storage, read> COEF: array<vec4<u32>>;\n@group(0) @binding(3) var<storage, read_write> CE: array<f32>;\n@group(0) @binding(4) var<storage, read_write> KW: array<vec4<f32>>;\n@group(0) @binding(5) var<storage, read_write> OOR: array<atomic<u32>>;"
+        }
     );
     for t in 0..nt {
         let _ = writeln!(s, "  var tot{t} = 0.0;");
@@ -551,12 +578,16 @@ fn main(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) wid
       for (var ia = 0; ia < 4; ia = ia + 1) {{
         for (var ib = 0; ib < 4; ib = ib + 1) {{
           let wf = (wa[ia] * wb[ib]) * fac;
-          let base = u32(((i32(ph) * NS + i0 - 1 + ia) * NS + i1 - 1 + ib) * {nv});"#,
+          {base}"#,
             jm = j - 1,
             f = fac.join(", "),
             ph0 = k.ph0,
             w2 = 2 * w,
-            nv = k.nv
+            base = if tex {
+                format!("let tr = i32(ph) * NS + i0 - 1 + ia;\n          let tc = (i1 - 1 + ib) * {};", k.nv)
+            } else {
+                format!("let base = u32(((i32(ph) * NS + i0 - 1 + ia) * NS + i1 - 1 + ib) * {});", k.nv)
+            }
         );
         // 詰めた項 (チャンネル t、成分 jc): tot_t += (wab · fac_jc) · 係数。fac_0 = 1 (F)。
         // 16 ビットの項 qq: bitcast<f32>(qq | 0x4b000000) = 2^23 + qq を fma(·, 2^e, −(2^23 + 2^15) · 2^e) で
@@ -565,7 +596,11 @@ fn main(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) wid
             if quad.iter().all(|q| matches!(q, ModSlot::Pad)) {
                 continue;
             }
-            let _ = writeln!(s, "          let c{v} = COEF[base + {v}u];");
+            if tex {
+                let _ = writeln!(s, "          let c{v} = textureLoad(COEFT, vec2<i32>(tc + {v}, tr), 0);");
+            } else {
+                let _ = writeln!(s, "          let c{v} = COEF[base + {v}u];");
+            }
             for (e, sl) in quad.iter().enumerate() {
                 let x = V4[e];
                 match *sl {
