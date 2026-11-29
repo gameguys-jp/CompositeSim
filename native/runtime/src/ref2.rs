@@ -93,7 +93,7 @@ impl Ref2 {
         gpu.write(&ya, 0, &f("ya_hist")?);
         let src_bits = bits_src(bd, &k)?;
         let fp = FramePhase { buf: gpu.storage("frame_phase", 16), inc: (3 * k.n / 2) % 12, k: 0 };
-        let (src_out, out_wg, fused) = out_kernels(&k, bd, "ref2", OutIn::Ya { p }, &nb, gpu.tex_tables)?;
+        let (src_out, out_wg, fused) = out_kernels(&k, bd, "ref2", OutIn::Ya { p }, &nb, gpu.tex_tables, gpu.adreno)?;
         let (tab, tab_tex) = out_table(gpu, &k, &f("tab")?)?;
         Ok(Ref2 {
             n: k.n,

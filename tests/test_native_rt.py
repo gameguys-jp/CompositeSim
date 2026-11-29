@@ -414,6 +414,22 @@ def test_ref1_reduced_matches_cuda(ref1_bundle, ref1_reduced):
     assert np.abs(y - yc).max() / np.ptp(y_ref) < 3e-6
 
 
+def test_ref1_out_batch_rows_identical(ref1_bundle, ref1_reduced, monkeypatch):
+    """出力段の F 群 (n を融合) の、まとめて読み書きする行数 B (Adreno で表が大きいと既定 4、ほかは 2) と
+    ワークグループの大きさ W を変えても、生成側の出力がビット単位で同じ (足す順は変わらない)。"""
+    n = ref1_bundle[2]
+    out = {}
+    for wg, b in (("32", "2"), ("32", "4"), ("32", "3"), ("16", "4")):
+        monkeypatch.setenv("CSRT_OUT_WG", wg)
+        monkeypatch.setenv("CSRT_OUT_B", b)
+        y, info = native_rt.ref1_run(ref1_reduced[0], 2, n)
+        assert info["fused"]
+        out[wg, b] = y
+    base = out["32", "2"]
+    for key, y in out.items():
+        assert np.array_equal(y, base), key
+
+
 def test_ref1_fused_scene_cut(ref1_bundle, ref1_reduced, tmp_path):
     """縮めた Ref-1 (線形ブロック n を出力段の F 群のカーネルに融合、固定点 2 回) を、場面の切り替わり
     (カラーバー → 白 → 黒 → カラーバー。固定点の 1 回目の誤差が最も大きい) で、融合しない固定点 4 回と比べる。

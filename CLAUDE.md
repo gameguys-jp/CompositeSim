@@ -39,7 +39,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   実機の表示が PC と最大 6〜9 IRE 違い毎回も違っていたのを、同期分離のループの形を直して最大 3e-3 IRE・毎回同じにした。
   行列積のワークグループのメモリに vec4 を丸ごと書く形にして、モード C の GPU の計 16.2 → 11.2 ms ほど (1 GHz 換算。
   59.94 Hz にそろえると 746 MHz で 15.35 ms、600 フレーム中 28 が間に合わない)。変調器の表も Adreno ではテクスチャから読んで
-  ref1.mod 3.34 → 2.77 ms (まだ 600 フレーム中 22〜28 が間に合わない)。
+  ref1.mod 3.34 → 2.77 ms、Adreno で表が大きいとき出力段の F 群のまとめて読む行を 4 にして F 群 1.88 → 1.43 ms。
+  モード C は 59.94 Hz で 600 フレーム中 0〜4 が間に合わない (前は 22〜28)。
   次は Phase 7 の残り (Ref-3 など)。
 - 決定事項、根拠、ロードマップ、進捗は `docs/PLAN.md` にある。設計判断を変えたときは `docs/PLAN.md` も更新する。
 
@@ -372,7 +373,9 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 - 出力段の F 群 (`ref1.out`、1 スレッド = 1 区間) は、ワークグループの区間の次の B 行の入出力をワークグループのメモリにまとめて
   読み書きする (スレッドごとに離れた行を読むと遅い)。本番の区間は 28 (`export.NATIVE_OUT_SEG`)、W は n を融合するとき 32・
   しないとき 16、B は融合するとき 2・しないとき 8 (`CSRT_OUT_WG`・`CSRT_OUT_B`。融合の B 2 は Adreno で 4 割速く、PC はほぼ同じ。PLAN §9)。
-  ワークグループのメモリは 16 KB 以内 (wgpu の既定の下限)。
+  ただし Adreno (`Gpu::adreno`) で表が 1 MB を超える (Ref-1 の 3.9 MB) と、融合の B は 4 (実機のモード C で F 群 2 回 1.88 →
+  1.43 ms。Ref-2 の 0.25 MB の表は B 2 が速く、3090 Ti は B 4 で遅い)。B と W を変えても結果はビット単位で同じ
+  (`test_ref1_out_batch_rows_identical`)。ワークグループのメモリは 16 KB 以内 (wgpu の既定の下限)。
 - 出力段の F 群の表は、`Gpu::tex_tables` (Qualcomm のアダプタで既定、`CSRT_TEX=0/1`) ならテクスチャ (rgba32float、幅 n1・
   高さ n0) から `textureLoad` で読む (Adreno ではバッファの読み出しが L1 に乗らず、テクスチャが 1.9 倍速い。3090 Ti では遅い。
   実機の F 群は Ref-2 で 1 割速く、表が 3.9 MB のモード C は変わらない。PLAN §9)。束縛はバッファ (TAB を抜く) の後ろ (`Program::dispatch_tex`)。表を引く式 (`tab_lookup`) はバッファと足す順を

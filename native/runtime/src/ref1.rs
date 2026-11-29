@@ -193,7 +193,7 @@ impl Ref1 {
         } else {
             (Some(gpu.upload("mod_pk", &pkv)), None)
         };
-        let (src_out, out_wg, fused) = out_kernels(&k, bd, "ref1", OutIn::Ref1, &nb, gpu.tex_tables)?;
+        let (src_out, out_wg, fused) = out_kernels(&k, bd, "ref1", OutIn::Ref1, &nb, gpu.tex_tables, gpu.adreno)?;
         let (tab, tab_tex) = out_table(gpu, &k, &f("tab")?)?;
         Ok(Ref1 {
             n: k.n,
@@ -695,7 +695,8 @@ pub(crate) enum OutIn {
 
 /// 出力段の F 群のカーネル (最初のフレームか、2 回目以降か の 4 通り)、ワークグループの大きさ、線形ブロック n を融合したか。
 /// tex: 表をテクスチャから読む (`Gpu::tex_tables`。束縛は TAB を抜いた残りのバッファの後ろ)。
-pub(crate) fn out_kernels(k: &Consts, bd: &Bundle, pre: &str, inp: OutIn, nb: &LinearBlock, tex: bool) -> Res<([String; 4], u32, bool)> {
+/// adreno: Adreno のアダプタ (表が大きいときの B の既定)。
+pub(crate) fn out_kernels(k: &Consts, bd: &Bundle, pre: &str, inp: OutIn, nb: &LinearBlock, tex: bool, adreno: bool) -> Res<([String; 4], u32, bool)> {
     // 線形ブロック n の融合: 漸化式のブロックで、チャンクが区間と同じ (行 0 から)、入力は遅れのない N、直達項は 0
     let rf = if nb.l == k.seg && nb.s == k.n / k.seg && nb.h == 0 { nb.rec_fuse(4) } else { None };
     let fz = rf.as_ref().map(|r| (r, nb.c));
@@ -705,9 +706,12 @@ pub(crate) fn out_kernels(k: &Consts, bd: &Bundle, pre: &str, inp: OutIn, nb: &L
     // - RTX 3090 Ti: 融合は B 8 と B 2 がほぼ同じ (Ref-2 90 → 94 µs、モード C 167 → 150 µs)。融合しない (モード A) は B 2 で遅い
     //   (200 → 255 µs)。
     // - Adreno (Snapdragon G3x Gen 2): Ref-2 の F 群が B 8 → 2 で 1 GHz 換算 1.92 → 1.17 ms。モード C (1 GHz) は変わらない。
+    //   表が大きい (3.9 MB の Ref-1) と B 4 が速い: モード C の F 群 2 回が B 2 → 4 で 1.88 → 1.43 ms (680 MHz の計測どうし)。
+    //   表が小さい (0.25 MB の Ref-2) と B 2 が速い (B 4 で 1.02 → 1.22 ms)。RTX 3090 Ti のモード C は B 4 で遅い (74 → 94 µs)。
     // 共有メモリは (融合なら 36 B、しないなら 52 B) × W × (B | 1)
+    let big = k.n0 as u64 * k.n1 as u64 * 16 > 1 << 20;
     let out_wg = env("CSRT_OUT_WG", if fz.is_some() { 32 } else { 16 });
-    let out_blk = env("CSRT_OUT_B", if fz.is_some() { 2 } else { 8 });
+    let out_blk = env("CSRT_OUT_B", if fz.is_none() { 8 } else if adreno && big { 4 } else { 2 });
     let slot_b = if fz.is_some() { 36 } else { 52 };
     if out_wg == 0 || out_blk == 0 || slot_b * out_wg * (out_blk | 1) > OUT_SHARED_MAX {
         return Err(format!("{pre}: 出力段のワークグループのメモリが 16 KB を超えます (CSRT_OUT_WG・CSRT_OUT_B)"));

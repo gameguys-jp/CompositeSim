@@ -59,6 +59,8 @@ pub struct Gpu {
     /// 表を引くカーネル (出力段の F 群) の表をテクスチャから読む。Adreno ではバッファの読み出しが L1 に乗らず、テクスチャが
     /// 1.9 倍速い (RTX 3090 Ti では 3 割遅い。PLAN §9)。既定は Qualcomm のアダプタだけ、環境変数 CSRT_TEX = 0 / 1 で変える
     pub tex_tables: bool,
+    /// Adreno (Qualcomm) のアダプタか (カーネルの形の既定を選ぶ)
+    pub adreno: bool,
 }
 
 /// 読むだけの表のテクスチャ (rgba32float、`Gpu::table_tex`)。シェーダはバッファの束縛の後ろの番号で `textureLoad` する。
@@ -127,13 +129,15 @@ impl Gpu {
         if let Some(d) = &vk {
             timestamps = d.timestamps();
         }
+        let adreno = ai.vendor == 0x5143 || ai.name.contains("Adreno");
         let tex_tables = match std::env::var("CSRT_TEX").ok().as_deref() {
             Some("0") => false,
             Some("1") => true,
-            _ => ai.vendor == 0x5143 || ai.name.contains("Adreno"),
+            _ => adreno,
         };
         Ok(Arc::new(Gpu {
             tex_tables,
+            adreno,
             info: format!(
                 "{} ({:?}, {:?}{})",
                 ai.name,
