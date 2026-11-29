@@ -40,7 +40,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   行列積のワークグループのメモリに vec4 を丸ごと書く形にして、モード C の GPU の計 16.2 → 11.2 ms ほど (1 GHz 換算。
   59.94 Hz にそろえると 746 MHz で 15.35 ms、600 フレーム中 28 が間に合わない)。変調器の表も Adreno ではテクスチャから読んで
   ref1.mod 3.34 → 2.77 ms、Adreno で表が大きいとき出力段の F 群のまとめて読む行を 4 にして F 群 1.88 → 1.43 ms。
-  モード C は 59.94 Hz で 600 フレーム中 0〜4 が間に合わない (前は 22〜28)。
+  漸化式の rec_k の内側のループを 8 行までにして、モード C は 59.94 Hz で 600 フレームすべて間に合う (3 回。前は 22〜28 が落ちた)。
   次は Phase 7 の残り (Ref-3 など)。
 - 決定事項、根拠、ロードマップ、進捗は `docs/PLAN.md` にある。設計判断を変えたときは `docs/PLAN.md` も更新する。
 
