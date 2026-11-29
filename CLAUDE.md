@@ -34,7 +34,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   実機 (Snapdragon G3x Gen 2、AYANEO Pocket S) で測った: Ref-2 とモード L は 59.94 Hz に間に合う (1 GHz に換算した GPU の計
   6.3・4.0 ms)、モード C は間に合わない (16.5 ms)。携帯機の調速器は GPU が空く時間があるとクロックを上げない (PLAN §9)。
   パイプラインで次のフレームの G1 を前のフレームの後半より先に送り (調速器がクロックを上げる)、Adreno 向けにカーネルの形を
-  調整して (共有メモリを減らす) Ref-2 5.15 ms、モード L 2.87 ms (1 GHz 換算)。
+  調整して (共有メモリを減らす。出力段の表は Adreno ではテクスチャから読む) Ref-2 5.03 ms、モード L 2.87 ms (1 GHz 換算)。
   次は Phase 7 の残り (Ref-3 など)。
 - 決定事項、根拠、ロードマップ、進捗は `docs/PLAN.md` にある。設計判断を変えたときは `docs/PLAN.md` も更新する。
 
@@ -356,7 +356,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   ワークグループのメモリは 16 KB 以内 (wgpu の既定の下限)。
 - 出力段の F 群の表は、`Gpu::tex_tables` (Qualcomm のアダプタで既定、`CSRT_TEX=0/1`) ならテクスチャ (rgba32float、幅 n1・
   高さ n0) から `textureLoad` で読む (Adreno ではバッファの読み出しが L1 に乗らず、テクスチャが 1.9 倍速い。3090 Ti では遅い。
-  PLAN §9)。束縛はバッファ (TAB を抜く) の後ろ (`Program::dispatch_tex`)。表を引く式 (`tab_lookup`) はバッファと足す順を
+  実機の F 群は Ref-2 で 1 割速く、表が 3.9 MB のモード C は変わらない。PLAN §9)。束縛はバッファ (TAB を抜く) の後ろ (`Program::dispatch_tex`)。表を引く式 (`tab_lookup`) はバッファと足す順を
   同じにする (`test_tex_tables_match_buffer` がビット単位で比べる)。情報の `tex`。
 - 本番の F 群のウォームアップは 4 行 (`export.NATIVE_OUT_WARM`。CUDA 版の 8 行によらない)。誤差は 1 行で 1/300 以下に縮み、
   `test_out_warmup_converges` が全区間の先頭を float64 で流して押さえる。出力段の回路や表を変えたらこの試験で確かめる。
