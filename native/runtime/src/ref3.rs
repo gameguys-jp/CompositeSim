@@ -32,6 +32,8 @@ pub struct Clamp {
     nc: u32,
     hb: u32,
     src_map: String,
+    /// 相で変わるクランプの係数の表 (`map_src_phased`。None なら係数はシェーダに焼き込む)
+    clc: Option<wgpu::Buffer>,
     /// 線形ブロック x (V_x → a の出力に足す)
     pub x: LinearBlock,
     /// モード C (x の入力は ΔV で、チャンクの先頭の V_x を直達で足す)
@@ -55,9 +57,24 @@ impl Clamp {
         let e = f("E")?;
         let c = f("C")?;
         let (bf, bfr, bff) = (u("bf")?, u("bfr")?, u("bff")?);
-        if e.len() != 4 || lags != 3 || c.len() != (4 * lags * dac_bits) as usize || hb < lags || bf.max(bfr).max(bff) >= 32 {
+        // 相で変わるクランプ (fc85): パターン = 4 · 相 + 種類、相は処理の先頭からのサンプル mod ph
+        let ph = if bd.has_scalar("ref3.ph") { u("ph")? } else { 1 };
+        if ph == 0 || !n.is_multiple_of(ph) || (ph > 1 && dac_bits != 4) {
+            return Err("ref3: クランプの相の周期が想定外 (n の約数、DAC は 4 ビット)".into());
+        }
+        let np = 4 * ph as usize;
+        if e.len() != np || lags != 3 || c.len() != np * (lags * dac_bits) as usize || hb < lags || bf.max(bfr).max(bff) >= 32 {
             return Err("ref3: クランプの係数の大きさが合いません".into());
         }
+        // 相の表 CLC: パターンごとに vec4 が 4 つ [遅れ 0・1・2 の C (ビット 0..3)、(E, 0, 0, 0)] (`map_src_phased`)
+        let clc = (ph > 1).then(|| {
+            let mut v = vec![0.0f32; np * 16];
+            for p in 0..np {
+                v[p * 16..p * 16 + 12].copy_from_slice(&c[p * 12..p * 12 + 12]);
+                v[p * 16 + 12] = e[p];
+            }
+            gpu.upload("ref3.clc", &v)
+        });
         let mut x = LinearBlock::load(gpu, bd, "x")?;
         let dc = x.n_dir() == 3;
         if x.n() != n || x.p != 5 || x.n_sig != 3 || !(x.n_dir() == 0 || (dc && x.h == 0)) || x.bits || !x.acc || x.h > hv {
@@ -81,7 +98,8 @@ impl Clamp {
             n,
             nc,
             hb,
-            src_map: map_src(&e, &c, dac_bits, pix_shift, (bf, bfr, bff), None),
+            src_map: if ph > 1 { map_src_phased(ph, pix_shift, (bf, bfr, bff)) } else { map_src(&e, &c, dac_bits, pix_shift, (bf, bfr, bff), None) },
+            clc,
             x,
             dc,
             ca: gpu.storage("ref3.ca", 16 * nc as u64),
@@ -91,9 +109,18 @@ impl Clamp {
         })
     }
 
-    /// WGSL: 写像 cl_map (語の遅れ 0..2 → (E, R))、合成 cl_comb、ワークグループの走査 cl_scan (CLS を使う)。
-    pub fn map_src(&self) -> &str {
-        &self.src_map
+    /// WGSL: 写像 cl_map (語の遅れ 0..2 とサンプルの番号 → (E, R))、合成 cl_comb、ワークグループの走査 cl_scan (CLS を使う)。
+    /// 相で変わるクランプなら、係数の表 CLC の束縛 (番号 binding) も宣言する (束縛は `extra` をバッファの後ろに)。
+    pub fn map_src(&self, binding: u32) -> String {
+        match self.clc {
+            Some(_) => format!("@group(0) @binding({binding}) var<storage, read> CLC: array<vec4<f32>>;\n{}", self.src_map),
+            None => self.src_map.clone(),
+        }
+    }
+
+    /// cl_map を使うカーネルの束縛の後ろに足すバッファ (相の表)。
+    pub fn extra(&self) -> Option<&wgpu::Buffer> {
+        self.clc.as_ref()
     }
 
     /// cl2 → cl3 → 線形ブロック x (a の出力 ya の行 hy に足す)。ビットのカーネル (CA を書く) と a の後に置く。
@@ -103,7 +130,9 @@ impl Clamp {
         let p = pipes.get(gpu, "ref3.cl2", &self.cl2_src())?;
         prog.dispatch(gpu, "ref3.cl2", &p, &[&self.ca, &self.vs, &self.vc], [1, 1, 1]);
         let p = pipes.get(gpu, "ref3.cl3", &self.cl3_src())?;
-        prog.dispatch(gpu, "ref3.cl3", &p, &[bits, &self.vs, &self.vxb], [self.nc, 1, 1]);
+        let mut bufs = vec![bits, &self.vs, &self.vxb];
+        bufs.extend(self.extra());
+        prog.dispatch(gpu, "ref3.cl3", &p, &bufs, [self.nc, 1, 1]);
         prog.append(self.x.program(gpu, pipes, &self.vxb, self.hv, ya, hy, None)?);
         Ok(prog)
     }
@@ -117,7 +146,11 @@ impl Clamp {
     }
 
     fn cl2_src(&self) -> String {
-        cl2_src(self.nc, &self.src_map)
+        if self.clc.is_some() {
+            cl2_src(self.nc, &comb_src()) // (cl_map は使わない。相の表を束縛しない)
+        } else {
+            cl2_src(self.nc, &self.src_map)
+        }
     }
 
     fn cl3_src(&self) -> String {
@@ -131,7 +164,7 @@ fn main(@builtin(global_invocation_id) g: vec3<u32>, @builtin(local_invocation_i
   let i = g.x;
   let valid = i < {n}u;
   var m = vec4<f32>(0.0);
-  if (valid) {{ m = cl_map(BITS[{hb}u + i], BITS[{hb}u + i - 1u], BITS[{hb}u + i - 2u]); }}
+  if (valid) {{ m = cl_map(BITS[{hb}u + i], BITS[{hb}u + i - 1u], BITS[{hb}u + i - 2u], i); }}
   let a = cl_scan(lid.x, m);
 {prev}  if (valid) {{
     let v = VS[wid.x].xyz * (1.0 - a.x) + a.yzw;
@@ -139,7 +172,7 @@ fn main(@builtin(global_invocation_id) g: vec3<u32>, @builtin(local_invocation_i
 {store}  }}
 }}
 "#,
-            map = self.src_map,
+            map = self.map_src(3),
             wg = CL_WG,
             n = self.n,
             hb = self.hb,
@@ -225,13 +258,9 @@ fn main(@builtin(local_invocation_id) lid: vec3<u32>) {{
     )
 }
 
-/// e: パターンごとの E (4)、c: (パターン 4、遅れ 3、ビット B) の R の係数 (論理の電圧を掛けたもの)。
-/// dev: Some((pv, rref)) なら偏差の写像 (Ref-3 の軽い版): 語のビット pv が立つ (画素がある) サンプルの遅れの項から、
-/// 基準のコードの分 rref[(パターン, 遅れ)] を引く (画素のないサンプルは語のコードが 0 で、項は 0)。
-pub fn map_src(e: &[f32], c: &[f32], bb: u32, sh: u32, (bf, bfr, bff): (u32, u32, u32), dev: Option<(u32, &[f32])>) -> String {
-    let mut s = String::new();
-    let _ = write!(
-        s,
+/// 写像の合成 cl_comb とワークグループの走査 cl_scan (CLS を使う)。
+pub fn comb_src() -> String {
+    format!(
         r#"var<workgroup> CLS: array<vec4<f32>, {wg}>;
 // 写像の合成: 先に a、後に b
 fn cl_comb(a: vec4<f32>, b: vec4<f32>) -> vec4<f32> {{
@@ -251,13 +280,55 @@ fn cl_scan(l: u32, m: vec4<f32>) -> vec4<f32> {{
   }}
   return v;
 }}
-// サンプル k の写像 (E, R): w0・w1・w2 は語の遅れ 0・1・2
-fn cl_map(w0: u32, w1: u32, w2: u32) -> vec4<f32> {{
+"#,
+        wg = CL_WG
+    )
+}
+
+/// 相で変わるクランプ (fc85) の写像 cl_map (+ cl_comb・cl_scan)。係数は表 CLC (束縛はカーネルごとに `Clamp::decl`):
+/// パターン p = 4 (i mod ph) + 種類 (0 外、1 中、2 入り、3 出) ごとに vec4 が 4 つ [遅れ 0・1・2 の C (ビット 0..3)、(E, 0, 0, 0)]。
+/// i は処理の先頭からのサンプルの番号 (相 0 が処理の先頭)。DAC は 4 ビット。
+pub fn map_src_phased(ph: u32, sh: u32, (bf, bfr, bff): (u32, u32, u32)) -> String {
+    let mut s = comb_src();
+    let _ = write!(
+        s,
+        r#"// サンプル i の写像 (E, R): w0・w1・w2 は語の遅れ 0・1・2
+fn cl_bits(w: u32, sh: u32) -> vec4<f32> {{
+  let c = w >> sh;
+  return vec4<f32>(f32(c & 1u), f32((c >> 1u) & 1u), f32((c >> 2u) & 1u), f32((c >> 3u) & 1u));
+}}
+fn cl_map(w0: u32, w1: u32, w2: u32, i: u32) -> vec4<f32> {{
+  let p = select(select(select(0u, 1u, ((w0 >> {bf}u) & 1u) != 0u), 3u, ((w0 >> {bff}u) & 1u) != 0u), 2u, ((w0 >> {bfr}u) & 1u) != 0u);
+  let b = ((i % {ph}u) * 4u + p) * 4u;
+  let c0 = CLC[b];
+  let c1 = CLC[b + 1u];
+  let c2 = CLC[b + 2u];
+  let e = CLC[b + 3u].x;
+  var r = vec3<f32>(0.0);
+"#
+    );
+    for ch in 0..3u32 {
+        let o = sh + 4 * ch;
+        let _ = writeln!(s, "  r[{ch}] = dot(c0, cl_bits(w0, {o}u)) + dot(c1, cl_bits(w1, {o}u)) + dot(c2, cl_bits(w2, {o}u));");
+    }
+    let _ = writeln!(s, "  return vec4<f32>(e, r);\n}}");
+    s
+}
+
+/// e: パターンごとの E (4)、c: (パターン 4、遅れ 3、ビット B) の R の係数 (論理の電圧を掛けたもの)。
+/// dev: Some((pv, rref)) なら偏差の写像 (Ref-3 の軽い版): 語のビット pv が立つ (画素がある) サンプルの遅れの項から、
+/// 基準のコードの分 rref[(パターン, 遅れ)] を引く (画素のないサンプルは語のコードが 0 で、項は 0)。
+/// cl_map の i (サンプルの番号) は使わない (相で変わる形 `map_src_phased` とそろえた)。
+pub fn map_src(e: &[f32], c: &[f32], bb: u32, sh: u32, (bf, bfr, bff): (u32, u32, u32), dev: Option<(u32, &[f32])>) -> String {
+    let mut s = comb_src();
+    let _ = write!(
+        s,
+        r#"// サンプル k の写像 (E, R): w0・w1・w2 は語の遅れ 0・1・2
+fn cl_map(w0: u32, w1: u32, w2: u32, i: u32) -> vec4<f32> {{
   let p = select(select(select(0u, 1u, ((w0 >> {bf}u) & 1u) != 0u), 3u, ((w0 >> {bff}u) & 1u) != 0u), 2u, ((w0 >> {bfr}u) & 1u) != 0u);
   let ph = vec4<f32>(f32(p == 0u), f32(p == 1u), f32(p == 2u), f32(p == 3u));
   let e = dot(ph, vec4<f32>({e0}, {e1}, {e2}, {e3}));
 "#,
-        wg = CL_WG,
         e0 = lit(e[0]),
         e1 = lit(e[1]),
         e2 = lit(e[2]),
@@ -284,7 +355,7 @@ fn cl_map(w0: u32, w1: u32, w2: u32) -> vec4<f32> {{
 }
 
 /// ビットのカーネル (クランプあり): 語を書き、ワークグループの 256 サンプルの写像の合成を CA に書く。
-/// 束縛は Ref-1 のビットのカーネルの後ろに CA。code: 画素のコードの関数 (`ref1::code_src`)。
+/// 束縛は Ref-1 のビットのカーネルの後ろに CA (と相の表、`Clamp::map_src(7)`)。code: 画素のコードの関数 (`ref1::code_src`)。
 pub fn bits_clamp_src(n: u32, hb: u32, bb: u32, sh: u32, code: &str, map: &str) -> String {
     format!(
         r#"@group(0) @binding(0) var<storage, read> TB: array<u32>;
@@ -320,7 +391,7 @@ fn main(@builtin(global_invocation_id) g: vec3<u32>, @builtin(local_invocation_i
   if (l < 2u) {{ WS[l] = word(i32(i) - 2); }}
   workgroupBarrier();
   var m = vec4<f32>(0.0);
-  if (valid) {{ m = cl_map(WS[l + 2u], WS[l + 1u], WS[l]); }}
+  if (valid) {{ m = cl_map(WS[l + 2u], WS[l + 1u], WS[l], i); }}
   let a = cl_scan(l, m);
   if (l == {last}u) {{ CA[wid.x] = a; }}
 }}

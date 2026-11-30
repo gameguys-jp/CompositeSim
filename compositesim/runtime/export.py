@@ -64,26 +64,40 @@ class BundleWriter:
 
 
 def chunk_matrices(sys: TapSystem, L: int) -> dict:
-    """窓の行に並べた Tw ((L + H)·n_sig, L·p)、K ((L + H)·n_sig, d)、P (d, L·p) (`ChunkedLinear` と同じ)。"""
+    """窓の行に並べた Tw ((L + H)·n_sig, L·p)、K ((L + H)·n_sig, d)、P (d, L·p) (`ChunkedLinear` と同じ)。
+    相で変わる系 (`TapSystem.Bph`) は、チャンクの中の区間 jj を相 jj mod P の B・D で駆動する (L は P の倍数)。"""
     A, B, C, D = (np.asarray(m, dtype=float) for m in (sys.A, sys.B, sys.C, sys.D))
     d, m, p = A.shape[0], B.shape[1], C.shape[0]
     n_sig = 1 + max(s for s, _ in sys.taps)
     H = max(lag for _, lag in sys.taps)
     if H > L or min(lag for _, lag in sys.taps) < 0:
         raise ValueError("タップの遅れは 0 以上、チャンク長以下")
+    Pn = sys.period
+    if L % Pn:
+        raise ValueError(f"チャンク長 {L} が入力の行列の相の周期 {Pn} の倍数ではありません")
     Ak = np.empty((L + 1, d, d))
     Ak[0] = np.eye(d)
     for i in range(1, L + 1):
         Ak[i] = A @ Ak[i - 1]
     CA = np.einsum("od,kde->koe", C, Ak[:L])  # C A^k
-    AB = np.einsum("kde,ej->kdj", Ak[:L], B)  # A^k B
-    h = np.einsum("od,kdj->koj", C, AB)
     Tm = np.zeros((L, m, L, p))
-    for k in range(L):
-        Tm[k, :, k, :] = D.T
-        for jj in range(k):
-            Tm[jj, :, k, :] = h[k - 1 - jj].T
-    K3 = AB[::-1].transpose(0, 2, 1)  # (L, m, d): K[jj, j] = A^{L−1−jj} B[:, j]
+    if Pn == 1:
+        AB = np.einsum("kde,ej->kdj", Ak[:L], B)  # A^k B
+        h = np.einsum("od,kdj->koj", C, AB)
+        for k in range(L):
+            Tm[k, :, k, :] = D.T
+            for jj in range(k):
+                Tm[jj, :, k, :] = h[k - 1 - jj].T
+        K3 = AB[::-1].transpose(0, 2, 1)  # (L, m, d): K[jj, j] = A^{L−1−jj} B[:, j]
+    else:
+        ABp = np.einsum("kde,qej->qkdj", Ak[:L], np.asarray(sys.Bph, dtype=float))  # (P, L, d, m): A^k B_q
+        hp = np.einsum("od,qkdj->qkoj", C, ABp)
+        Dph = np.asarray(sys.Dph, dtype=float)
+        for k in range(L):
+            Tm[k, :, k, :] = Dph[k % Pn].T
+            for jj in range(k):
+                Tm[jj, :, k, :] = hp[jj % Pn, k - 1 - jj].T
+        K3 = np.stack([ABp[jj % Pn, L - 1 - jj].T for jj in range(L)])  # (L, m, d)
     Tw = np.zeros((L + H, n_sig, L, p))
     Kw = np.zeros((L + H, n_sig, d))
     for j, (sg, lag) in enumerate(sys.taps):
@@ -231,6 +245,10 @@ def linear_block(bw: BundleWriter, name: str, sys: TapSystem, n: int, L: int, x0
     """
     if n % L:
         raise ValueError(f"n = {n} がチャンク長 {L} で割り切れません")
+    if sys.period > 1:  # 相で変わる系は行列積 (係数をシェーダに焼き込む漸化式は時不変だけ)
+        if rec:
+            raise ValueError(f"{name}: 入力の行列が相で変わる系は漸化式にできません")
+        rec = False
     cm = chunk_matrices(sys, L)
     A = np.asarray(sys.A, dtype=float)
     d, p = A.shape[0], sys.C.shape[0]
@@ -551,6 +569,8 @@ def _fac_bound(g, K: int = 2048) -> np.ndarray:
     from ..circuit.ref1 import V_LOGIC
 
     sa = g.sys_a
+    if sa.period > 1:
+        return _fac_bound_phased(g, K)
     sub = TapSystem(sa.A, sa.B, np.asarray(sa.C)[:2], np.asarray(sa.D)[:2], sa.taps)
     h = _impulse(sub, K)  # (K, 2, タップ)
     tail = _tail_l1(sub, K)
@@ -585,6 +605,55 @@ def _fac_bound(g, K: int = 2048) -> np.ndarray:
         # 尾 (K 以降) は区切りを使わずに: 差の尾 ≤ 2 × 応答の尾 (前置の補正の係数の和 1 + 4/12 も掛ける)
         tot += 2 * (1 + 4 / 12) * tail.sum(axis=1)
         out[jj - 1] = V_LOGIC * tot.max()
+    if hasattr(g, "fac_extra"):
+        out = out + g.fac_extra(J)
+    return out
+
+
+def _fac_bound_phased(g, K: int = 2048) -> np.ndarray:
+    """`_fac_bound` の、線形ブロック a の入力の行列が相で変わる (fc85、`TapSystem.Bph`) ときの形。
+
+    出力のサンプル m (相 φ) の入力のサンプル m − e への核は、行 m − i (相 (φ − i) mod P) の B・D で駆動したもの
+    H_φ[i] = h^{(φ−i) mod P}[i] をタップの遅れだけずらして信号ごとに足したもの。前置の補正は隣の出力の相の核で、
+    差 s'[k−1−jj] − s'[k−1] は相 (k − 1 − jj) と (k − 1) の核の差。fc85 の画素や同期の続く長さは 5〜6 サンプルで
+    格子にそろわないので、電源 cc 以外のビットは 1 サンプルごとに変わりうるとする (緩いが正しい上限)。出力の相の最大をとる。
+    尾 (K 以降) は相ごとの応答の尾の和で押さえる。
+    """
+    from ..circuit.ref1 import V_LOGIC
+
+    sa = g.sys_a
+    Pn = sa.period
+    Bph, Dph = np.asarray(sa.Bph, dtype=float), np.asarray(sa.Dph, dtype=float)[:, :2]
+    C2 = np.asarray(sa.C, dtype=float)[:2]
+    subs = [TapSystem(sa.A, Bph[q], C2, Dph[q], sa.taps) for q in range(Pn)]
+    h = np.stack([_impulse(s, K) for s in subs])  # (P, K, 2, タップ)
+    tail = sum(_tail_l1(s, K) for s in subs)  # (2, タップ)
+    names = g.sig_names
+    nsig = len(names)
+    # G[φ, e + 2, :, sg]: 出力の相 φ のサンプル m の、入力 b_sg[m − e] の係数 (前後に余白 2)
+    G = np.zeros((Pn, K + 4, 2, nsig))
+    i = np.arange(K)
+    for phi in range(Pn):
+        hq = h[(phi - i) % Pn, i]  # (K, 2, タップ)
+        for j, (sg, lag) in enumerate(sa.taps):
+            G[phi, lag + 2 : lag + 2 + K, :, sg] += hq[:, :, j][: K + 2 - lag]
+    # 前置の補正 s'[m] = s[m] − (s[m+1] − 2 s[m] + s[m−1]) / 12 (s[m ± 1] は隣の相の核を 1 ずらしたもの)
+    Gp = G.copy()
+    nxt, prv = np.roll(G, -1, axis=0), np.roll(G, 1, axis=0)
+    Gp[:, 1:-1] = G[:, 1:-1] - (nxt[:, 2:] - 2 * G[:, 1:-1] + prv[:, :-2]) / 12
+    J = g.mod_coef.shape[-1]
+    sig = [sg for sg, nm in enumerate(names) if nm != "cc"]
+    out = np.zeros(J - 1)
+    for jj in range(1, J):
+        best = np.zeros(2)
+        for phi in range(Pn):  # φ = (k − 1) mod P
+            dG = -Gp[phi].copy()
+            dG[jj:] += Gp[(phi - jj) % Pn][:-jj]
+            col = dG[:, :, sig]  # (K + 4, 2, 信号)
+            tot = np.maximum(np.clip(col, 0, None).sum(axis=(0, 2)), np.clip(-col, 0, None).sum(axis=(0, 2)))
+            best = np.maximum(best, tot)
+        best = best + 2 * (1 + 4 / 12) * tail.sum(axis=1)
+        out[jj - 1] = V_LOGIC * best.max()
     if hasattr(g, "fac_extra"):
         out = out + g.fac_extra(J)
     return out
@@ -761,8 +830,9 @@ def export_ref1(g, path: str | Path | None, seg: int | None = None, bw: BundleWr
     Dn = np.asarray(sn.D, dtype=float)  # (3, NN)
     sn = TapSystem(sn.A, sn.B, sn.C, np.zeros_like(Dn), sn.taps)
     blocks["n"] = (sn, xn)
-    # 縮めたとき: n は漸化式のブロックになるので、チャンクを F 群の区間にそろえて融合する
-    ch = {"a": divisor_near(n, NATIVE_CHUNK_A, even=True)}
+    # 縮めたとき: n は漸化式のブロックになるので、チャンクを F 群の区間にそろえて融合する。
+    # a の入力の行列が相で変わる (fc85) なら、チャンクは相の周期の倍数 (`chunk_matrices`)
+    ch = {"a": divisor_near(n, NATIVE_CHUNK_A, even=True, mult=sa.period)}
     if reduce:
         ch["n"] = seg
         ch["b"] = divisor_near(n, NATIVE_CHUNK_B, mult=4)
@@ -799,6 +869,13 @@ def export_ref1(g, path: str | Path | None, seg: int | None = None, bw: BundleWr
     bw.array(k("wl_w"), V_LOGIC * g.BF_logic)  # (タップ, |F|)
     bw.array(k("wl_taps"), np.array(g.taps_a, dtype=np.int64).reshape(-1, 2), "u32")
     bw.array(k("wl_op"), g._v_op_taps() @ g.BF_logic)
+    Pe = int(getattr(g, "edge_P", 1))  # 区間内のエッジの位置の相の周期 (fc85)。F 群への論理入力の重みも相ごと (相 0 は wl_w)
+    if Pe > 1:
+        wop = g._v_op_taps() @ g.BF_logic_ph
+        if np.abs(wop - wop[0]).max() > 1e-12 * max(np.abs(wop).max(), 1e-300):
+            raise ValueError("F 群の動作点の駆動が相で変わります")
+        bw.array(k("wl_wp"), V_LOGIC * g.BF_logic_ph)  # (相, タップ, |F|)
+        bw.scalar(k("wl_ph"), Pe)
     bw.array(k("off_a"), g.off_a)
     # ---- 出力段の F 群 ----
     F, oi = g.F, g.oi
@@ -881,12 +958,17 @@ def export_ref3(sp, path: str | Path | None, seg: int | None = None, bw: BundleW
         xd = linear_block(bw, "x", sx, n, Lx, x0, hist, max_terms=_terms(Lx), rec=False)
     bw.scalar("x.acc", 1)
     k = lambda s: f"ref3.{s}"
-    bw.array(k("E"), sp.clamp_E)
-    bw.array(k("C"), sp.clamp_C)  # (4, 3, B)
+    bw.array(k("E"), sp.clamp_E)  # (相 · 4)
+    bw.array(k("C"), sp.clamp_C)  # (相 · 4, 3, B)。パターン = 4 · 相 + 種類 (相は処理の先頭からのサンプル mod ph)
     bw.array(k("vc"), np.append(sp.V0, 0.0))
     bw.array(k("vx_hist"), np.tile(sp.V0, (HV, 1)))
     S = sp.S
-    for nm, v in {"HV": HV, "bf": S["bf"], "bfr": S["bfr"], "bff": S["bff"], "lags": sp.clamp_C.shape[1]}.items():
+    sc = {"HV": HV, "bf": S["bf"], "bfr": S["bfr"], "bff": S["bff"], "lags": sp.clamp_C.shape[1]}
+    if sp.edge_P > 1:
+        if sp.n % sp.edge_P:
+            raise ValueError("フレームの長さが相の周期の倍数ではありません")
+        sc["ph"] = sp.edge_P
+    for nm, v in sc.items():
         bw.scalar(k(nm), v)
     dims["dims"]["x"] = {a: b for a, b in xd.items() if not isinstance(b, np.ndarray)} | {"d": sx.d, "d_full": sp.sys_x.d,
                                                                                          "bound": float(xbound)}  # fmt: skip
@@ -1115,10 +1197,8 @@ def export_receiver(path: str | Path | None, fs: float, config, n: int, lag: int
     if n % (2 * dec) or lag % 2:
         raise ValueError("n は 2·dec の倍数、lag は偶数")
     n2 = n // dec
-    if light_rx:
+    if light_rx or n2 % L:  # (fc85 のフレーム 477,888 サンプルは 35 で割り切れない)
         L = divisor_near(n2, L)
-    if n2 % L:
-        raise ValueError("n はチャンク長の倍数")
     own = bw is None
     bw = BundleWriter() if own else bw
     h = foh_compensator()
@@ -1155,7 +1235,7 @@ def export_receiver(path: str | Path | None, fs: float, config, n: int, lag: int
     bw.array(k("comb2_f"), f2)
     if light_rx:
         bw.array(k("hb"), rx.hb)
-    bw.array(k("th"), (rx.h_sample0 + xf * rx.h_span) / rx.P_nom, "f64")
+    bw.array(k("th"), (rx.h_sample0 + xf * rx.h_span) / rx.P_v, "f64")  # 走査の位相 (表示のライン周期 P_v で)
     bw.array(k("sp_params"), params_from_receiver(rx), "f64")
     bw.array(k("ct0"), [ct.t[0], ct.phi[0], ct.omega[0], ct.gain[0], float(ct.on[0])], "f64")
     bw.array(k("cl0"), [rx.clamp_t[0], rx.clamp_v[0]], "f64")
@@ -1165,7 +1245,7 @@ def export_receiver(path: str | Path | None, fs: float, config, n: int, lag: int
         "s": cfg.contrast / VOLTS_PER_IRE, "br": cfg.brightness, "hue": np.radians(cfg.hue_deg), "clamp": int(cfg.clamp),
         "inv_tau_clamp": 1.0 / rx.tau_clamp, "n_y": rx.ny_rows if light_rx else rx.n_y,
         "d_out": rx.d_out4 if light_rx else rx.d_out, "dec": dec, "phy": phy, "comb2_off": off2, "nf2": len(f2),
-        "hc2": off2 + len(f2) - 1 if comb else 1, "P_nom": rx.P_nom, "KR": KR, "KB": KB, "U_SCALE": U_SCALE,
+        "hc2": off2 + len(f2) - 1 if comb else 1, "P_nom": rx.P_v, "KR": KR, "KB": KB, "U_SCALE": U_SCALE,
         "V_SCALE": V_SCALE, "W": W, "H2": 2 * int(cfg.height),
         "lnr": -1.0 / (cfg.sync_tip_tau * fs), "slice": cfg.sync_slice, "hyst": cfg.sync_hyst, "ML": max_lines, "MD": max_draw,
         "max_edges": max_edges,

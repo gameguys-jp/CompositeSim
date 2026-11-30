@@ -288,6 +288,7 @@ impl Edges {
 }
 
 pub struct SlowPath {
+    /// 表示の 1 ラインの周期 (`Receiver.P_v` = fs / f_h。縦の行の間隔)
     p_nom: f64,
     // V 積分
     v_tau: f64,

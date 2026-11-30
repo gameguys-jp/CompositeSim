@@ -205,7 +205,7 @@ fn main(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) wid
   for (var q = 0u; q < {p}u; q = q + 1u) {{
     let j = l * {p}u + q;
     var a = vec4<f32>(0.0);
-    if (i0 + j < {n}u) {{ a = cl_map(WS[j + 2u], WS[j + 1u], WS[j]); }}
+    if (i0 + j < {n}u) {{ a = cl_map(WS[j + 2u], WS[j + 1u], WS[j], i0 + j); }}
     m = cl_comb(m, a);
   }}
   let a = cl_scan(l, m);

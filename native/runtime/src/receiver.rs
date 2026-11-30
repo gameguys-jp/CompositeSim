@@ -43,6 +43,7 @@ struct Consts {
     inv_tau: f32,
     ny: u32,
     d_out: f64,
+    /// 表示の 1 ラインの周期 (`Receiver.P_v` = fs / f_h。走査の位相 th の基準)
     p_nom: f64,
     w: u32,
     h2: u32,

@@ -1281,6 +1281,93 @@ def test_ref3_480i_frame_phase(tmp_path):
     assert np.abs(y1 - y2.reshape(frames, n)).max() < 1e-5
 
 
+FC85_LINES = 14  # 生成側の比較のライン数 (処理の先頭 (ライン 1 の中ほど) から: 垂直同期、同期・バースト・クランプ、雑音の帯)
+
+
+@pytest.fixture(scope="module")
+def fc85_setup():
+    """fc85 のタイミングの Ref-3 (dot_phase 3)、絵 (カラーバーと、最初のラインの近くに雑音の帯)、本番の形に分けたもの。"""
+    from compositesim.circuit.fc85 import Fc85Config, Fc85Model
+    from compositesim.circuit.ref1_sim import oscillator_grid
+    from compositesim.patterns import color_bars
+    from compositesim.runtime.fc85_rt import fc85_split
+
+    T, _ = oscillator_grid()
+    model = Fc85Model(T, Fc85Config(dot_phase=3))
+    c = model.gen.cfg
+    codes = model.gen.quantize(color_bars(c.width_px, c.height, 0.75))
+    codes[4:12, c.pic_x[0] : c.pic_x[1]] = np.random.default_rng(7).integers(0, 16, (8, c.width_px, 3))
+    return model, codes, fc85_split(model, codes)
+
+
+def test_fc85_split_matches_model(fc85_setup):
+    """fc85 の本番の形 (区間内のエッジの位置がサンプルの相 mod 16 で変わる分を、線形ブロック a の相ごとの入力の行列、クランプの
+    相ごとの係数、F 群への相ごとの重みにしたもの) を float64 で逐次に解くと、Fc85Model (表) と一致する。"""
+    model, codes, sp = fc85_setup
+    n = FC85_LINES * model.gen.samples_per_line
+    assert sp.edge_P == 16 and sp.sys_a.period == 16 and sp.clamp_tail < 1e-13  # 実測 1.9e-14
+    y, det = sp.simulate(codes, n, detail=True)
+    r = model.simulate(sp.start, n, codes, method="table")
+    assert np.abs(r.vx).max() > 1e-4
+    assert np.abs(det["vx"].T - r.vx).max() < 1e-12  # 実測 1e-13 (雑音の絵)
+    assert np.abs(det["s"].T - r.vs).max() < 1e-12
+    assert np.abs(y - r.y).max() < 1e-9  # 実測 1.7e-11
+
+
+@pytest.mark.parametrize("tol", [None, 1e-7])
+def test_fc85_native_matches_split(fc85_setup, tmp_path, tol):
+    """fc85 の本番のランタイム (モード A と C) の最初のフレームが、分けた形の float64 の逐次と一致する (相ごとの行列を畳んだ
+    行列積、相の表を引くクランプ、相ごとの重みの F 群への駆動)。モード C は縮約と変調器の表の弱い項の上限 (各 tol) の分を足す。"""
+    from compositesim.runtime.export import export_ref3
+    from compositesim.runtime.ref1_gpu import LATENCY
+
+    model, codes, sp = fc85_setup
+    d = export_ref3(sp, tmp_path, reduce=tol)["dims"]
+    assert d["a"]["L"] % 16 == 0
+    if tol is not None:
+        assert d["a"]["d"] < 0.7 * d["a"]["d_full"] and d["x"]["bound"] <= tol and d["mod"]["bound"] <= tol  # a: 実測 62 → 37
+    y, info = native_rt.ref1_run(tmp_path, 1, sp.n, checked=True)
+    assert info["oor"] == [[0, 0]]
+    n = FC85_LINES * model.gen.samples_per_line
+    yr = sp.simulate(codes, n)
+    e = np.abs(y.reshape(-1)[LATENCY:n] - yr[: n - LATENCY])
+    assert e.max() < (1e-6 if tol is None else 4 * tol + 2e-6)  # 実測 2.2e-7 V (A)、5.5e-7 V (C)
+
+
+def test_fc85_chain_display(fc85_setup, tmp_path):
+    """fc85 の鎖 (生成側 → 受像機、トラップ) の表示: ドット x・ライン y は列 2 (x − 22)・行 2 (y − 19) (fc85 の窓。輝度の縁は
+    エンコーダの回路の遅れで 1.56 ドット右に出る)。240p なので毎フィールド偶数の行だけに描く (受像機の表示のライン周期を fc85 の
+    228 fsc に合わせないと、フィールドの途中で奇数の行に移る)。画素はラスタ全体 (342 × 262) の DAC のコード (u16)。"""
+    from compositesim.runtime.export import export_chain
+
+    model, codes, sp = fc85_setup
+    gen = model.gen
+    fsc = 1.0 / (8 * model.T)
+    rcfg = gen.receiver_config(fsc, width=640)
+    d = export_chain(tmp_path, 1.0 / model.T, sp.n, receiver=rcfg, ref1=sp)
+    assert d["source"] == "ref3" and (d["rx"]["H2"], d["rx"]["W"]) == (480, 640)
+    box = np.zeros_like(codes)
+    box[60:200, 100:200] = 15  # ライン 60〜199、ドット 100〜199 の白
+    nc = native_rt.NativeChain(tmp_path)
+    try:
+        assert nc.pixel_size() == (342, 262, 4)
+        nc.set_pixels(_code16(box, 4))
+        for _ in range(4):
+            nc.step()
+        Y = nc.yuv()[..., 0]
+    finally:
+        nc.close()
+    assert np.all(Y[1::2] == 0)  # 奇数の行は描かない
+    row = lambda line: 2 * (line - 19)  # noqa: E731
+    col = lambda dot: 2 * (dot - 22)  # noqa: E731
+    inner = Y[row(64) : row(196) : 2, col(104) : col(196)]
+    assert inner.min() > 90  # 実測 94.9 (白 100 IRE)
+    for r in (row(56), row(203)):
+        assert np.abs(Y[r, col(104) : col(196)]).max() < 5  # 実測 0.7
+    for cc in (col(96), col(204)):
+        assert np.abs(Y[row(64) : row(196) : 2, cc]).max() < 5  # 実測 0.5・0.6
+
+
 @pytest.fixture(scope="module")
 def light3_model(ref3_setup):
     from compositesim.circuit.ref3_light import build_light3

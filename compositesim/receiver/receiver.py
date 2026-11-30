@@ -279,6 +279,10 @@ class Receiver:
         self.fs = float(fs)
         T = 1.0 / fs
         self.P_nom = fs / F_H_NOMINAL
+        # 表示の 1 ラインの周期 (縦の行の間隔と横の走査の振幅の基準)。工場での調整で設定のライン周波数 f_h に合わせる
+        # (規格の f_h なら P_nom と同じ。fc85 の 228 fsc / ラインで P_nom を使うと、行が 1 ラインで 0.22 % ずれて
+        # フィールドの途中で偶奇が入れ替わる)
+        self.P_v = fs / cfg.f_h
         sec = fs  # 秒 → サンプル
 
         # ---- 回路 ----
@@ -511,7 +515,7 @@ class Receiver:
             self.field_index += 1
             self.field_start = t_v
             self._field_meta[self.field_index] = (t_v, synced)
-        y_pos = (res.t_ref_new - t_v) / self.P_nom
+        y_pos = (res.t_ref_new - t_v) / self.P_v
         r2 = int(np.floor(2 * (y_pos - cfg.v_top) + 0.5))
         if not (0 <= r2 < 2 * cfg.height):
             r2 = -1
@@ -558,7 +562,7 @@ class Receiver:
         while self.pending:
             ln = self.pending[0]
             if ln.row >= 0:
-                th = (self.h_sample0 + xf * self.h_span) / self.P_nom  # 走査の位相 (標準の周期で)
+                th = (self.h_sample0 + xf * self.h_span) / self.P_v  # 走査の位相 (調整したライン周期で)
                 t = ln.t_scan + th * ln.period + self.d_out
                 if np.ceil(t[-1]) + 3 > self.s2:
                     break
@@ -618,7 +622,7 @@ class Receiver:
         self.b1.trim(max(keep1, self.b1.start))
         if self.pending:
             ln = self.pending[0]
-            keep2 = int(ln.t_scan + self.h_sample0 * ln.period / self.P_nom + self.d_out) - 64
+            keep2 = int(ln.t_scan + self.h_sample0 * ln.period / self.P_v + self.d_out) - 64
         else:
             keep2 = self.s2 - 64
         self.b2.trim(max(min(keep2, self.s2 - 64), self.b2.start))

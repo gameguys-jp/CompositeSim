@@ -19,7 +19,7 @@ from ..timing import VOLTS_PER_IRE
 CRATE = Path(__file__).resolve().parents[2] / "native" / "slowpath"
 LIB_NAME = {"win32": "compositesim_slow.dll", "darwin": "libcompositesim_slow.dylib"}.get(sys.platform, "libcompositesim_slow.so")
 
-# パラメータの順番 (lib.rs の `SlowPath::from_params` と同じ)
+# パラメータの順番 (lib.rs の `SlowPath::from_params` と同じ)。p_nom は表示の 1 ラインの周期 (`Receiver.P_v`、縦の行の間隔)
 PARAMS = [
     "p_nom", "v_tau", "v_thr", "v_rearm", "v_period", "v_window", "v_t_start",
     "afc_p0", "afc_w", "afc_w_nom", "afc_a", "afc_b", "afc_p_min", "afc_p_max", "afc_t_ref", "afc_win_start", "afc_p",
@@ -94,7 +94,7 @@ def params_from_receiver(rx) -> np.ndarray:
     w_lo, w_hi = (r * cfg.sync_width * fs for r in cfg.afc_vgate_width)
     need_o = max(cfg.clamp_window[1], cfg.burst_gate[1] + rx.d_c1 / fs) * fs
     p = {
-        "p_nom": rx.P_nom, "v_tau": vint.tau, "v_thr": vint.thr, "v_rearm": vint.rearm,
+        "p_nom": rx.P_v, "v_tau": vint.tau, "v_thr": vint.thr, "v_rearm": vint.rearm,
         "v_period": vosc.period, "v_window": vosc.window, "v_t_start": vosc.t_start,
         "afc_p0": afc.P0, "afc_w": afc.W, "afc_w_nom": afc.w_nom, "afc_a": afc.a, "afc_b": afc.b,
         "afc_p_min": afc.P_min, "afc_p_max": afc.P_max, "afc_t_ref": afc.t_ref, "afc_win_start": afc.win_start, "afc_p": afc.P,

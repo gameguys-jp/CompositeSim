@@ -566,6 +566,33 @@ def cmd_runtime(args: argparse.Namespace) -> None:
               f"F 群 {len(sp.F)}、クランプの DAC の RC を畳んだ誤差 {sp.clamp_tail:.1e} V)")  # fmt: skip
         _runtime_native(args, sp, fs, n, ChannelConfig(**ch_kw), cfg, timing.lines_per_frame % 2 == 1, t0, codes=codes)
         return
+    elif args.source == "fc85":
+        if not args.native:
+            raise SystemExit("fc85 は本番のランタイム (--native) だけ")
+        if args.light is not None:
+            raise SystemExit("fc85 のモード L はまだありません")
+        from .circuit.fc85 import Fc85Config, Fc85Model
+        from .circuit.ref1_sim import oscillator_grid
+        from .runtime.fc85_rt import fc85_split
+        from .timing import FSC_NTSC
+
+        cfg85 = Fc85Config(dot_phase=args.dot_phase)
+        T = oscillator_grid(log=print)[0] if args.grid == "osc" else 1.0 / (8 * FSC_NTSC)
+        model = Fc85Model(T, cfg85, log=print)
+        gen = model.gen
+        fsc = 1.0 / (8 * T)
+        codes = gen.quantize(_make_input(args, cfg85.height, gen.picture_window(fsc)[1]))
+        n = gen.samples_per_frame
+        fs = 1.0 / T
+        if rx_kw["yc"] == "comb":
+            raise SystemExit("fc85 は 1 ラインが 228 fsc で、くし形は使えない (--yc trap)")
+        cfg = gen.receiver_config(fsc, width=args.out_width, **rx_kw)
+        sp = fc85_split(model, codes, passes=args.passes or 2)
+        print(f"信号源: fc85 のタイミングの Ref-3 (dot_phase {cfg85.dot_phase}、格子 {args.grid}、固定点 {sp.passes} 回、"
+              f"線形ブロック a・x の状態 {sp.sys_a.d}・{sp.sys_x.d}、エッジの相 {sp.edge_P}、F 群 {len(sp.F)}、"
+              f"クランプの DAC の RC を畳んだ誤差 {sp.clamp_tail:.1e} V)")  # fmt: skip
+        _runtime_native(args, sp, fs, n, ChannelConfig(**ch_kw), cfg, False, t0, codes=codes)
+        return
     elif args.source == "ref2":
         if not args.native:
             raise SystemExit("Ref-2 は本番のランタイム (--native) だけ")
@@ -834,7 +861,9 @@ def main() -> None:
     rc.set_defaults(func=cmd_receive)
 
     ru = sub.add_parser("runtime", help="実時間ランタイム (GPU + Rust の遅いパス) で回し、1 フレームあたりの時間を測る")
-    ru.add_argument("--source", default="ref1", choices=["ref1", "ref2", "ref3", "l0"], help="ref2・ref3 は本番のランタイム (--native) だけ")
+    ru.add_argument("--source", default="ref1", choices=["ref1", "ref2", "ref3", "fc85", "l0"],
+                    help="ref2・ref3・fc85 は本番のランタイム (--native) だけ")  # fmt: skip
+    ru.add_argument("--dot-phase", type=int, default=0, help="fc85: ドット 0 の主クロック K (0〜11、K と K + 6 は同じ)")
     ru.add_argument("--pattern", default="bars75", help="bars75 | bars100 | ramp | multiburst | smooth | palette (ref2: パレットの全色)")
     ru.add_argument("--image", help="入力画像のパス")
     ru.add_argument("--timing", default="240p", choices=sorted(TIMINGS))

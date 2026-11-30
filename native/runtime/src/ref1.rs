@@ -257,7 +257,8 @@ impl Ref1 {
         let src = match &self.clamp {
             Some(cl) => {
                 bufs.push(&cl.ca);
-                crate::ref3::bits_clamp_src(n, k.hb, k.dac_bits, k.pix_shift, &code_src(k.dac_bits), cl.map_src())
+                bufs.extend(cl.extra());
+                crate::ref3::bits_clamp_src(n, k.hb, k.dac_bits, k.pix_shift, &code_src(k.dac_bits), &cl.map_src(7))
             }
             None => bits_src(k),
         };
@@ -536,6 +537,13 @@ fn mod_src(k: &Consts, bd: &Bundle, tex: bool, fp: bool) -> Res<String> {
     let wlw = bd.f32("ref1.wl_w")?; // (タップ, F)
     let taps = bd.u32("ref1.wl_taps")?;
     let wlop = bd.f32("ref1.wl_op")?;
+    // 区間内のエッジの位置が相で変わる (fc85): F 群への論理入力の重みも相ごと (相, タップ, F)。相は語のサンプルの処理の先頭からの番号 mod wph
+    let wph = if bd.has_scalar("ref1.wl_ph") { bd.uint("ref1.wl_ph")? } else { 1 };
+    let ntap = taps.len() / 2;
+    let wlp = if wph > 1 { bd.f32("ref1.wl_wp")? } else { Vec::new() };
+    if wph == 0 || wph > 32 || !k.n.is_multiple_of(wph) || (wph > 1 && wlp.len() != wph as usize * ntap * nf) {
+        return Err("ref1: F 群への論理入力の相の重みの大きさが合いません".into());
+    }
     let mut s = String::new();
     let _ = write!(
         s,
@@ -686,14 +694,42 @@ fn main(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) wid
     let _ = writeln!(s, "    let bn = BITS[u32(HB + k - 2)];\n    let bp = BITS[u32(HB + k - 3)];");
     let op: Vec<String> = (0..4).map(|d| if d < nf { lit(-wlop[d]) } else { "0.0".into() }).collect();
     let _ = writeln!(s, "    var kw = vec4<f32>({});", op.join(", "));
+    let v4 = |row: &[f32]| format!("vec4<f32>({})", (0..4).map(|d| if d < nf { lit(row[d]) } else { "0.0".into() }).collect::<Vec<_>>().join(", "));
+    if wph > 1 {
+        // 語 bn のサンプル (k − 2) の相の印
+        let _ = writeln!(s, "    let phm = 1u << (u32(k + {}) % {wph}u);", wph - 2);
+    }
     for (ti, tp) in taps.chunks(2).enumerate() {
-        let row = &wlw[ti * nf..(ti + 1) * nf];
-        if row.iter().all(|v| *v == 0.0) {
-            continue;
-        }
-        let v: Vec<String> = (0..4).map(|d| if d < nf { lit(row[d]) } else { "0.0".into() }).collect();
         let b = if tp[1] == 0 { "bn" } else { "bp" };
-        let _ = writeln!(s, "    kw = kw + f32(({b} >> {}u) & 1u) * vec4<f32>({});", tp[0], v.join(", "));
+        let w = if wph > 1 {
+            // 同じ重みの相をまとめる (最も多い重みを既定にして、ほかは相の印で選ぶ)
+            let mut groups: Vec<(Vec<u32>, u32)> = Vec::new();
+            for q in 0..wph {
+                let o = (q as usize * ntap + ti) * nf;
+                let row: Vec<u32> = wlp[o..o + nf].iter().map(|v| v.to_bits()).collect();
+                match groups.iter_mut().find(|g| g.0 == row) {
+                    Some(g) => g.1 |= 1 << q,
+                    None => groups.push((row, 1 << q)),
+                }
+            }
+            groups.sort_by_key(|g| std::cmp::Reverse(g.1.count_ones()));
+            let row = |g: &(Vec<u32>, u32)| g.0.iter().map(|v| f32::from_bits(*v)).collect::<Vec<_>>();
+            if groups.len() == 1 && row(&groups[0]).iter().all(|v| *v == 0.0) {
+                continue;
+            }
+            let mut e = v4(&row(&groups[0]));
+            for g in &groups[1..] {
+                e = format!("select({e}, {}, (phm & {}u) != 0u)", v4(&row(g)), g.1);
+            }
+            e
+        } else {
+            let row = &wlw[ti * nf..(ti + 1) * nf];
+            if row.iter().all(|v| *v == 0.0) {
+                continue;
+            }
+            v4(row)
+        };
+        let _ = writeln!(s, "    kw = kw + f32(({b} >> {}u) & 1u) * {w};", tp[0]);
     }
     let cev = names("ce", r);
     let wfv: Vec<String> = (0..4).map(|d| if d < nf { dot(&wf[d * r..(d + 1) * r], &cev) } else { "0.0".into() }).collect();

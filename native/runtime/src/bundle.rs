@@ -30,6 +30,10 @@ impl Bundle {
         self.meta["arrays"].get(name).is_some()
     }
 
+    pub fn has_scalar(&self, name: &str) -> bool {
+        self.meta["scalars"].get(name).is_some()
+    }
+
     pub fn shape(&self, name: &str) -> Res<Vec<usize>> {
         Ok(self.entry(name)?["shape"].as_array().ok_or("shape")?.iter().map(|v| v.as_u64().unwrap_or(0) as usize).collect())
     }

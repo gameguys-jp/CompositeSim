@@ -34,23 +34,53 @@ from ..circuit.discretize import DiscreteFoh, DiscreteModal
 
 @dataclass
 class TapSystem:
-    """入力のタップに対する実数の状態空間。taps[j] = (信号の番号, 遅れ (サンプル))。"""
+    """入力のタップに対する実数の状態空間。taps[j] = (信号の番号, 遅れ (サンプル))。
+
+    Bph・Dph: 入力の行列がサンプルの相で変わる系 (fc85 のように区間内のエッジの位置が相で決まる論理入力)。(P, d, m)・(P, p, m) で、
+    処理の先頭からのサンプル k の区間は Bph[k mod P]・Dph[k mod P] で駆動する (B・D は相 0 の値)。チャンク長は P の倍数にする。
+    """
 
     A: np.ndarray
     B: np.ndarray
     C: np.ndarray
     D: np.ndarray
     taps: list[tuple[int, int]]
+    Bph: np.ndarray | None = None
+    Dph: np.ndarray | None = None
 
     @property
     def d(self) -> int:
         return self.A.shape[0]
 
+    @property
+    def period(self) -> int:
+        """入力の行列の相の周期 (時不変なら 1)。"""
+        return 1 if self.Bph is None else int(self.Bph.shape[0])
+
+    def b_at(self, k: int) -> np.ndarray:
+        return self.B if self.Bph is None else self.Bph[k % self.period]
+
+    def d_at(self, k: int) -> np.ndarray:
+        return self.D if self.Dph is None else self.Dph[k % self.period]
+
     def steady_state(self, v0: np.ndarray) -> np.ndarray:
-        """一定のタップ入力 v0 での定常状態。"""
+        """一定のタップ入力 v0 での定常状態 (相で変わる系は、どの相でも駆動が同じであること)。"""
         if self.d == 0:
             return np.zeros(0)
-        return np.linalg.solve(np.eye(self.d) - self.A, self.B @ v0)
+        u = self.B @ v0
+        if self.Bph is not None:
+            us = self.Bph @ v0
+            if np.abs(us - u).max() > 1e-12 * max(np.abs(u).max(), 1e-300):
+                raise ValueError("一定の入力でも駆動が相で変わります")
+        return np.linalg.solve(np.eye(self.d) - self.A, u)
+
+
+def phased(A: np.ndarray, Bph: np.ndarray, C: np.ndarray, Dph: np.ndarray, taps: list[tuple[int, int]]) -> TapSystem:
+    """相ごとの入力の行列 Bph (P, d, m)・Dph (P, p, m) の系 (P = 1 なら時不変)。"""
+    Bph, Dph = np.asarray(Bph, dtype=float), np.asarray(Dph, dtype=float)
+    if Bph.shape[0] == 1:
+        return TapSystem(A, Bph[0], C, Dph[0], taps)
+    return TapSystem(A, Bph[0], C, Dph[0], taps, Bph, Dph)
 
 
 def _real(dm: DiscreteModal, Gam: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
@@ -124,19 +154,22 @@ def stack(systems: list[TapSystem]) -> TapSystem:
     A = scipy.linalg.block_diag(*[s.A for s in systems]) if any(s.d for s in systems) else np.zeros((0, 0))
     d_tot = A.shape[0]
     p_tot = sum(s.C.shape[0] for s in systems)
-    B = np.zeros((d_tot, len(taps)))
+    P = int(np.lcm.reduce([s.period for s in systems]))
+    B = np.zeros((P, d_tot, len(taps)))
     C = np.zeros((p_tot, d_tot))
-    D = np.zeros((p_tot, len(taps)))
+    D = np.zeros((P, p_tot, len(taps)))
     r = o = 0
     for s in systems:
-        for j, t in enumerate(s.taps):
-            i = taps.index(t)
-            B[r : r + s.d, i] += s.B[:, j]
-            D[o : o + s.C.shape[0], i] += s.D[:, j]
+        for q in range(P):
+            Bq, Dq = s.b_at(q), s.d_at(q)
+            for j, t in enumerate(s.taps):
+                i = taps.index(t)
+                B[q, r : r + s.d, i] += Bq[:, j]
+                D[q, o : o + s.C.shape[0], i] += Dq[:, j]
         C[o : o + s.C.shape[0], r : r + s.d] = s.C
         r += s.d
         o += s.C.shape[0]
-    return TapSystem(A, B, C, D, taps)
+    return phased(A, B, C, D, taps)
 
 
 def lift2(sys: TapSystem, outs: list[tuple[int, int]]) -> TapSystem:
@@ -230,10 +263,18 @@ def reduce_balanced(sys: TapSystem, u_scale: np.ndarray | float, tol: float, ord
     2. それぞれ平方根法で平衡化し、数値的に 0 の σ (全体の最大の zero 倍以下) の状態は除く (誤差は丸めの程度)。
     3. 両方の σ を合わせて小さい順に捨て、捨てる状態を定常とみなして消す (特異摂動)。離散時間の特異摂動は
        z = 1 (直流) で元の系と一致する。
+
+    相で変わる系 (`TapSystem.Bph`) は、入力を相ごとに分けた時不変の系 (入力 P·m 本、サンプル k では相 k mod P の m 本だけが
+    0 でない) として縮める。分けた入力の 2 ノルムは元の入力の 2 ノルムと同じなので、誤差の上限はそのまま成り立つ。
     """
-    A, B, C, D = (np.asarray(m, dtype=float) for m in (sys.A, sys.B, sys.C, sys.D))
-    d, m = B.shape
-    w = np.broadcast_to(np.asarray(u_scale, dtype=float), (m,))
+    A, C = np.asarray(sys.A, dtype=float), np.asarray(sys.C, dtype=float)
+    Pn = sys.period
+    Bph = np.asarray(sys.Bph if sys.Bph is not None else sys.B[None], dtype=float)
+    Dph = np.asarray(sys.Dph if sys.Dph is not None else sys.D[None], dtype=float)
+    d, m = Bph.shape[1:]
+    B = np.concatenate(list(Bph), axis=1)  # (d, Pn·m)
+    D = np.concatenate(list(Dph), axis=1)
+    w = np.tile(np.broadcast_to(np.asarray(u_scale, dtype=float), (m,)), Pn)
     if d == 0:
         return Reduced(sys, np.zeros((0, 0)), [], 0.0)
     # 1. 遅いモードを前に集めて分ける: P = Z [[I, X], [0, I]] で A をブロック対角に
@@ -281,7 +322,9 @@ def reduce_balanced(sys: TapSystem, u_scale: np.ndarray | float, tol: float, ord
     rho0 = np.abs(np.linalg.eigvals(A)).max()
     if Ar.shape[0] and np.abs(np.linalg.eigvals(Ar)).max() > rho0 * (1 + 1e-9) + 1e-12:
         raise ValueError("縮めた系が元の系より不安定になりました (σ の近い組を分けた可能性)")
-    sysr = TapSystem(Ar, np.vstack(Bs), np.hstack(Cs), Dr, list(sys.taps))
+    Bst = np.vstack(Bs)
+    split = lambda M: np.stack([M[:, q * m : (q + 1) * m] for q in range(Pn)])  # noqa: E731
+    sysr = phased(Ar, split(Bst), np.hstack(Cs), split(Dr), list(sys.taps))
     return Reduced(sysr, np.vstack(Tis), [p[0] for p in parts], acc)
 
 

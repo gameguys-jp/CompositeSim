@@ -274,6 +274,45 @@ class ClampModel:
             tail = max(tail, t * V_LOGIC)
         return E, C * V_LOGIC, tail
 
+    def taps_phased(self, bits: int, pix_tau: np.ndarray, rise_tau: np.ndarray, fall_tau: np.ndarray) -> tuple[np.ndarray, np.ndarray, float]:
+        """エッジの位置が相 q (処理の先頭からのサンプル番号 mod P) で決まる回路の `taps` (fc85)。
+
+        pix_tau・rise_tau・fall_tau (P,): 相 q の区間の画素のエッジ・bf の立ち上がり・立ち下がりの位置 (0 ならその相にはない)。
+        返り値: E (P, 4)・C (P, 4, 3, bits) (種類 0 外、1 中、2 入り、3 出) と、落とした分の上限。区間 k の R は、区間 k の
+        パターン (bf の種類と位置、画素の類) と、遅れ 1・2 の区間の DAC の駆動 (画素の類) で決まるので、相ごとに作る。
+        その相にない入り・出の種類は、使われないので最初の位置の値で埋める。
+        """
+        nx = self.nx
+        P = len(pix_tau)
+        cls = [int(_nearest(np.array([t]), self.tp)[0]) if t > 0 else 0 for t in pix_tau]  # 画素のエッジのない区間は類 0
+        ka = [2 + (int(_nearest(np.array([t]), self.ta)[0]) if t > 0 else 0) for t in rise_tau]
+        kb = [2 + len(self.ta) + (int(_nearest(np.array([t]), self.tb)[0]) if t > 0 else 0) for t in fall_tau]
+        Pd = self.pat[0][0][:nx, :nx]
+        Gpd = lambda c: self.pat[c * self.npc][1][:nx]  # noqa: E731
+        Gcd = lambda c: self.pat[c * self.npc][2][:nx]  # noqa: E731
+        E = np.empty((P, 4))
+        C = np.zeros((P, 4, 3, bits))
+        tail = 0.0
+        for q in range(P):
+            c0, c1, c2 = cls[q], cls[(q - 1) % P], cls[(q - 2) % P]
+            for kind, kk in enumerate((0, 1, ka[q], kb[q])):
+                Phi, Gp, Gc = self.pat[c0 * self.npc + kk]
+                rows = Phi[nx, :nx]
+                E[q, kind] = 1.0 - Phi[nx, nx]
+                # x_k = Pd x_{k−1} + Gpd(c1) u_{k−2} + Gcd(c1) u_{k−1}、x_{k−1} = Pd x_{k−2} + Gpd(c2) u_{k−3} + Gcd(c2) u_{k−2}
+                C[q, kind, 0] = Gc[nx]
+                C[q, kind, 1] = Gp[nx] + rows @ Gcd(c1)
+                C[q, kind, 2] = rows @ (Gpd(c1) + Pd @ Gcd(c2))
+                # 落とす遅れ 3 以降 (`taps` と同じ数え方。前の区間の類は分からないので、すべての組の最大)
+                for ca in range(len(self.tp)):
+                    for cb in range(len(self.tp)):
+                        h, t = Pd @ (Gpd(ca) + Pd @ Gcd(cb)), 0.0
+                        for _ in range(64):
+                            t += np.abs(rows @ h).sum()
+                            h = Pd @ h
+                        tail = max(tail, t * V_LOGIC)
+        return E, C * V_LOGIC, tail
+
 
 # ---- L1 (ZOH + FOH の入力) -------------------------------------------------------------------------------------
 

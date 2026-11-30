@@ -56,7 +56,10 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   大きいコアに載せた。軽い受像機でも落ちる)。パイプラインの深さ 2 (`csrt_chain_set_depth`、表示が 1 フレーム遅れる) で
   600 フレーム中の落ちが 12〜18 → 0〜2、同じフレームを 2 回見せるのが 49〜87 → 0 (PLAN §4.3・§9)。
   fc85 (別のプロジェクトの仮想のゲーム機) のセッションの依頼で、fc85 のタイミング (6fsc の主クロック、228 fsc / ライン、XOR の
-  複合同期) の Ref-3 の Python 側を作った (PLAN §6.3。段階 1。本番のランタイムとモード L はこれから)。次は Phase 7 の残り。
+  複合同期) の Ref-3 の Python 側を作った (PLAN §6.3。段階 1)。段階 2 として本番のランタイムのモード A・C も作った (区間内の
+  エッジの位置がサンプルの相 mod 16 で変わる分を、線形ブロック a の相ごとの入力の行列・クランプの相の表・F 群への相ごとの重みに。
+  RTX 3090 Ti の GPU の計 1.17・0.87 ms)。受像機の表示の振幅を設定のライン周波数で決める形に直した。モード L はこれから。
+  次は Phase 7 の残り。
 - 決定事項、根拠、ロードマップ、進捗は `docs/PLAN.md` にある。設計判断を変えたときは `docs/PLAN.md` も更新する。
 
 ## コマンド
@@ -77,6 +80,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   - Ref-3 (`test_ref3.py`) は変調器の表 2 組・出力段の表・1 フレームを `out/cache` に保存して使い回す (なければ 10 分ほど)。
   - Ref-3 のモード L (`test_ref3_light.py`) は係数を `out/cache/ref3_light_*.pkl` に保存して使い回す (なければ数分)。
   - fc85 (`test_fc85.py`) は出力段の表と 1 フレームを `out/cache` に保存する (変調器の表は Ref-3 と共用)。ngspice を含めて 2.5 分ほど。
+    fc85 の本番のランタイム (`test_native_rt.py -k fc85`) は 20 秒ほど。
   - ランタイムのテスト (`test_runtime.py`) は 15 秒ほど。受像機のテストは Rust の遅いパスを使う (cargo がなく DLL もなければスキップ)。
     Ref-1 のテストは表の参照の 1 フィールドを `out/cache` に保存して使い回す。
 - 1 件だけ: `python -m pytest -q "tests/test_roundtrip.py::test_bar_vectors"`
@@ -119,6 +123,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   - `--anim`: Ref-1 の鎖で、動く四角の画素を毎フレーム渡し (`set_pixels`)、表示を読み (`read_rgba`)、`anim.gif` を出す。
   - `--source ref2`: Ref-2 の鎖 (`--native` だけ)。`--pattern palette` でパレットの全色、ほかの絵はパレットの最も近い色にする。
   - `--source ref3`: Ref-3 の鎖 (`--native` だけ、モード A・C・L。`--light` の DS の既定は 11、Ref-1 は 10)。
+  - `--source fc85 [--dot-phase K]`: fc85 のタイミングの Ref-3 の鎖 (`--native` だけ、モード A・C。受像機はトラップ)。
+    fc85 に渡すバンドルは `--out`/bundle (モード C は `--reduce`)。
   - `--reduce [TOL]`: モード C。Ref-1 の線形ブロックを平衡化で縮め、変調器の表の弱い項を 16 ビットにするか落としたバンドルにする
     (誤差の上限 TOL [V]、既定 1e-7)。
   - `--light [DS]`: モード L。生成側を灰色の絵のまわりで線形化したバンドルにする (遅いモードの数 DS、既定 10)。
@@ -304,18 +310,31 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 - 格子は 8fsc。主クロック m は 4m/3 + 2 サンプル (原点は Ref-1 の qa と同じ相。変調器の表を Ref-3 と共用し、`carrier` が確かめる)。
   ドット d の出力は (6 + 4K + 16d)/3 サンプル + t_pd に変わる (区間内の位置は 3 通り)。エッジは 1/3 サンプルの整数で求め、
   同じ類の位置は同じ浮動小数点の値にする (`ClampModel.pattern_ids` が照合する)。
-- `dot_phase` K は 0〜5 に直す (K と K + 6 は同じ)。コードはラスタ全体 (262, 342, 3) で、DAC は表示の範囲 (`pic_x`・`pic_y`)
-  の外で 0 (読まない)。`quantize` は表示の範囲の画像をラスタに置く。論理信号の式を変えたら `Fc85Config.rev` を上げる
-  (フレームのキャッシュのキー)。
+- `dot_phase` K は 0〜5 に直す (K と K + 6 は同じ)。コードはラスタ全体 (262, 342, 3) で、DAC は HSYNC (ドット 0〜25) か
+  VSYNC (ライン 0〜2) の間だけ 0 (`dac_on`。表示 (DISP) の範囲は fc85 がコードの 0 で決める)。`quantize` は既定の表示の範囲
+  (`pic_x`・`pic_y`) の画像をラスタに置く。論理信号の式を変えたら `Fc85Config.rev` を上げる (フレームのキャッシュのキー)。
 - 複合同期は HSYNC XOR VSYNC (`sync_dots`)。`VideoTiming.pulses` に同期パルスをそのまま渡す (L0・受像機の較正用)。
   `VideoTiming` の時刻の原点はライン 0 のドット 0 (実際の出力はサンプル 2 + 4K/3 + t_pd/T。L0 と比べるときは同期でそろえる)。
 - 受像機はトラップが既定 (228 fsc のラインでは理想受像機のくし形は使えない)。表示の窓は `Fc85Generator.receiver_config`
-  (既定は fc85 の窓: ドット 22〜341、ライン 19〜258)。
+  (既定は fc85 の窓: ドット 22〜341、ライン 19〜258。`f_h` も fc85 のライン周波数にする)。
+- 本番のランタイム (`runtime/fc85_rt.py` の `fc85_split` → `Ref3Split` → `export_ref3`。PLAN §6.3):
+  - 区間内のエッジの位置は処理の先頭からのサンプルの番号 mod 16 (`edge_period`、`Ref3Split.edge_P`) で決まる。線形ブロック a は
+    相ごとの入力の行列 (`TapSystem.Bph`・`Dph`、`lti.phased`。`b_at`・`d_at` で行 k の行列)、クランプは相 × 種類のパターン
+    (`ClampModel.taps_phased`、ランタイムは表 CLC を引く `ref3::map_src_phased`)、F 群への論理入力の重みは相ごと (`ref1.wl_wp`)。
+    相 0 は処理の先頭なので、フレームとチャンクの長さは 16 の倍数 (a のチャンクは `divisor_near(…, mult=16)`)。
+  - 相で変わる系は行列積のブロックだけ (`linear_block` が漸化式を止める)。縮約・`chunk_matrices`・`_fac_bound_phased` は
+    相ごとの形。`Ref3Split` の P = 1 の経路 (Ref-3) は前と同じ式にしておく。
+  - 処理の区切りはライン 1 の中ほど (`block_start`、VSYNC の中で画素がない) + LATENCY。チャンクはフレーム 477,888 サンプルの約数。
+  - 分けた形は `test_native_rt.py` の `test_fc85_split_matches_model` (Fc85Model と 1e-9)、本番は `test_fc85_native_matches_split`
+    (float64 の逐次と)、表示の位置は `test_fc85_chain_display` で確かめる。
 
 ## 受像機・伝送路の規約 (`receiver/`、`channel.py`、`scenario.py`)
 
 - 受像機は生成側の格子 (fs) の上で動き、自分の発振器 (H、V、VCXO) の位相を連続時間 (サンプル単位の実数) で持つ。信号の再標本化はしない。
   表示の画素は、走査の時刻で 3 次補間して取り出す。
+- 表示の縦横の振幅 (行の間隔 `y_pos` と走査の位相 th) は設定のライン周波数で決める (`Receiver.P_v` = fs / f_h。バンドルの `rx.P_nom`・
+  遅いパスの `p_nom` もこの値)。ループの定数 (H-AFC、PLL、較正) は規格の周期 `P_nom` のまま。規格と違うライン周波数の信号
+  (fc85 の 228 fsc) は設定の `f_h` を合わせる (合わせないと 240p の行の偶奇がフィールドの途中で入れ替わる)。
 - 時刻はすべて受像機の内部の番号 (入力のサンプル番号 + `COMP_LATENCY` = 3)。速いパス 2 の出力は、さらに `d_out` だけ遅れる。
 - 受像機の線形回路は FOH (`ModalSystem.discretize_foh` → `FohFilter`) で離散化する。
   - 入力は帯域制限の信号とみなし、7 タップの補償 FIR (`foh_compensator`) を状態の駆動の前に通す (D 項は格子点の値そのもの)。

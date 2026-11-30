@@ -8,8 +8,9 @@ fc85 の側の仕様 (fc85 のセッションからの依頼。[P] は fc85 の�
   VSYNC の 3 ラインは極性が反転し、同期はドット 26 から次のラインのドット 0 まで (ライン 2 のドット 26 からはライン 3 の HSYNC
   とつながる)。
 - 画素: 4 ビットの RGB の DAC。ラスタ全体 (262 × 342) のコード (x は HSYNC の始まりからのドット、y は VSYNC の始まりからの
-  ライン)。fc85 は表示の外 (表示はドット 64〜319、ライン 43〜234) を 0 にして渡す。ここでも DAC は表示の範囲 (`pic_x`・`pic_y`)
-  の外で 0 とし、コードを読まない (本番のランタイムの線形ブロック a の窓は、フレームの境目に画素がないことを前提にする)。
+  ライン)。fc85 はそのときの表示 (ACRTC の DISP の範囲。既定の表示はドット 64〜319、ライン 43〜234) の外を 0 にして渡し、
+  ソフトが表示の位置と幅を変えられる。DAC は HSYNC (ドット 0〜25) か VSYNC (ライン 0〜2) の間だけ 0 とし (fc85 の配列でも
+  必ず 0)、ほかはコードを読む (本番のランタイムは処理の区切りを VSYNC のラインに置き、区切りに画素がない前提を保つ)。
 - エンコーダ (BA7230LS) は Ref-3 の回路と定数で代用する。BFP・PCP は Ref-3 のワンショット (複合同期の後縁から) [P]。
 
 格子 (8fsc) との関係:
@@ -50,11 +51,11 @@ class Fc85Config:
     lines: int = 262
     hsync: int = 26  # HSYNC のドット数 (ドット 0〜25)
     vsync: int = 3  # VSYNC のライン数 (ライン 0〜2)
-    pic_x: tuple[int, int] = (64, 320)  # 表示のドット [開始, 終わり) (DAC はこの外で 0)
-    pic_y: tuple[int, int] = (43, 235)  # 表示のライン [開始, 終わり)
+    pic_x: tuple[int, int] = (64, 320)  # 既定の表示のドット [開始, 終わり) (`quantize`、L0・受像機のタイミング)
+    pic_y: tuple[int, int] = (43, 235)  # 既定の表示のライン [開始, 終わり)
     dac_bits: int = 4
     t_pd: float = 12e-9  # クロック → 出力の遅延
-    rev: str = "fc85-v2"  # 論理信号の式を変えたら上げる (フレームのキャッシュのキーに入る)
+    rev: str = "fc85-v3"  # 論理信号の式を変えたら上げる (フレームのキャッシュのキーに入る)
 
     def __post_init__(self) -> None:
         if not 0 <= self.dot_phase < 12:
@@ -86,6 +87,7 @@ class Fc85Generator:
         self.samples_per_frame = self.samples_per_line * c.lines
         line, x = np.divmod(np.arange(self.dots_per_frame), c.dots_per_line)
         self.sync_dots = (x < c.hsync) ^ (line < c.vsync)  # フレームのドットごとの複合同期 (正論理)
+        self.dac_on = (x >= c.hsync) & (line >= c.vsync)  # DAC がコードを読むドット (HSYNC・VSYNC の間は 0)
         if self.sync_dots[0] and self.sync_dots[-1]:
             raise ValueError("同期がフレームの境目をまたぐ設定には対応していない")
         self.bf = bf
@@ -132,6 +134,31 @@ class Fc85Generator:
         fl = np.floor(f)
         return q + fl.astype(np.int64), f - fl
 
+    # ドットのエッジ (同期・画素) の区間と位置は、サンプル番号 mod 16 (= ドット 3 つ) で決まる (本番のランタイムの相)
+    edge_period = DOT3
+
+    @property
+    def block_start(self) -> int:
+        """本番のランタイムの処理の区切り (絶対サンプル番号、LATENCY を足す前)。ライン 1 の中ほど (VSYNC の同期の間で、DAC は 0、
+        bf のエッジもない。線形ブロック a の窓は区切りに画素がないことを前提にする)。"""
+        return self.samples_per_line + self.samples_per_line // 2
+
+    def edge_taus(self, k0: int, T: float) -> np.ndarray:
+        """処理の先頭 k0 からの相 q (0〜15) の区間にドットのエッジがあれば、その区間内の位置 (なければ 0)。"""
+        self._check_grid(T)
+        P = self.edge_period
+        out = np.zeros(P)
+        d0 = int(self._dot_at(np.array([k0]), T)[0])
+        kd, td = self._edge(np.arange(d0, d0 + 7), T)
+        for k, t in zip(kd, td):
+            q = int(k - k0) % P
+            if out[q] and out[q] != t:
+                raise AssertionError("ドットのエッジの位置が相で決まりません")
+            out[q] = t
+        if np.count_nonzero(out) != 3:
+            raise AssertionError("16 サンプルにドットのエッジが 3 つではありません")
+        return out
+
     def pixel_taus(self, T: float) -> list[float]:
         """ドットのエッジの区間内の位置 (類 (K + d) mod 3 = 0, 1, 2 の順ではなく、e3 mod 3 = 0, 1, 2 の順)。"""
         f = np.arange(3) / 3 + self.cfg.t_pd / T
@@ -163,9 +190,9 @@ class Fc85Generator:
             codes = np.asarray(codes)
             if codes.shape != (c.lines, c.dots_per_line, 3):
                 raise ValueError(f"コードはラスタ全体 ({c.lines}, {c.dots_per_line}, 3)")
-            line, x = np.divmod(fd, c.dots_per_line)
-            on = (line >= c.pic_y[0]) & (line < c.pic_y[1]) & (x >= c.pic_x[0]) & (x < c.pic_x[1])  # 表示の外は 0
-            pix[on] = codes[line[on], x[on]]
+            on = self.dac_on[fd]  # HSYNC か VSYNC の間は 0
+            line, x = np.divmod(fd[on], c.dots_per_line)
+            pix[on] = codes[line, x]
         for ch in range(3):
             for i in range(c.dac_bits):
                 rows.append((pix[:, ch] >> i) & 1)
@@ -235,13 +262,15 @@ class Fc85Generator:
         """受像機の表示の窓をドット [x0, x1)・ライン [y0, y1) に合わせた設定 (工場での調整に当たる)。
 
         既定は fc85 の窓 (ドット 22〜341、ライン 19〜258)。表示の列 i はドット x0 + i (x1 − x0)/width、行はライン y0 から
-        (240p は 1 ラインを 2 行に描く)。
+        (240p は 1 ラインを 2 行に描く)。受像機の H の自走と表示の縦横の振幅は fc85 のライン周波数 (fsc / 228) に合わせる
+        (規格の 227.5 fsc のままだと、行が 1 ラインで 0.22 % ずれてフィールドの途中で偶奇が入れ替わる)。
         """
         from ..receiver import ReceiverConfig
 
         (x0, x1), (y0, y1) = window
         vt = dataclasses.replace(self.video_timing(fsc), active_lines=tuple(range(y0, y1)))
         dot = self.dot_time(fsc)
+        kw.setdefault("f_h", vt.fs / vt.samples_per_line)
         return ReceiverConfig.for_timing(vt, width=width, picture=(x0 * dot, (x1 - x0) * dot), **kw)
 
 

@@ -84,7 +84,7 @@ class ReceiverRuntime(Receiver):
         W = cfg.width
         self.H2 = 2 * cfg.height  # 行は半ライン単位の格子
         xf = (np.arange(W) + 0.5) / W
-        self.th = torch.as_tensor((self.h_sample0 + xf * self.h_span) / self.P_nom, dtype=torch.float64, device=dev)
+        self.th = torch.as_tensor((self.h_sample0 + xf * self.h_span) / self.P_v, dtype=torch.float64, device=dev)
         self._th_last = float(self.th[-1])
         self.disp = torch.zeros((self.H2 + 1, W, 3), dtype=f32, device=dev)  # 最後の行は捨てる行
         # ---- 表 (ホストの固定メモリ → GPU) ----

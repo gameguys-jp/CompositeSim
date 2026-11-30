@@ -100,7 +100,7 @@ class LightReceiver(Receiver):
         while self.pending:
             ln = self.pending[0]
             if ln.row >= 0:
-                th = (self.h_sample0 + xf * self.h_span) / self.P_nom
+                th = (self.h_sample0 + xf * self.h_span) / self.P_v
                 t = ln.t_scan + th * ln.period + self.d_out4
                 if np.ceil(t[-1]) + look > self.s2:
                     break
@@ -126,7 +126,7 @@ class LightReceiver(Receiver):
         self.b1.trim(max(keep1, self.b1.start))
         if self.pending:
             ln = self.pending[0]
-            keep2 = int(ln.t_scan + self.h_sample0 * ln.period / self.P_nom + self.d_out4) - 64
+            keep2 = int(ln.t_scan + self.h_sample0 * ln.period / self.P_v + self.d_out4) - 64
         else:
             keep2 = self.s2 - 64
         keep = (min(keep2, self.s2 - 64) - 2 * HB_HALF) // 2

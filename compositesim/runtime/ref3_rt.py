@@ -27,7 +27,7 @@ import torch
 from ..backend.dk_runtime import _pow2
 from ..circuit.ref1 import V_LOGIC
 from ..circuit.ref3_sim import CLAMP_INPUTS
-from .lti import TapSystem, _real, reduce_balanced, stack
+from .lti import TapSystem, _real, phased, reduce_balanced, stack
 from .ref1_gpu import DigitalGpu, Ref1Gpu, compress_taps
 
 PATTERNS = 4  # クランプの外・中・入り (τ_a)・出 (τ_b)
@@ -49,12 +49,12 @@ def _bw(t: np.ndarray) -> np.ndarray:
 
 
 def _run(sys: TapSystem, v: np.ndarray, x0: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """タップの値 v (N, タップ数) → 出力 (N, p) と終端の状態 (float64 の逐次)。"""
+    """タップの値 v (N, タップ数) → 出力 (N, p) と終端の状態 (float64 の逐次)。相で変わる系は行 k を相 k mod P で駆動する。"""
     x = np.asarray(x0, dtype=float).copy()
     y = np.empty((v.shape[0], sys.C.shape[0]))
     for k in range(v.shape[0]):
-        y[k] = sys.C @ x + sys.D @ v[k]
-        x = sys.A @ x + sys.B @ v[k]
+        y[k] = sys.C @ x + sys.d_at(k) @ v[k]
+        x = sys.A @ x + sys.b_at(k) @ v[k]
     return y, x
 
 
@@ -80,7 +80,6 @@ class Ref3Split:
         self.seg, self.warm, self.passes = seg, warm, passes
         self.k = self.start = int(start)
         self.lti_a = SimpleNamespace(chunk=chunk)
-        off, tau = gen.edge_offset(T)
         dk = model.out_dk
         names_out = dk.nlc.input_names
         pix = gen.pixel_names
@@ -88,6 +87,20 @@ class Ref3Split:
         S = self.S = {nm: i for i, nm in enumerate(self.sig_names)}
         osh = model.osh
         self.B = B = int(gen.cfg.dac_bits)
+        # 区間内のエッジの位置: Ref-3 はどれも 1 通り。fc85 (`edge_period`) は処理の先頭からのサンプルの相 q (mod P) で決まる
+        # (ドットのエッジ = 同期と画素、bf の入り・出)。相ごとの入力の行列 (`TapSystem.Bph`) にする
+        P = self.edge_P = int(getattr(gen, "edge_period", 1))
+        sig = model.signals(self.k, n)
+        if P == 1:
+            off, tau = gen.edge_offset(T)
+            tau_ph, ta_ph, tb_ph = np.array([tau]), np.array([osh.tau_a]), np.array([osh.tau_b])
+        else:
+            off = 0
+            if n % P:
+                raise ValueError("n はエッジの相の周期の倍数")
+            tau_ph = gen.edge_taus(self.k, T)
+            ta_ph, tb_ph = self._bf_phases(sig, P)
+        self.tau_ph, self.ta_ph, self.tb_ph = tau_ph, ta_ph, tb_ph
 
         # ---- OUT の状態の分け方 (`Ref1Gpu` と同じ) ----
         a = dk.state_rates()
@@ -118,51 +131,61 @@ class Ref3Split:
         u_op = dk.model.op.u
         if np.abs(u_op[vx]).max() > 0:
             raise NotImplementedError("V_x の動作点は 0 としている")
-        G = np.zeros_like(dk.Bz)
-        for j in logic_out:
-            G[:, j] = dk._dm.state_to_real(dk._dm.edge_weight(np.array([tau]), j)[:, 0])
-        Bnow, Bprev = dk.Bz - G, G
         sig_out = [S[names_out[j][1:]] for j in logic_out]
+        if P > 1 and any(names_out[j][1:] not in ["sync", *pix] for j in logic_out):
+            raise NotImplementedError("OUT の論理入力は、ドットのエッジで変わる信号 (同期・画素) だけとしている")
+        Gs = []  # 相ごとの論理入力の前の値の重み (エッジのない相は 0: 前の値と今の値が同じ)
+        for t in tau_ph:
+            G = np.zeros_like(dk.Bz)
+            if t > 0:
+                for j in logic_out:
+                    G[:, j] = dk._dm.state_to_real(dk._dm.edge_weight(np.array([t]), j)[:, 0])
+            Gs.append(G)
 
         # ---- 論理入力 → [L1 の s_u, s_v; 線形群の q (端子電圧へ), r (出力へ)] ----
         dm = model.l1
         l1_in = model.l1_inputs
-        cols, dcols, taps = [], [], []
+        cols, dcols, taps = [], [], []  # cols[i]: 相ごとの駆動の列 (P 個)
 
         def add(tap, g, dcol):
             taps.append(tap)
             cols.append(g)
             dcols.append(dcol)
 
-        ew = lambda j, t: dm.edge_weight(np.array([t]), j)[:, 0]  # noqa: E731
+        def ew(j, t):
+            return dm.edge_weight(np.array([t]), j)[:, 0] if t > 0 else np.zeros(dm.Gam.shape[0], dtype=complex)
+
         Dl = np.real(np.asarray(dm.D))
         for j, nm in enumerate(l1_in):
             if "v" + nm in CLAMP_INPUTS:
                 continue
             g, dj = dm.Gam[:, j], Dl[:, j]
             if nm == "cc":
-                add((S["cc"], 0), g, dj)
+                add((S["cc"], 0), [g] * P, dj)
             elif nm == "bf":  # 区間の駆動 Γ bf − g(τ_a) bfr + g(τ_b) bff、格子点の値 (前の値) bf − bfr + bff
-                add((S["bf"], 0), g, dj)
-                add((S["bfr"], 0), -ew(j, osh.tau_a), -dj)
-                add((S["bff"], 0), ew(j, osh.tau_b), dj)
+                add((S["bf"], 0), [g] * P, dj)
+                add((S["bfr"], 0), [-ew(j, t) for t in ta_ph], -dj)
+                add((S["bff"], 0), [ew(j, t) for t in tb_ph], dj)
             else:
-                ge = ew(j, tau)
-                add((S[nm], 0), g - ge, np.zeros_like(dj))
+                ge = [ew(j, t) for t in tau_ph]
+                add((S[nm], 0), [g - e for e in ge], np.zeros_like(dj))
                 add((S[nm], 1), ge, dj)
-        A1, B1, C1, _ = _real(dm, np.column_stack(cols))
+        B1s = []
+        for q in range(P):
+            A1, B1, C1, _ = _real(dm, np.column_stack([c[q] for c in cols]))
+            B1s.append(B1)
         if C1.shape[0] != 2:
             raise ValueError("L1 の出力は [s_u, s_v]")
-        sys_l1 = TapSystem(A1, B1, C1, np.column_stack(dcols), taps)
+        Dl1 = np.column_stack(dcols)
+        sys_l1 = phased(A1, np.stack(B1s), C1, np.stack([Dl1] * P), taps)
         nl = len(logic_out)
-        sys_ol = TapSystem(
-            AdL,
-            np.hstack([Bnow[np.ix_(L, logic_out)], Bprev[np.ix_(L, logic_out)]]),
-            np.vstack([CvL @ AdL, CyL]),
-            np.vstack([np.hstack([CvL @ Bnow[np.ix_(L, logic_out)] + dk.Dvu[:, logic_out], CvL @ Bprev[np.ix_(L, logic_out)]]),
-                       np.hstack([np.zeros((1, nl)), dk.Dyu[oi : oi + 1, logic_out]])]),
-            [(s, 0) for s in sig_out] + [(s, 1) for s in sig_out],
-        )  # fmt: skip
+        Bol, Dol = [], []
+        for G in Gs:
+            Bnow, Bprev = dk.Bz - G, G
+            Bol.append(np.hstack([Bnow[np.ix_(L, logic_out)], Bprev[np.ix_(L, logic_out)]]))
+            Dol.append(np.vstack([np.hstack([CvL @ Bnow[np.ix_(L, logic_out)] + dk.Dvu[:, logic_out], CvL @ Bprev[np.ix_(L, logic_out)]]),
+                                  np.hstack([np.zeros((1, nl)), dk.Dyu[oi : oi + 1, logic_out]])]))  # fmt: skip
+        sys_ol = phased(AdL, np.stack(Bol), np.vstack([CvL @ AdL, CyL]), np.stack(Dol), [(s, 0) for s in sig_out] + [(s, 1) for s in sig_out])
         sys_a = self.sys_a = stack([sys_l1, sys_ol])
         self.d_l1 = sys_l1.d
         self.taps_a = sys_a.taps
@@ -173,10 +196,14 @@ class Ref3Split:
         vo = np.array([v_op[sys_a.taps.index(t)] for t in sys_ol.taps])
         dc_ol = sys_ol.C @ np.linalg.solve(np.eye(len(L)) - sys_ol.A, sys_ol.B @ vo) + sys_ol.D @ vo
         self.off_a = np.concatenate([np.zeros(2), -dc_ol])
-        self.BF_logic = np.zeros((len(sys_a.taps), len(F)))
-        for jj, j in enumerate(logic_out):
-            self.BF_logic[sys_a.taps.index((sig_out[jj], 0))] += Bnow[F, j]
-            self.BF_logic[sys_a.taps.index((sig_out[jj], 1))] += Bprev[F, j]
+        # F 群への論理入力の重み (相ごと (P, タップ, |F|)。BF_logic は相 0)
+        self.BF_logic_ph = np.zeros((P, len(sys_a.taps), len(F)))
+        for q, G in enumerate(Gs):
+            Bnow, Bprev = dk.Bz - G, G
+            for jj, j in enumerate(logic_out):
+                self.BF_logic_ph[q, sys_a.taps.index((sig_out[jj], 0))] += Bnow[F, j]
+                self.BF_logic_ph[q, sys_a.taps.index((sig_out[jj], 1))] += Bprev[F, j]
+        self.BF_logic = self.BF_logic_ph[0]
         self._names_out, self._logic_out = names_out, logic_out
 
         # ---- 変調器 → 線形群・F 群 (U と V で表は別、OUT への重みは同じ) ----
@@ -241,8 +268,14 @@ class Ref3Split:
         self.y_op = float(dk.model.op.y[oi])
 
         # ---- クランプ: V_{k+1} = (1 − E_p) V_k + Σ_lag Σ_bit C[p, lag, bit] · bit(コード_{k−lag}) ----
-        self.clamp_E, self.clamp_C, tail = model.clamp.taps(B)
-        if self.clamp_C.shape != (PATTERNS, CLAMP_LAGS, B):
+        # 相で変わる回路は、パターン p = 4 q + 種類 (相 q、種類 0 外、1 中、2 入り、3 出)
+        Pe = self.edge_P  # (P は上で変調器の表の周期に使った)
+        if Pe == 1:
+            self.clamp_E, self.clamp_C, tail = model.clamp.taps(B)
+        else:
+            E4, C4, tail = model.clamp.taps_phased(B, tau_ph, ta_ph, tb_ph)
+            self.clamp_E, self.clamp_C = E4.reshape(-1), C4.reshape(Pe * PATTERNS, CLAMP_LAGS, B)
+        if self.clamp_C.shape != (Pe * PATTERNS, CLAMP_LAGS, B):
             raise AssertionError("クランプの係数の形")
         self.clamp_tail = tail
         if tail > clamp_tol:
@@ -273,10 +306,14 @@ class Ref3Split:
         self._x_split = (len(k1), ko, Bf1L)
 
         # ---- デジタル部: タイミングのビット (同期 + bf・bfr・bff + 電源) と画素の番号 ----
-        self.digital = DigitalGpu(gen, self.sig_names[:-1], codes, "cpu", off)
+        if self.edge_P == 1:
+            self.digital = DigitalGpu(gen, self.sig_names[:-1], codes, "cpu", off)
+        else:
+            from .fc85_rt import Fc85Digital
+
+            self.digital = Fc85Digital(gen, self.sig_names[:-1], codes, T)
         cc_bit = 1 << (len(self.sig_names) - 1)
         tb, px = self.digital.static(torch.arange(self.k, self.k + n), cc_bit)
-        sig = model.signals(self.k, n)
         bfv = sig.values[sig.index("bf")].astype(np.int64)
         bft = sig.tau[sig.index("bf")]
         bfr = ((bft > 0) & (bfv == 1)).astype(np.int64)
@@ -286,8 +323,25 @@ class Ref3Split:
             raise AssertionError("同期のビットが回路のモデルと違います")
         self.tbits = torch.as_tensor(tbn.astype(np.int32))
         self.pix = px
-        self.cbits = self.digital.pack(codes if codes is not None else np.zeros((tm.height, gen.cfg.width_px, 3), int))
+        self.cbits = self.digital.pack(codes if codes is not None else np.zeros(tuple(self.digital.codes.shape), int))
         self._init_state()
+
+    @staticmethod
+    def _bf_phases(sig, P: int) -> tuple[np.ndarray, np.ndarray]:
+        """bf の入り・出の区間内の位置を相ごとに (P,) (なければ 0)。同じ相・同じ向きで位置が違えば止める。"""
+        v, t = sig.values[sig.index("bf")], sig.tau[sig.index("bf")]
+        out = []
+        for want in (1, 0):
+            e = np.nonzero((t > 0) & (v == want))[0]
+            ph = np.zeros(P)
+            for q in range(P):
+                ts = np.unique(t[e[e % P == q]])
+                if len(ts) > 1:
+                    raise ValueError("bf のエッジの位置が相と向きで決まりません")
+                if len(ts):
+                    ph[q] = ts[0]
+            out.append(ph)
+        return out[0], out[1]
 
     # ---- 語と初期状態 ----
     def words(self, codes: np.ndarray | None, k0: int, n: int) -> np.ndarray:
@@ -301,10 +355,11 @@ class Ref3Split:
         return (np.asarray(w, dtype=np.int64) >> (self.S["r0"] + ch * self.B)) & ((1 << self.B) - 1)
 
     def clamp_maps(self, w: np.ndarray, H: int = 2) -> tuple[np.ndarray, np.ndarray]:
-        """語の列 w (前に H ≥ 2 行の履歴) → 区間ごとの (E (N,), R (N, 3))。"""
+        """語の列 w (前に H ≥ 2 行の履歴。w[H] は処理の先頭からのサンプル 0 (相 0)) → 区間ごとの (E (N,), R (N, 3))。"""
         S = self.S
         cur = np.asarray(w[H:], dtype=np.int64)
         p = np.where((cur >> S["bfr"]) & 1, 2, np.where((cur >> S["bff"]) & 1, 3, (cur >> S["bf"]) & 1))
+        p = p + PATTERNS * (np.arange(len(cur)) % self.edge_P)
         E = self.clamp_E[p]
         R = np.zeros((len(cur), 3))
         for lag in range(CLAMP_LAGS):
@@ -375,8 +430,7 @@ class Ref3Split:
             return self._vxb[1]
         if (self.clamp_C < 0).any():
             raise NotImplementedError("クランプの R の係数に負の値があります (単調性で押さえられない)")
-        tm = self.gen.timing
-        white = np.full((tm.height, self.gen.cfg.width_px, 3), (1 << self.B) - 1)
+        white = np.full(tuple(self.digital.codes.shape), (1 << self.B) - 1)
         w = self.words(white, self.start, frames * self.n)
         cm = self.model.clamp
         c0 = self._codes(w[:1], 0)[0]
@@ -492,8 +546,12 @@ class Ref3Split:
         R_ = self.r_ext
         ce = tot[1:, :R_] + tot[:-1, R_ : R_ + 1] * self.Q0[None, :] - self.ext_const[None, :]
         # F 群への駆動 (論理入力の分 + 変調器の分)
-        wl = -self._v_op_taps() @ self.BF_logic + V_LOGIC * np.stack(
-            [((w[H - lag : H - lag + n] >> s) & 1) for s, lag in self.taps_a], axis=1) @ self.BF_logic  # fmt: skip
+        bt = V_LOGIC * np.stack([((w[H - lag : H - lag + n] >> s) & 1) for s, lag in self.taps_a], axis=1)
+        if self.edge_P == 1:
+            wl = -self._v_op_taps() @ self.BF_logic + bt @ self.BF_logic
+        else:  # 行 k は相 k mod P の重み
+            Bk = self.BF_logic_ph[np.arange(n) % self.edge_P]  # (n, タップ, |F|)
+            wl = -self._v_op_taps() @ self.BF_logic + np.einsum("nt,ntf->nf", bt, Bk)
         kw = wl + ce @ self.WF_ext.T
         yb, _ = _run(self.lti_b.sys, ce, np.zeros(self.lti_b.sys.d))
         # F 群と線形ブロック n (固定点を毎サンプル厳密に)

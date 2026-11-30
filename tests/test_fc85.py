@@ -82,7 +82,7 @@ def test_pixels_follow_the_dot_clock(grid):
         d = np.arange(100 * 342 - 10, 101 * 342 + 10)
         e = (6 + 4 * K + 16 * d) / 3 + g.cfg.t_pd / grid
         assert len({round(float(t), 12) for t in sig.tau[sig.index("g1")] if t > 0}) == 3
-        on = (d % 342 >= 64) & (d % 342 < 320)  # DAC は表示の範囲の外で 0
+        on = d % 342 >= 26  # DAC は HSYNC (と VSYNC) の間だけ 0
         for ch, nm in ((0, "r0"), (1, "g2"), (2, "b3")):
             i = sig.index(nm)
             v, tau = sig.values[i].astype(float), sig.tau[i]
@@ -149,15 +149,15 @@ def _pwl(vals: np.ndarray, tau: np.ndarray, T: float, ramp: float = 1e-10) -> st
 @pytest.mark.skipif(spice.find_ngspice() is None, reason="ngspice がない")
 def test_clamp_matches_ngspice(grid):
     """画素のエッジが 3 通り・クランプの入り/出が 2 通りずつの位置でも、クランプ (CL) の V_x が ngspice (最大刻み T/64) と一致する。
-    区間は VSYNC の後のライン 2 (後縁がドット 0) から、乱数の画素のライン 3 まで (映像の途中から始めてクランプを大きく効かせる。
-    DAC の範囲をライン 1 から・ライン全体に広げ、クランプの間にも画素のエッジを入れた設定)。"""
+    区間は VSYNC のライン 1 の途中から、ライン 2 (後縁がドット 0、DAC は 0) を経て、乱数の画素のライン 3・4 (後縁がドット 26、
+    DAC はドット 26 から読むのでクランプの間にも画素のエッジがある) まで。"""
     ref = Ref3()
-    g = Fc85Generator(Fc85Config(dot_phase=1, pic_x=(0, 342), pic_y=(1, 235)))
+    g = Fc85Generator(Fc85Config(dot_phase=1))
     osh = Fc85OneShot(g, grid, ref.t_bf_delay, ref.t_bf_width)
     rng = np.random.default_rng(5)
     codes = rng.integers(8, 16, size=(262, 342, 3))
     spl = g.samples_per_line
-    n0, n = 2 * spl - 900, 2 * spl
+    n0, n = 2 * spl - 900, 3 * spl
     sig = g.signals(n0, n, grid, codes)
     bv, bt = osh.values(n0, n)
     cm = ClampModel(ref, grid, g.pixel_taus(grid), osh.taus_a, osh.taus_b)
