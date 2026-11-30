@@ -52,7 +52,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   Ref-3 のモード L (§4.3 の設計 B1: V_x を灰色の値に止めた Ref-1 の軽い版 + 厳密な δV の走査 + 縮めた δV → y の系 xl) を作った
   (鎖の表示はモード A と PSNR 47〜55 dB)。xl の入力を、行の中で δV を直線とみなした行の差 3 本にし (誤差の上限 0.0074 IRE)、
   cl3 を行の終わりまでの合成を読むだけにして、実機の 1 GHz で G1 + G2 4.26 → 3.58 ms (600 フレームすべて間に合う。PLAN §9)。
-  次は Ref-3 のモード C を 860 MHz で収めること、Phase 7 の残り。
+  Ref-3 のモード C は 860 MHz では 1 フレームの余裕が 1〜2 ms しかなく、実機の揺らぎで 1〜3 % が落ちる (作業のスレッドを
+  大きいコアに載せた。軽い受像機でも落ちる。確実に収めるにはパイプラインを 1 段深くする案。PLAN §9)。次は Phase 7 の残り。
 - 決定事項、根拠、ロードマップ、進捗は `docs/PLAN.md` にある。設計判断を変えたときは `docs/PLAN.md` も更新する。
 
 ## コマンド
@@ -363,6 +364,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   - `submit` は 1 フレームの GPU の仕事を鎖の中の作業のスレッド (`chain.rs` の `Worker`、`Back::frame`) に渡すだけ。GPU の側
     (受像機・伝送路・G1/G2 のプログラム) は `Back` (Arc<Mutex>) にまとめ、呼び出し側が触るのは作業がないとき (`next_job`・`with_rx`)。
     `CSRT_WORKER=0` でスレッドを使わない (submit の中でこのフレームの G1 と前のフレームの後半)。
+    作業のスレッドは Android・Linux で大きいコアに載せる (`pin_big_cores`: 最大クロックが一番低い群を除く。小さいコアでは
+    G1 と G2 の間の遅いパスが 5 倍遅い。`CSRT_WORKER_BIG=0` で外す)。
   - G1 を 1 フレーム先に送る (PLAN §4.3): `submit(N)` は N を渡してから N − 1 を待ち、作業のスレッドは N − 1 の G1 の完了の
     前後に N が来ていれば G1(N) を先に送る (G1(N − 1) → G1(N) → G2(N − 1)。携帯機の調速器がクロックを上げるため)。
     遅いパスへの読み戻し (`rb_hc`・`rb_e`) と G1 のプログラムはブロックの偶奇で 2 つ、`Receiver::begin` は G1 用の番号 `kg` を

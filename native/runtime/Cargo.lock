@@ -116,6 +116,7 @@ dependencies = [
  "ash",
  "bytemuck",
  "compositesim_slow",
+ "libc",
  "pollster",
  "serde_json",
  "wgpu",

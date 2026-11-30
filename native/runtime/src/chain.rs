@@ -277,6 +277,54 @@ impl Back {
     }
 }
 
+/// 作業のスレッドを大きいコアに載せる (Android・Linux。呼んだスレッドの CPU の集合を、最大クロックが一番低い群を除いた
+/// コアにする)。作業のスレッドは G1 の完了を待っている時間が長く、負荷で置き場所を決める調速器は小さいコアに置きやすい。
+/// 小さいコアでは G1 と G2 の間の遅いパスが 5 倍ほど遅く (実機の Ref-3 のモード C で 0.65 ms、大きいコアで 0.12 ms)、
+/// 1 フレームの仕事が 1 ms 長くなった (PLAN §9)。コアのクロックが全部同じ機械と、`CSRT_WORKER_BIG=0` では何もしない。
+/// 返り値: 載せたコアの数 (載せなければ 0)。
+#[cfg(any(target_os = "android", target_os = "linux"))]
+fn pin_big_cores() -> usize {
+    if std::env::var("CSRT_WORKER_BIG").is_ok_and(|v| v == "0") {
+        return 0;
+    }
+    let mut f = Vec::new();
+    for c in 0..8 * std::mem::size_of::<libc::cpu_set_t>() {
+        let dir = format!("/sys/devices/system/cpu/cpu{c}");
+        if !std::path::Path::new(&dir).exists() {
+            break;
+        }
+        // オフラインのコアには cpufreq がない
+        if let Some(v) = std::fs::read_to_string(format!("{dir}/cpufreq/cpuinfo_max_freq")).ok().and_then(|s| s.trim().parse::<u64>().ok()) {
+            f.push((c, v));
+        }
+    }
+    let (Some(lo), Some(hi)) = (f.iter().map(|x| x.1).min(), f.iter().map(|x| x.1).max()) else { return 0 };
+    if lo == hi {
+        return 0;
+    }
+    // SAFETY: cpu_set_t は 0 で初期化した値で、CPU_SET の番号はそのビット数未満。pid 0 は呼んだスレッド
+    unsafe {
+        let mut set: libc::cpu_set_t = std::mem::zeroed();
+        let mut k = 0;
+        for &(c, v) in &f {
+            if v > lo {
+                libc::CPU_SET(c, &mut set);
+                k += 1;
+            }
+        }
+        if libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set) == 0 {
+            k
+        } else {
+            0
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "android", target_os = "linux")))]
+fn pin_big_cores() -> usize {
+    0
+}
+
 /// 作業のスレッド: 渡されたブロックの GPU の仕事を回し、結果を (渡された順に 1 つずつ) 返す。
 struct Worker {
     jobs: Option<mpsc::Sender<Job>>,
@@ -292,6 +340,7 @@ impl Worker {
         let handle = std::thread::Builder::new()
             .name("csrt-chain".into())
             .spawn(move || {
+                pin_big_cores();
                 let broken = || "鎖の GPU の側の状態が壊れています".to_string();
                 // G1 を先に送ったブロック (次の周回で後半を回す)
                 let mut ahead: Option<Res<Started>> = None;
