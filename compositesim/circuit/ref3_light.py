@@ -14,7 +14,8 @@ Ref-1 のモード L (`ref1_light`) に、RGB の入力の結合コンデンサ�
 - δV は小さい (|δV| ≤ 3 mV、1 サンプルの変化 ≤ 1e-5 V) ので、δV の分の線形化の誤差は画素の部分よりずっと小さい。
 
 本番のランタイムでは、δV → y を 8 サンプルを 1 行にまとめた時不変の系 (`dv_lifted`) にし、ΔδV で駆動される形
-(`dv_esystem`。直流の分 G は行の先頭の δV に掛ける) に直して縮める (`runtime.export.export_ref3_light`)。
+(`dv_esystem`。直流の分 G は行の先頭の δV に掛ける) に直し、行の中で δV を直線とみなして入力を行の差 3 本にした系
+(`dv_rowsystem`。誤差は上限で押さえる) を縮める (`runtime.export.export_ref3_light`)。
 """
 
 from __future__ import annotations
@@ -251,6 +252,30 @@ def dv_esystem(lm: Light3Model) -> dict:
     return {"A": A, "B": B @ low - M @ ssum, "C": C, "D": D @ low, "G": G, "cum": np.tile(G, (1, PERIOD)), "M": M}
 
 
+def dv_rowsystem(lm: Light3Model) -> dict:
+    """`dv_esystem` の入力を、行の差 Δ_k = δV[8k + 8] − δV[8k] (3) だけにした系 (行の中で δV を直線とみなす:
+    e[8k + r] = Δ_k / 8、`row_linear`)。本番のランタイムの xl はこの系を縮めたもの (入力が 1 行 24 本から 3 本)。
+
+    直線とみなした差は、e の行の中の平均からのずれ P0 e の応答 (e の系の入力に P0 を掛けた系 (A, B0, C, D0))。
+    |e| ≤ eb なので、差の上限は eb × (その系の L1 ノルムの出力ごとの和の最大) (`runtime.export.export_ref3_light` が求める)。
+    返り値: {"A", "B" (S, 3), "C", "D" (8, 3), "G", "cum" (8, 3: 前の行の Δ に掛ける G), "B0", "D0" (差の系の入力 24)}。
+    """
+    es = dv_esystem(lm)
+    one = np.kron(np.ones((PERIOD, 1)), np.eye(3))  # (24, 3)
+    P0 = np.eye(3 * PERIOD) - one @ one.T / PERIOD  # 行の中の平均を引く
+    return {"A": es["A"], "B": es["B"] @ one / PERIOD, "C": es["C"], "D": es["D"] @ one / PERIOD, "G": es["G"], "cum": es["G"],
+            "B0": es["B"] @ P0, "D0": es["D"] @ P0}  # fmt: skip
+
+
+def row_linear(dv: np.ndarray) -> np.ndarray:
+    """δV (格子点 0..n、(n + 1, 3)) を、8 サンプルの行 (フレームのサンプル 8k..8k + 8) の中で直線にしたもの (行の境目の値はそのまま)。"""
+    n = dv.shape[0] - 1
+    k = np.arange(n + 1)
+    b = k // PERIOD * PERIOD
+    nb = np.minimum(b + PERIOD, n)
+    return dv[b] + ((k - b) / PERIOD)[:, None] * (dv[nb] - dv[b])
+
+
 def dv_response(lm: Light3Model, u: np.ndarray, uh: np.ndarray, z: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """δV → y (float64、時変の FIR + 閉ループの状態)。u: 行 j = δV[j + 1] (n, 3)、uh: 前の Lv − 1 行、z: 先頭の状態。
 
@@ -309,17 +334,19 @@ def initial_state(lm: Light3Model) -> dict:
     return {"x": lm.base.x_init.copy(), "dv": lm.dv0.copy(), "uh": np.tile(lm.dv0, (lm.lv - 1, 1)), "z": lm.z0.copy()}
 
 
-def simulate_light3(lm: Light3Model, frames: list[np.ndarray], state: dict | None = None) -> tuple[np.ndarray, dict]:
+def simulate_light3(lm: Light3Model, frames: list[np.ndarray], state: dict | None = None, row: bool = False) -> tuple[np.ndarray, dict]:
     """軽い版の式そのもの (float64、本番のランタイムの検証用)。frames: フレームごとの画素のコード (H, W, 3)。
 
     返り値 (出力 (フレーム数, n)、終わりの状態)。state は `initial_state` の形 (既定はフレーム 0 の先頭)。
+    row: δV → y に渡す δV を行の中で直線にする (本番のランタイムの xl と同じ形、`dv_rowsystem`。δV そのものは厳密)。
     """
     st = {k: np.array(v, copy=True) for k, v in (state or initial_state(lm)).items()}
     yp, x_end = simulate_light(lm.base, frames, x0=st["x"])
     out = np.empty_like(yp)
     for f, codes in enumerate(frames):
         dv = clamp_dev(lm, codes, st["dv"])
-        yv, st["uh"], st["z"] = dv_response(lm, dv[1:], st["uh"], st["z"])
+        du = row_linear(dv) if row else dv
+        yv, st["uh"], st["z"] = dv_response(lm, du[1:], st["uh"], st["z"])
         out[f] = yp[f] + yv
         st["dv"] = dv[-1]
     st["x"] = x_end

@@ -50,8 +50,9 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   回して、実機の 1 GHz で G1 + G2 13.5 ms (600 フレームすべて間に合う)。V_k はチャンクの先頭だけを書いて中の変化をテプリッツに
   畳み、13.35 ms。調速器が 860 MHz を選ぶと 14.8 ms で 11〜34 が落ちる (x を出力の組で 2 つに分ける形は重くなった。PLAN §9)。
   Ref-3 のモード L (§4.3 の設計 B1: V_x を灰色の値に止めた Ref-1 の軽い版 + 厳密な δV の走査 + 縮めた δV → y の系 xl) を作った
-  (鎖の表示はモード A と PSNR 47〜55 dB、実機の 1 GHz で G1 + G2 4.26 ms、348 MHz で 600 フレーム中 9〜12 が落ちる)。
-  次は xl の入力を行ごとにする案 (忠実さを変える、提案中。PLAN §9)、Ref-3 のモード C を 860 MHz で収めること、Phase 7 の残り。
+  (鎖の表示はモード A と PSNR 47〜55 dB)。xl の入力を、行の中で δV を直線とみなした行の差 3 本にし (誤差の上限 0.0074 IRE)、
+  cl3 を行の終わりまでの合成を読むだけにして、実機の 1 GHz で G1 + G2 4.26 → 3.58 ms (600 フレームすべて間に合う。PLAN §9)。
+  次は Ref-3 のモード C を 860 MHz で収めること、Phase 7 の残り。
 - 決定事項、根拠、ロードマップ、進捗は `docs/PLAN.md` にある。設計判断を変えたときは `docs/PLAN.md` も更新する。
 
 ## コマンド
@@ -275,13 +276,16 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
     `Light3Model.base` が Ref-1 の `LightModel` (`export_ref1_light` をそのまま使う)。分けた形は `simulate_light3` (float64)。
   - δV は厳密 (`clamp_dev`: パターンは bf とその前の値、δR は画素のコードの基準からの偏差の表 CT)。クランプの係数は
     `ClampModel.taps` (Ref3Split と共通)。WGSL の写像は `ref3::map_src` の偏差の形 (`dev`、基準の分 rref を引く)。
-  - δV → y は 8 サンプルを 1 行にまとめた系 (`dv_lifted`) を e = ΔδV で駆動する形 (`dv_esystem`、G は `dirc`、`cum`) にして縮めた
-    xl (`tol` 既定 1e-6、チャンク 7 行)。`dv_response`・`dv_lifted`・`dv_esystem` は 1e-12 で一致させる。
+  - δV → y は 8 サンプルを 1 行にまとめた系 (`dv_lifted`) を e = ΔδV で駆動する形 (`dv_esystem`) にし、行の中で δV を直線と
+    みなして入力を行の差 Δ 3 本にした系 (`dv_rowsystem`、G は `dirc`・`cum`) を縮めた xl (`tol` 既定 1e-6、チャンク 13 行)。
+    直線とみなすのは忠実さを変える近似 (上限 `bound_row` 5.3e-5 V、`l1_gain(fast=…)`)。float64 の参照は `simulate_light3(row=True)`。
+    `dv_response`・`dv_lifted`・`dv_esystem`・`dv_rowsystem` (`row_linear` の δV で) は 1e-12 で一致させる。
   - 出力段の遅いモードは実 1 個 + 複素の組なので ds は奇数 (既定 11)。直流から始めると最初の数フレームは線形化の誤差
     (出力の結合コンデンサの過渡) で大きくずれる。全体の鎖との比較は灰色の周期定常から (`test_ref3_light.py`) か 40 フレーム後。
-  - ランタイム: `ref1l.out` の後に cl1 (1 スレッド 4 サンプル、`CL_P`) → cl2 (`ref3::cl2_src`) → cl3 (e を vec4 で書く。スレッドの
-    最後の δV は次のスレッドの先頭と同じ式、間はスレッドの先頭からの合成。1 − E を掛け重ねない) → xl (`program_words` で
-    生成側の出力の語の位置に `acc`)。xl のチャンクの先頭の δV は vec4 の間隔 (`LinearBlock::dir_stride` = 4)。
+  - ランタイム: `ref1l.out` の後に cl1 (1 スレッド 4 サンプル、`CL_P`。CA と、行の終わりまでの合成 RP を書く) → cl2
+    (`ref3::cl2_src`) → cl3 (1 スレッド 1 行。行の先頭の δV は前の行の終わりと同じ式にし、Δ の和をチャンクの先頭の δV の差に
+    合わせる。1 − E を f32 で掛け重ねない) → xl (`program_words` で生成側の出力の語の位置に `acc`)。xl のチャンクの先頭の δV は
+    4 要素の間隔 (`LinearBlock::dir_stride` = 4)。
   - 回路・線形化・クランプを変えたら、`test_ref3_light.py` と `test_native_rt.py` の `test_light3_*` で確かめる。
 
 ## 受像機・伝送路の規約 (`receiver/`、`channel.py`、`scenario.py`)

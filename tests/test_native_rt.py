@@ -1290,8 +1290,9 @@ def light3_model(ref3_setup):
 
 def test_light3_native_matches_float64(light3_model, tmp_path):
     """Ref-3 の軽い版 (モード L) の本番のランタイム (WGSL: Ref-1 の軽い版 + δV の走査 cl1〜cl3 + 縮めた線形ブロック xl) を、
-    同じ式の float64 (`simulate_light3`、xl は縮める前) と比べる。RGBA8 で渡すフレームごとに変わる画素、δV と遅いモードの
-    フレームをまたぐ持ち越しを含む。差は float32 の丸めと xl の縮約の上限。"""
+    同じ式の float64 (`simulate_light3(row=True)`: 行の中で δV を直線とみなす、xl は縮める前) と比べる。RGBA8 で渡す
+    フレームごとに変わる画素、δV と遅いモードのフレームをまたぐ持ち越しを含む。差は float32 の丸めと xl の縮約の上限。
+    直線とみなさない式との差は、書き出しの上限 bound_row 以下。"""
     from compositesim.circuit.ref1_light import simulate_light
     from compositesim.circuit.ref3_light import simulate_light3
     from compositesim.runtime.export import export_ref3_light
@@ -1302,12 +1303,16 @@ def test_light3_native_matches_float64(light3_model, tmp_path):
     rng = np.random.default_rng(1)
     frames = [rng.integers(0, top + 1, (H, W, 3)), np.full((H, W, 3), top), rng.integers(0, top + 1, (H, W, 3))]
     d = export_ref3_light(lm, tmp_path, codes=frames[0])
-    assert d["dims"]["xl"]["d"] < 0.3 * d["dims"]["xl"]["d_full"]  # 実測 144 → 33
+    xl = d["dims"]["xl"]
+    assert xl["d"] < 0.2 * xl["d_full"]  # 実測 144 → 19
+    assert xl["bound_row"] < 1e-4  # 実測 5.3e-5 V (0.0074 IRE)
     pix = np.stack([np.concatenate([np.rint(f * 255.0 / top), np.full((H, W, 1), 255)], axis=-1) for f in frames]).astype(np.uint8)
     y, _ = native_rt.ref1_run(tmp_path, len(frames), lm.n, checked=True, pixels=pix)
-    yr, _ = simulate_light3(lm, frames)
-    assert np.abs(yr - simulate_light(lm.base, frames)[0]).max() > 1e-3  # δV の分が実際に効く (実測 2.6 mV)
-    assert np.abs(y - yr).max() < 2e-6 + d["dims"]["xl"]["bound"]  # 実測 3.5e-7 V
+    yr, _ = simulate_light3(lm, frames, row=True)
+    ye, _ = simulate_light3(lm, frames)
+    assert np.abs(ye - simulate_light(lm.base, frames)[0]).max() > 1e-3  # δV の分が実際に効く (実測 2.6 mV)
+    assert np.abs(yr - ye).max() <= xl["bound_row"]  # 実測 9e-6 V
+    assert np.abs(y - yr).max() < 2e-6 + xl["bound"]  # 実測 3.5e-7 V
 
 
 def test_light3_chain_close_to_full(ref3_setup, light3_model, tmp_path):

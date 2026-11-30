@@ -10,7 +10,7 @@ import pytest
 
 from compositesim.circuit.ref1_sim import oscillator_grid
 from compositesim.circuit.ref3_light import (_Lin3, _reference3, build_light3, clamp_dev, clamp_periodic, dv_esystem,
-                                             dv_lifted, dv_response, simulate_light3)  # fmt: skip
+                                             dv_lifted, dv_response, dv_rowsystem, row_linear, simulate_light3)  # fmt: skip
 from compositesim.circuit.ref3_sim import Ref3Model
 from compositesim.patterns import color_bars
 from compositesim.timing import VOLTS_PER_IRE, ntsc_240p
@@ -79,6 +79,36 @@ def test_light3_dv_forms(light3):
     assert np.abs(yv).max() > 1e-4
     assert np.abs(np.array(Y) - ref).max() < 1e-12
     assert np.abs(np.array(Ye) - ref).max() < 1e-12
+
+
+def test_light3_row_system(light3):
+    """行の中で δV を直線とみなした形 (本番の xl): 行の差 Δ で駆動する系 (`dv_rowsystem`) が、直線にした δV
+    (`row_linear`) の `dv_response` と一致し、直線とみなさない式との差が上限 (`export_ref3_light` の bound_row と同じ式) 以下。"""
+    from compositesim.runtime.export import l1_gain
+    from compositesim.runtime.lti import TapSystem
+
+    model, lm = light3[:2]
+    H, W = lm.base.height, lm.base.width
+    top = (1 << lm.base.dac_bits) - 1
+    rs = dv_rowsystem(lm)
+    bound = lm.eb * l1_gain(TapSystem(rs["A"], rs["B0"], rs["C"], rs["D0"], [(c, 0) for c in range(24)]), fast=0.5).sum(axis=1).max()
+    assert bound < 1e-4  # 実測 5.3e-5 V (0.0074 IRE)
+    uh = np.tile(lm.dv0, (lm.lv - 1, 1))
+    half = np.concatenate([np.full((H // 2, W, 3), top), np.zeros((H - H // 2, W, 3), dtype=np.int64)])
+    for codes in (_bars(model, lm), half):
+        dv = clamp_dev(lm, codes, lm.dv0)
+        du = row_linear(dv)
+        assert np.abs(du[::8] - dv[::8]).max() == 0
+        y, _, _ = dv_response(lm, dv[1:], uh, lm.z0)
+        yl, _, _ = dv_response(lm, du[1:], uh, lm.z0)
+        assert 1e-6 < np.abs(yl - y).max() <= bound  # 実測 9.1e-6、1.2e-5 V
+        dl = dv[8::8] - dv[:-8:8]
+        xi = np.zeros(rs["A"].shape[0])
+        Y = np.empty((len(dl), 8))
+        for k in range(len(dl)):
+            Y[k] = rs["C"] @ xi + rs["G"] @ dv[8 * k] + rs["D"] @ dl[k]
+            xi = rs["A"] @ xi + rs["B"] @ dl[k]
+        assert np.abs(Y.reshape(-1) - yl).max() < 1e-12
 
 
 def test_light3_close_to_full(light3):

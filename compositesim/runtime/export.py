@@ -20,6 +20,7 @@ from pathlib import Path
 from dataclasses import dataclass
 
 import numpy as np
+import scipy.linalg
 
 from ..backend.chunked import _modal_coords
 from .lti import TapSystem, reduce_balanced
@@ -503,9 +504,40 @@ def _tail_l1(sys: TapSystem, K: int) -> np.ndarray:
     return np.einsum("om,m,mi->oi", cv, a ** (K - 1) / (1 - a), wb)
 
 
-def l1_gain(sys: TapSystem, K: int = 4096) -> np.ndarray:
-    """出力 o、タップ i の L1 ノルム Σ_k |h[k]| の上限 (出力, タップ): 最悪の入力 (|u| ≤ 1) に対する出力の振れの上限。"""
-    return np.abs(_impulse(sys, K)).sum(axis=0) + _tail_l1(sys, K)
+def _tail_l1_split(sys: TapSystem, K: int, fast: float, M: int = 64) -> np.ndarray:
+    """`_tail_l1` の、A が対角にできない (0 の固有値の鎖。FIR の履歴を状態に入れた系) ときの形。
+    遅いモード (|λ| > fast) と速いモードを順序つきの実シュール形とシルベスタ方程式で分け (`lti.reduce_balanced` と同じ)、
+    遅いモードはモードの等比級数、速いモードは |c Aᵏ b| ≤ ‖c‖ ‖Aᵏ‖ ‖b‖ と ‖A^M‖ の等比級数で押さえる。"""
+    A, B, C = (np.asarray(x, dtype=float) for x in (sys.A, sys.B, sys.C))
+    d = A.shape[0]
+    Ts, Z, k1 = scipy.linalg.schur(A, output="real", sort=lambda x, y: np.hypot(x, y) > fast)
+    X = scipy.linalg.solve_sylvester(Ts[:k1, :k1], -Ts[k1:, k1:], -Ts[:k1, k1:]) if 0 < k1 < d else np.zeros((k1, d - k1))
+    P = Z.copy()
+    P[:, k1:] += Z[:, :k1] @ X
+    Pi = Z.T.copy()
+    Pi[:k1] -= X @ Z.T[k1:]
+    s, f = slice(0, k1), slice(k1, d)
+    tail = _tail_l1(TapSystem(Pi[s] @ A @ P[:, s], Pi[s] @ B, C @ P[:, s], sys.D, sys.taps), K)
+    if k1 < d:
+        Af = Pi[f] @ A @ P[:, f]
+        pw = [np.eye(d - k1)]
+        for _ in range(M):
+            pw.append(Af @ pw[-1])
+        nr = [np.linalg.norm(p, 2) for p in pw]
+        q = nr[M]
+        if q >= 1:
+            raise ValueError("速いモードの累乗が縮みません (fast か M を見直す)")
+        # Σ_{m ≥ K − 1} ‖A^m‖ ≤ Σ_{t ≥ ⌊(K − 1)/M⌋} M · max_r ‖A^r‖ · ‖A^M‖^t
+        geo = M * max(nr[:M]) * q ** ((K - 1) // M) / (1 - q)
+        tail = tail + np.outer(np.linalg.norm(C @ P[:, f], axis=1), np.linalg.norm(Pi[f] @ B, axis=0)) * geo
+    return tail
+
+
+def l1_gain(sys: TapSystem, K: int = 4096, fast: float | None = None) -> np.ndarray:
+    """出力 o、タップ i の L1 ノルム Σ_k |h[k]| の上限 (出力, タップ): 最悪の入力 (|u| ≤ 1) に対する出力の振れの上限。
+    fast: A が対角にできないとき、この絶対値以下の固有値のモードを分けて押さえる (`_tail_l1_split`)。"""
+    tail = _tail_l1(sys, K) if fast is None else _tail_l1_split(sys, K, fast)
+    return np.abs(_impulse(sys, K)).sum(axis=0) + tail
 
 
 def _fac_bound(g, K: int = 2048) -> np.ndarray:
@@ -920,8 +952,9 @@ def export_ref1_light(lm, path: str | Path | None, codes: np.ndarray | None = No
     return dict(sc, bound=lm.bound, dims={"lt": {a: b for a, b in dims.items() if not isinstance(b, np.ndarray)}})
 
 
-# Ref-3 の軽い版の xl のチャンク長 (行 = 8 サンプル) の目安 (実機の xl の 3 起動が 1 GHz 換算で 5: 1.06、7: 1.01、13: 1.13 ms)
-NATIVE_CHUNK_XL = 7
+# Ref-3 の軽い版の xl のチャンク長 (行 = 8 サンプル) の目安 (入力が行の差 3 本の xl の 3 起動が、実機の 1 GHz 換算で
+# 5: 0.38、7: 0.36、13: 0.30 ms)
+NATIVE_CHUNK_XL = 13
 
 
 def export_ref3_light(lm, path: str | Path | None, codes: np.ndarray | None = None, bw: BundleWriter | None = None,
@@ -931,12 +964,13 @@ def export_ref3_light(lm, path: str | Path | None, codes: np.ndarray | None = No
     画素の部分は Ref-1 の軽い版 (`export_ref1_light`)。結合コンデンサの電圧の偏差 δV の分:
     - クランプ (`ref3l.*`): E (4)、C (パターン、遅れ、ビット)、rref (パターン、遅れ: 基準のコードの分)、bfw (bf の表、
       1 サンプル 1 ビット)、vc (フレーム 0 の先頭の δV)、画素の幾何 S0・SPL・DOT。
-    - 線形ブロック xl: `dv_esystem` (8 サンプル 1 行、入力 e 24、出力 8) を e の上限 eb の重みで縮めた系。G δV[8k] は
-      チャンクの先頭の δV から足し (`xl.dirc` = G)、チャンクの中の変化はテプリッツに畳む (cum)。出力は生成側の出力に足す。
-    tol: xl の縮約の誤差の上限 [V] (画素の速い部分を切る上限 1e-5 V より小さく、線形化の誤差 (1 IRE ほど) よりずっと小さい。
-    1e-7 では状態 144 → 40・列 75 で、1e-6 の 33・33 より xl が 1.4 倍重い (3090 Ti))。Lx: xl のチャンク長 (行)。
+    - 線形ブロック xl: `dv_rowsystem` (8 サンプル 1 行、行の中で δV を直線とみなした入力 Δ = 行の δV の差 3、出力 8) を
+      Δ の上限 8 eb の重みで縮めた系。G δV[8k] はチャンクの先頭の δV から足し (`xl.dirc` = G)、チャンクの中の変化は
+      テプリッツに畳む (cum)。出力は生成側の出力に足す。
+    tol: xl の縮約の誤差の上限 [V] (画素の速い部分を切る上限 1e-5 V より小さく、線形化の誤差 (1 IRE ほど) よりずっと小さい)。
+    Lx: xl のチャンク長 (行)。直線とみなした誤差の上限は dims の xl の bound_row (K 行の応答と、残りはモードの等比級数)。
     """
-    from ..circuit.ref3_light import dv_esystem
+    from ..circuit.ref3_light import dv_rowsystem
 
     own = bw is None
     bw = BundleWriter() if own else bw
@@ -944,14 +978,16 @@ def export_ref3_light(lm, path: str | Path | None, codes: np.ndarray | None = No
     n = lm.n
     if n % 8:
         raise ValueError("フレームのサンプル数が 8 の倍数ではありません")
-    es = dv_esystem(lm)
-    full = TapSystem(es["A"], es["B"], es["C"], es["D"], [(c, 0) for c in range(24)])
-    red = reduce_balanced(full, lm.eb, tol)
+    rs = dv_rowsystem(lm)
+    full = TapSystem(rs["A"], rs["B"], rs["C"], rs["D"], [(c, 0) for c in range(3)])
+    red = reduce_balanced(full, 8 * lm.eb, tol)
+    err = TapSystem(rs["A"], rs["B0"], rs["C"], rs["D0"], [(c, 0) for c in range(24)])
+    bound_row = lm.eb * float(l1_gain(err, fast=0.5).sum(axis=1).max())
     n8 = n // 8
     Lx = int(Lx or divisor_near(n8, NATIVE_CHUNK_XL, lo=2, hi=16))
-    xd = linear_block(bw, "xl", red.sys, n8, Lx, np.zeros(red.sys.d), np.zeros((0, 24)), max_terms=_terms(Lx), rec=False,
-                      cum=es["cum"])  # fmt: skip
-    bw.array("xl.dirc", es["G"])  # (8, 3)
+    xd = linear_block(bw, "xl", red.sys, n8, Lx, np.zeros(red.sys.d), np.zeros((0, 3)), max_terms=_terms(Lx), rec=False,
+                      cum=rs["cum"])  # fmt: skip
+    bw.array("xl.dirc", rs["G"])  # (8, 3)
     bw.scalar("xl.acc", 1)
     k = lambda s: f"ref3l.{s}"  # noqa: E731
     B = lm.base.dac_bits
@@ -967,7 +1003,7 @@ def export_ref3_light(lm, path: str | Path | None, codes: np.ndarray | None = No
     if own:
         bw.save(path)
     out["dims"]["xl"] = {a: b for a, b in xd.items() if not isinstance(b, np.ndarray)} | {"d": red.sys.d, "d_full": full.d,
-                                                                                           "bound": float(red.bound)}  # fmt: skip
+                                                                                           "bound": float(red.bound), "bound_row": bound_row}  # fmt: skip
     out["bound_dv"] = float(lm.bound)
     return out
 
