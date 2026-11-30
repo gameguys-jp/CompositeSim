@@ -84,6 +84,17 @@ class _Lin:
         self.oi = dk.nlc.output_names.index("out")
         self.y_op = float(dk.model.op.y[self.oi])
 
+    def gray(self) -> np.ndarray:
+        """基準の絵 (すべての画素がコード 2^{B−1})。"""
+        B = int(self.gen.cfg.dac_bits)
+        return np.full((self.gen.timing.height, self.gen.cfg.width_px, 3), 1 << (B - 1), dtype=np.int64)
+
+    def gray_segment(self, a0: int, n: int) -> slice:
+        """灰色の有効画面 (J の平均をとる所。フレームの中のサンプル)。"""
+        s0, spl, _ = pixel_geometry(self.gen, self.T, a0, n)
+        r_mid = self.gen.timing.height // 2
+        return slice(s0 + spl * r_mid + 300, s0 + spl * r_mid + 1300)
+
     def inputs(self, a: int, n: int, codes):
         m = self.model
         sig = self.gen.signals(a, n + 1, self.T, codes)
@@ -318,18 +329,33 @@ def build_light(model: Ref1Model, a0: int | None = None, ds: int = 10, tol: floa
     if cache and path.exists():
         return pickle.loads(path.read_bytes())
     lin = _Lin(model)
+    gray = lin.gray()
+    seg = lin.gray_segment(a0, n)
+    rf = _reference(model, lin, a0, n, seg, gray, shoot_iters, cache, log)
+    lm = pixel_model(lin, a0, n, rf, np.concatenate(rf["X_dc"]) - np.concatenate(rf["X0"]), ds, tol, K, log)
+    if cache:
+        CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(pickle.dumps(lm))
+    return lm
+
+
+def pixel_model(lin: _Lin, a0: int, n: int, rf: dict, xd: np.ndarray, ds: int, tol: float, K: int, log) -> LightModel:
+    """画素の部分 (`build_light` の本体。Ref-3 の軽い版 `ref3_light` も使う)。
+
+    rf: 基準の絵の周期定常 (y0、Jm、jac_spread、res)。xd: フレーム 0 の先頭の出力段の閉ループの状態の、周期定常からのずれ
+    (遅いモードの初期値 x_init = P · xd)。画素の応答は `lin.inputs`・`lin.deviation`・`lin.out_lin` で求める。
+    """
+    gen, T = lin.gen, lin.T
     B = int(gen.cfg.dac_bits)
     ref = 1 << (B - 1)
     W, H = gen.cfg.width_px, gen.timing.height
-    gray = np.full((H, W, 3), ref, dtype=np.int64)
+    gray = lin.gray()
     s0, spl, dot = pixel_geometry(gen, T, a0, n)
     r_mid = H // 2
-    seg = slice(s0 + spl * r_mid + 300, s0 + spl * r_mid + 1300)  # 灰色の有効画面 (J の平均をとる所)
-    rf = _reference(model, lin, a0, n, seg, gray, shoot_iters, cache, log)
-    y0, X0, X_dc, Jm = rf["y0"], rf["X0"], rf["X_dc"], rf["Jm"]
+    y0, Jm = rf["y0"], rf["Jm"]
     A_cl, C_cl = lin.closed_loop(Jm)
     As, V, P = _slow_split(A_cl, ds)
-    x_init = P @ (np.concatenate(X_dc) - np.concatenate(X0))
+    x_init = P @ xd
 
     # ---- 画素の応答 (線形化した鎖、行 r_mid の 4 つの画素 = 4 種類、各チャンネルの各ビット) ----
     log("画素の応答…")
@@ -420,9 +446,6 @@ def build_light(model: Ref1Model, a0: int | None = None, ds: int = 10, tol: floa
     t_last = s0 + spl * (H - 1) + dot * (W - 1) - k0
     if t_first < 0 or t_last + lf > n:
         raise NotImplementedError("画素の応答がフレームの外にはみ出します")
-    if cache:
-        CACHE_DIR.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(pickle.dumps(lm))
     return lm
 
 

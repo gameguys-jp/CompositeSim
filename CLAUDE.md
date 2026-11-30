@@ -49,7 +49,9 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   x の直達だけの入力 V_k を行列積の窓から外し (gemm_y の累積の初期値で足す)、gemm_k の局所のスキャンをワークグループのメモリで
   回して、実機の 1 GHz で G1 + G2 13.5 ms (600 フレームすべて間に合う)。V_k はチャンクの先頭だけを書いて中の変化をテプリッツに
   畳み、13.35 ms。調速器が 860 MHz を選ぶと 14.8 ms で 11〜34 が落ちる (x を出力の組で 2 つに分ける形は重くなった。PLAN §9)。
-  次は Ref-3 のモード L (§4.3 の設計 B1)、860 MHz で収めること、Phase 7 の残り。
+  Ref-3 のモード L (§4.3 の設計 B1: V_x を灰色の値に止めた Ref-1 の軽い版 + 厳密な δV の走査 + 縮めた δV → y の系 xl) を作った
+  (鎖の表示はモード A と PSNR 47〜55 dB、実機の 1 GHz で G1 + G2 4.26 ms、348 MHz で 600 フレーム中 9〜12 が落ちる)。
+  次は xl の入力を行ごとにする案 (忠実さを変える、提案中。PLAN §9)、Ref-3 のモード C を 860 MHz で収めること、Phase 7 の残り。
 - 決定事項、根拠、ロードマップ、進捗は `docs/PLAN.md` にある。設計判断を変えたときは `docs/PLAN.md` も更新する。
 
 ## コマンド
@@ -68,6 +70,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
     リンクの試験は `native/tv` を初回に cargo でビルドする (数分)。gcc がなければ C の例とリンクの試験はスキップ。
   - Ref-2 (`test_ref2.py`) は出力段の表と 1 フレームを `out/cache` に保存して使い回す (なければ 1 分ほど)。
   - Ref-3 (`test_ref3.py`) は変調器の表 2 組・出力段の表・1 フレームを `out/cache` に保存して使い回す (なければ 10 分ほど)。
+  - Ref-3 のモード L (`test_ref3_light.py`) は係数を `out/cache/ref3_light_*.pkl` に保存して使い回す (なければ数分)。
   - ランタイムのテスト (`test_runtime.py`) は 15 秒ほど。受像機のテストは Rust の遅いパスを使う (cargo がなく DLL もなければスキップ)。
     Ref-1 のテストは表の参照の 1 フィールドを `out/cache` に保存して使い回す。
 - 1 件だけ: `python -m pytest -q "tests/test_roundtrip.py::test_bar_vectors"`
@@ -107,7 +110,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
     パイプライン (`--emu-ms`、既定 8 ms のエミュレータの時間をはさむ) で CPU が止まる時間を表示する。`--backend vulkan|dx12`。
   - `--anim`: Ref-1 の鎖で、動く四角の画素を毎フレーム渡し (`set_pixels`)、表示を読み (`read_rgba`)、`anim.gif` を出す。
   - `--source ref2`: Ref-2 の鎖 (`--native` だけ)。`--pattern palette` でパレットの全色、ほかの絵はパレットの最も近い色にする。
-  - `--source ref3`: Ref-3 の鎖 (`--native` だけ、モード A と C)。
+  - `--source ref3`: Ref-3 の鎖 (`--native` だけ、モード A・C・L。`--light` の DS の既定は 11、Ref-1 は 10)。
   - `--reduce [TOL]`: モード C。Ref-1 の線形ブロックを平衡化で縮め、変調器の表の弱い項を 16 ビットにするか落としたバンドルにする
     (誤差の上限 TOL [V]、既定 1e-7)。
   - `--light [DS]`: モード L。生成側を灰色の絵のまわりで線形化したバンドルにする (遅いモードの数 DS、既定 10)。
@@ -267,6 +270,19 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
     V_{k+1} と V_k を別のタップのまま縮めると float32 の丸めが遅いモードに溜まる (7e-6 V)。クランプの R の係数が負になる
     回路にしたら、`vx_bounds` の単調性の議論が崩れる (止める)。x を出力の組 (q0・q1・r は輝度の向きの 1 本だけで駆動される) で
     2 つのブロックに分ける形は、実機で重くなった (PLAN §9)。
+- モード L (`circuit/ref3_light.py` の `build_light3` → `export.export_ref3_light` → `light.rs` + `native/runtime/src/ref3l.rs`。PLAN §4.3):
+  - y = Ref-1 の軽い版 (`ref1_light.pixel_model`。V_x は灰色の絵の周期定常 vxg に止める、`_Lin3`) + δV = V_x − vxg の分。
+    `Light3Model.base` が Ref-1 の `LightModel` (`export_ref1_light` をそのまま使う)。分けた形は `simulate_light3` (float64)。
+  - δV は厳密 (`clamp_dev`: パターンは bf とその前の値、δR は画素のコードの基準からの偏差の表 CT)。クランプの係数は
+    `ClampModel.taps` (Ref3Split と共通)。WGSL の写像は `ref3::map_src` の偏差の形 (`dev`、基準の分 rref を引く)。
+  - δV → y は 8 サンプルを 1 行にまとめた系 (`dv_lifted`) を e = ΔδV で駆動する形 (`dv_esystem`、G は `dirc`、`cum`) にして縮めた
+    xl (`tol` 既定 1e-6、チャンク 7 行)。`dv_response`・`dv_lifted`・`dv_esystem` は 1e-12 で一致させる。
+  - 出力段の遅いモードは実 1 個 + 複素の組なので ds は奇数 (既定 11)。直流から始めると最初の数フレームは線形化の誤差
+    (出力の結合コンデンサの過渡) で大きくずれる。全体の鎖との比較は灰色の周期定常から (`test_ref3_light.py`) か 40 フレーム後。
+  - ランタイム: `ref1l.out` の後に cl1 (1 スレッド 4 サンプル、`CL_P`) → cl2 (`ref3::cl2_src`) → cl3 (e を vec4 で書く。スレッドの
+    最後の δV は次のスレッドの先頭と同じ式、間はスレッドの先頭からの合成。1 − E を掛け重ねない) → xl (`program_words` で
+    生成側の出力の語の位置に `acc`)。xl のチャンクの先頭の δV は vec4 の間隔 (`LinearBlock::dir_stride` = 4)。
+  - 回路・線形化・クランプを変えたら、`test_ref3_light.py` と `test_native_rt.py` の `test_light3_*` で確かめる。
 
 ## 受像機・伝送路の規約 (`receiver/`、`channel.py`、`scenario.py`)
 
@@ -389,7 +405,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   - 出力に足す形 (`{name}.acc`、`GemmSpec::acc`): gemm_y が C + 積を書く (Ref-3 の x を a の出力に足す。行列積のブロックだけ)。
   - チャンクの先頭の直達の入力 (`{name}.dirc` = G (p × nd)、`GemmSpec::dir`・`DirEpi`): 出力に G · (チャンク s の入力) を足す。
     gemm_y が累積のレジスタの初期値にしてから K のループを回す (後処理で足すとレジスタが増えて、実機で 0.34 ms 重かった)。
-    入力は入力のバッファの要素 `dir_off` (持ち主が決める) からチャンクごとに nd 本。履歴のない f32 の入力の行列積のブロックだけ。
+    入力は入力のバッファの要素 `dir_off` (持ち主が決める) からチャンクごとに nd 本 (間隔 `dir_stride`、0 なら nd)。履歴のない f32 の入力の行列積のブロックだけ。
     チャンクの中の変化は書き出しでテプリッツに畳む (`linear_block(cum=…)`)。前の版のサンプルごとの `{name}.dir` は読まない。
   - gemm_k の後処理の局所のスキャンは、1 ワークグループ = 1 タイル (BM 64) ならワークグループのメモリで回す (`scan_sm`。DRAM の
     w の上で 64 行を逐次に読み書きするより速い。実機の Ref-3 の x.gemm_k 0.71 → 0.55 ms、ビット単位で同じ。`CSRT_SCAN_SM=0` で前の形)。

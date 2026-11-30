@@ -199,6 +199,28 @@ class ClampModel:
         vx = affine_scan(a, r, X0[nx])
         return vx, np.concatenate([x[:, N], [vx[N]]])
 
+    def taps(self, bits: int) -> tuple[np.ndarray, np.ndarray, float]:
+        """V_{k+1} = (1 − E_p) V_k + Σ_lag Σ_bit C[p, lag, bit] · bit(コード_{k−lag}) の係数 (E (4,)、C (4, 3, bits) [V]) と、
+        DAC のロジックの RC を遅れ 2 までのタップに畳んで落とした分の上限 [V / サンプル] (本番のランタイムの形)。"""
+        nx = self.nx
+        Pd, Gpd, Gcd = self.pat[0][0][:nx, :nx], self.pat[0][1][:nx], self.pat[0][2][:nx]
+        E = np.empty(len(self.pat))
+        C = np.zeros((len(self.pat), 3, bits))
+        tail = 0.0
+        for p, (Phi, Gp, Gc) in enumerate(self.pat):
+            rows = Phi[nx, :nx]
+            E[p] = 1.0 - Phi[nx, nx]
+            # x_k (DAC の状態) = Σ_j Pd^j (Gpd u_{k−2−j} + Gcd u_{k−1−j})。遅れ 2 までを持ち、残り (j ≥ 1 の Pd^j) を落とす
+            C[p, 0] = Gc[nx]
+            C[p, 1] = Gp[nx] + rows @ Gcd
+            C[p, 2] = rows @ (Gpd + Pd @ Gcd)
+            h, t = Pd @ (Gpd + Pd @ Gcd), 0.0
+            for _ in range(64):
+                t += np.abs(rows @ h).sum()
+                h = Pd @ h
+            tail = max(tail, t * V_LOGIC)
+        return E, C * V_LOGIC, tail
+
 
 # ---- L1 (ZOH + FOH の入力) -------------------------------------------------------------------------------------
 

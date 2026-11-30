@@ -81,7 +81,7 @@ impl Clamp {
             n,
             nc,
             hb,
-            src_map: map_src(&e, &c, dac_bits, pix_shift, (bf, bfr, bff)),
+            src_map: map_src(&e, &c, dac_bits, pix_shift, (bf, bfr, bff), None),
             x,
             dc,
             ca: gpu.storage("ref3.ca", 16 * nc as u64),
@@ -117,9 +117,77 @@ impl Clamp {
     }
 
     fn cl2_src(&self) -> String {
-        let per = self.nc.div_ceil(CL_WG);
+        cl2_src(self.nc, &self.src_map)
+    }
+
+    fn cl3_src(&self) -> String {
         format!(
-            r#"@group(0) @binding(0) var<storage, read> CA: array<vec4<f32>>;
+            r#"@group(0) @binding(0) var<storage, read> BITS: array<u32>;
+@group(0) @binding(1) var<storage, read> VS: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read_write> VXB: array<f32>;
+{map}
+@compute @workgroup_size({wg})
+fn main(@builtin(global_invocation_id) g: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) wid: vec3<u32>) {{
+  let i = g.x;
+  let valid = i < {n}u;
+  var m = vec4<f32>(0.0);
+  if (valid) {{ m = cl_map(BITS[{hb}u + i], BITS[{hb}u + i - 1u], BITS[{hb}u + i - 2u]); }}
+  let a = cl_scan(lid.x, m);
+{prev}  if (valid) {{
+    let v = VS[wid.x].xyz * (1.0 - a.x) + a.yzw;
+    let o = ({hv}u + i) * 3u;
+{store}  }}
+}}
+"#,
+            map = self.src_map,
+            wg = CL_WG,
+            n = self.n,
+            hb = self.hb,
+            hv = self.hv,
+            prev = if self.dc { CL_PREV } else { "" },
+            store = if self.dc {
+                // ΔV と、x のチャンクの先頭なら V_x[K + i]
+                format!(
+                    "    let d = v - vp;
+    VXB[o] = d.x;
+    VXB[o + 1u] = d.y;
+    VXB[o + 2u] = d.z;
+    if (i % {l}u == 0u) {{
+      let ov = {dv}u + (i / {l}u) * 3u;
+      VXB[ov] = vp.x;
+      VXB[ov + 1u] = vp.y;
+      VXB[ov + 2u] = vp.z;
+    }}
+",
+                    dv = self.x.dir_off,
+                    l = self.x.l
+                )
+            } else {
+                "    VXB[o] = v.x;
+    VXB[o + 1u] = v.y;
+    VXB[o + 2u] = v.z;
+"
+                .to_string()
+            }
+        )
+    }
+}
+
+/// 前のサンプルの V_x (`vp`): 1 つ前のスレッドの包含的な走査と同じ式 (先頭のスレッドは VS)。cl_scan の後に置く
+const CL_PREV: &str ="  workgroupBarrier();
+  var vp = VS[wid.x].xyz;
+  if (lid.x > 0u) {
+    let b = CLS[lid.x - 1u];
+    vp = VS[wid.x].xyz * (1.0 - b.x) + b.yzw;
+  }
+";
+
+/// cl2 (1 ワークグループ): nc 個のチャンクの写像の合成 CA を処理の先頭の値 (VC) から走査し、チャンクの先頭の値 VS と
+/// 次の処理の VC を書く。map: `map_src` (cl_comb・cl_scan)。
+pub fn cl2_src(nc: u32, map: &str) -> String {
+    let per = nc.div_ceil(CL_WG);
+    format!(
+        r#"@group(0) @binding(0) var<storage, read> CA: array<vec4<f32>>;
 @group(0) @binding(1) var<storage, read_write> VS: array<vec4<f32>>;
 @group(0) @binding(2) var<storage, read_write> VC: array<vec4<f32>>;
 var<workgroup> V0: vec4<f32>;
@@ -152,80 +220,15 @@ fn main(@builtin(local_invocation_id) lid: vec3<u32>) {{
   if (l == {last}u) {{ VC[0] = vec4<f32>(v, 0.0); }}
 }}
 "#,
-            map = self.src_map,
-            wg = CL_WG,
-            per = per,
-            nc = self.nc,
-            last = CL_WG - 1
-        )
-    }
-
-    fn cl3_src(&self) -> String {
-        format!(
-            r#"@group(0) @binding(0) var<storage, read> BITS: array<u32>;
-@group(0) @binding(1) var<storage, read> VS: array<vec4<f32>>;
-@group(0) @binding(2) var<storage, read_write> VXB: array<f32>;
-{map}
-@compute @workgroup_size({wg})
-fn main(@builtin(global_invocation_id) g: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) wid: vec3<u32>) {{
-  let i = g.x;
-  let valid = i < {n}u;
-  var m = vec4<f32>(0.0);
-  if (valid) {{ m = cl_map(BITS[{hb}u + i], BITS[{hb}u + i - 1u], BITS[{hb}u + i - 2u]); }}
-  let a = cl_scan(lid.x, m);
-{prev}  if (valid) {{
-    let v = VS[wid.x].xyz * (1.0 - a.x) + a.yzw;
-    let o = ({hv}u + i) * 3u;
-{store}  }}
-}}
-"#,
-            map = self.src_map,
-            wg = CL_WG,
-            n = self.n,
-            hb = self.hb,
-            hv = self.hv,
-            prev = if self.dc {
-                // 前のサンプルの V_x: 1 つ前のスレッドの包含的な走査と同じ式 (先頭のスレッドは VS)
-                "  workgroupBarrier();
-  var vp = VS[wid.x].xyz;
-  if (lid.x > 0u) {
-    let b = CLS[lid.x - 1u];
-    vp = VS[wid.x].xyz * (1.0 - b.x) + b.yzw;
-  }
-"
-            } else {
-                ""
-            },
-            store = if self.dc {
-                // ΔV と、x のチャンクの先頭なら V_x[K + i]
-                format!(
-                    "    let d = v - vp;
-    VXB[o] = d.x;
-    VXB[o + 1u] = d.y;
-    VXB[o + 2u] = d.z;
-    if (i % {l}u == 0u) {{
-      let ov = {dv}u + (i / {l}u) * 3u;
-      VXB[ov] = vp.x;
-      VXB[ov + 1u] = vp.y;
-      VXB[ov + 2u] = vp.z;
-    }}
-",
-                    dv = self.x.dir_off,
-                    l = self.x.l
-                )
-            } else {
-                "    VXB[o] = v.x;
-    VXB[o + 1u] = v.y;
-    VXB[o + 2u] = v.z;
-"
-                .to_string()
-            }
-        )
-    }
+        wg = CL_WG,
+        last = CL_WG - 1
+    )
 }
 
 /// e: パターンごとの E (4)、c: (パターン 4、遅れ 3、ビット B) の R の係数 (論理の電圧を掛けたもの)。
-fn map_src(e: &[f32], c: &[f32], bb: u32, sh: u32, (bf, bfr, bff): (u32, u32, u32)) -> String {
+/// dev: Some((pv, rref)) なら偏差の写像 (Ref-3 の軽い版): 語のビット pv が立つ (画素がある) サンプルの遅れの項から、
+/// 基準のコードの分 rref[(パターン, 遅れ)] を引く (画素のないサンプルは語のコードが 0 で、項は 0)。
+pub fn map_src(e: &[f32], c: &[f32], bb: u32, sh: u32, (bf, bfr, bff): (u32, u32, u32), dev: Option<(u32, &[f32])>) -> String {
     let mut s = String::new();
     let _ = write!(
         s,
@@ -268,6 +271,10 @@ fn cl_map(w0: u32, w1: u32, w2: u32) -> vec4<f32> {{
             for b in 0..bb {
                 let v: Vec<String> = (0..4u32).map(|p| lit(c[((p * 3 + lag) * bb + b) as usize])).collect();
                 let _ = writeln!(s, "    a{ch} = a{ch} + f32((c >> {b}u) & 1u) * vec4<f32>({});", v.join(", "));
+            }
+            if let Some((pv, rref)) = dev {
+                let v: Vec<String> = (0..4u32).map(|p| lit(rref[(p * 3 + lag) as usize])).collect();
+                let _ = writeln!(s, "    a{ch} = a{ch} - f32((w{lag} >> {pv}u) & 1u) * vec4<f32>({});", v.join(", "));
             }
             let _ = writeln!(s, "  }}");
         }

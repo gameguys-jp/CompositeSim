@@ -14,11 +14,14 @@
 //! 画素の受け口 (`Pixels`、形式・パレット) は Ref-1 と同じ。画素の t_p (応答の起点) = A0 + SPL·r + DOT·j、
 //! 種類 φ = ((A8 + t_p) mod 8) / 2 (A8 = (a0 + k0) mod 8: 画素の先頭の絶対サンプル番号の位相)。
 //! シェーダの束縛は 8 つまで (携帯機の GPU の下限): δv の表 TV は HTV・ETV の後ろにつなぐ。
+//!
+//! Ref-3 の軽い版 (バンドルの `ref3l.*`) は、出力を書いた後に結合コンデンサの電圧の偏差 δV の分を足す (`ref3l.rs`)。
 
 use crate::bundle::Bundle;
 use crate::gpu::{Gpu, Pipelines, Program, Res};
 use crate::linear::LinearBlock;
 use crate::ref1::{code_src, Pixels};
+use crate::ref3l::ClampL;
 
 /// ends のワークグループのスレッド数
 const WG_E: u32 = 64;
@@ -49,6 +52,8 @@ pub struct Ref1Light {
     etv: wgpu::Buffer,
     bs: wgpu::Buffer,
     lt: LinearBlock,
+    /// Ref-3 の軽い版の δV の分
+    clamp: Option<ClampL>,
     pub y: wgpu::Buffer,
 }
 
@@ -97,7 +102,9 @@ impl Ref1Light {
         if w0.len() != k.n as usize {
             return Err("ref1 (軽い版): W0 の長さ".into());
         }
+        let clamp = if bd.has("ref3l.E") { Some(ClampL::load(gpu, bd, k.n, &pix_in)?) } else { None };
         Ok(Ref1Light {
+            clamp,
             n: k.n,
             w0: gpu.upload("w0", &w0),
             htv: gpu.upload("htv", &htv),
@@ -124,6 +131,9 @@ impl Ref1Light {
         let po = pipes.get(gpu, &format!("ref1l.out@{off}"), &out_src(k, px, off))?;
         prog.dispatch(gpu, "ref1l.out", &po, &[&px.raw, &px.pal, &px.fmt, &self.w0, &self.htv, &self.lt.w, self.lt.pc(), yb],
                       [k.n.div_ceil(k.wg), 1, 1]);
+        if let Some(cl) = &self.clamp {
+            prog.append(cl.program(gpu, pipes, px, yb, off)?);
+        }
         Ok(prog)
     }
 }

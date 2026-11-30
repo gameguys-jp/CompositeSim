@@ -920,6 +920,58 @@ def export_ref1_light(lm, path: str | Path | None, codes: np.ndarray | None = No
     return dict(sc, bound=lm.bound, dims={"lt": {a: b for a, b in dims.items() if not isinstance(b, np.ndarray)}})
 
 
+# Ref-3 の軽い版の xl のチャンク長 (行 = 8 サンプル) の目安 (実機の xl の 3 起動が 1 GHz 換算で 5: 1.06、7: 1.01、13: 1.13 ms)
+NATIVE_CHUNK_XL = 7
+
+
+def export_ref3_light(lm, path: str | Path | None, codes: np.ndarray | None = None, bw: BundleWriter | None = None,
+                      L: int | None = None, Lx: int | None = None, tol: float = 1e-6) -> dict:  # fmt: skip
+    """Ref-3 の軽い版 (モード L、`circuit.ref3_light.build_light3`) を書く (`light.rs` + `ref3l.rs`)。
+
+    画素の部分は Ref-1 の軽い版 (`export_ref1_light`)。結合コンデンサの電圧の偏差 δV の分:
+    - クランプ (`ref3l.*`): E (4)、C (パターン、遅れ、ビット)、rref (パターン、遅れ: 基準のコードの分)、bfw (bf の表、
+      1 サンプル 1 ビット)、vc (フレーム 0 の先頭の δV)、画素の幾何 S0・SPL・DOT。
+    - 線形ブロック xl: `dv_esystem` (8 サンプル 1 行、入力 e 24、出力 8) を e の上限 eb の重みで縮めた系。G δV[8k] は
+      チャンクの先頭の δV から足し (`xl.dirc` = G)、チャンクの中の変化はテプリッツに畳む (cum)。出力は生成側の出力に足す。
+    tol: xl の縮約の誤差の上限 [V] (画素の速い部分を切る上限 1e-5 V より小さく、線形化の誤差 (1 IRE ほど) よりずっと小さい。
+    1e-7 では状態 144 → 40・列 75 で、1e-6 の 33・33 より xl が 1.4 倍重い (3090 Ti))。Lx: xl のチャンク長 (行)。
+    """
+    from ..circuit.ref3_light import dv_esystem
+
+    own = bw is None
+    bw = BundleWriter() if own else bw
+    out = export_ref1_light(lm.base, None, codes=codes, bw=bw, L=L)
+    n = lm.n
+    if n % 8:
+        raise ValueError("フレームのサンプル数が 8 の倍数ではありません")
+    es = dv_esystem(lm)
+    full = TapSystem(es["A"], es["B"], es["C"], es["D"], [(c, 0) for c in range(24)])
+    red = reduce_balanced(full, lm.eb, tol)
+    n8 = n // 8
+    Lx = int(Lx or divisor_near(n8, NATIVE_CHUNK_XL, lo=2, hi=16))
+    xd = linear_block(bw, "xl", red.sys, n8, Lx, np.zeros(red.sys.d), np.zeros((0, 24)), max_terms=_terms(Lx), rec=False,
+                      cum=es["cum"])  # fmt: skip
+    bw.array("xl.dirc", es["G"])  # (8, 3)
+    bw.scalar("xl.acc", 1)
+    k = lambda s: f"ref3l.{s}"  # noqa: E731
+    B = lm.base.dac_bits
+    bw.array(k("E"), lm.E)
+    bw.array(k("C"), lm.Cc)  # (4, 3, B)
+    bw.array(k("rref"), lm.Cc @ ((lm.base.ref >> np.arange(B)) & 1))  # (4, 3)
+    bits = np.zeros(-(-n // 32) * 32, dtype=np.int64)
+    bits[:n] = lm.bf
+    bw.array(k("bfw"), (bits.reshape(-1, 32) << np.arange(32)).sum(axis=1), "u32")
+    bw.array(k("vc"), np.append(lm.dv0, 0.0))
+    for nm, v in {"S0": lm.base.s0, "SPL": lm.base.spl, "DOT": lm.base.dot}.items():
+        bw.scalar(k(nm), v)
+    if own:
+        bw.save(path)
+    out["dims"]["xl"] = {a: b for a, b in xd.items() if not isinstance(b, np.ndarray)} | {"d": red.sys.d, "d_full": full.d,
+                                                                                           "bound": float(red.bound)}  # fmt: skip
+    out["bound_dv"] = float(lm.bound)
+    return out
+
+
 def export_ref2(sp, path: str | Path | None, seg: int | None = None, bw: BundleWriter | None = None,
                 chunks: dict[str, int] | None = None, pix: np.ndarray | None = None) -> dict:  # fmt: skip
     """Ref-2 の生成側 (`runtime.ref2_rt.Ref2Split`) を書く (`native/runtime/src/ref2.rs`)。
@@ -1139,10 +1191,12 @@ def export_chain(path: str | Path, fs: float, n: int, channel=None, receiver=Non
     """信号源 → 伝送路 → 受像機を 1 つのバンドルに書く。
 
     ref1 (生成側): `Ref1Gpu` (device="cpu") なら Ref-1 の回路、`LightModel` なら軽い版 (モード L、最初の画素は ref1_codes)、
-    `Ref2Split` なら Ref-2 (最初の画素は ref1_codes のパレットの番号)、`Ref3Split` なら Ref-3、None ならホストから渡す。
+    `Ref2Split` なら Ref-2 (最初の画素は ref1_codes のパレットの番号)、`Ref3Split` なら Ref-3、`Light3Model` なら
+    Ref-3 の軽い版、None ならホストから渡す。
     reduce: Ref-1 の線形ブロックを縮める (モード C、`export_ref1`)。
     """
     from ..circuit.ref1_light import LightModel
+    from ..circuit.ref3_light import Light3Model
     from .ref2_rt import Ref2Split
     from .ref3_rt import Ref3Split
 
@@ -1154,6 +1208,9 @@ def export_chain(path: str | Path, fs: float, n: int, channel=None, receiver=Non
         if isinstance(ref1, LightModel):
             out["source"] = "light"
             out["ref1"] = export_ref1_light(ref1, None, codes=ref1_codes, bw=bw)
+        elif isinstance(ref1, Light3Model):
+            out["source"] = "light3"
+            out["ref1"] = export_ref3_light(ref1, None, codes=ref1_codes, bw=bw)
         elif isinstance(ref1, Ref2Split):
             out["source"] = "ref2"
             out["ref2"] = export_ref2(ref1, None, bw=bw, pix=ref1_codes)

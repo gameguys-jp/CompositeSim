@@ -1281,6 +1281,69 @@ def test_ref3_480i_frame_phase(tmp_path):
     assert np.abs(y1 - y2.reshape(frames, n)).max() < 1e-5
 
 
+@pytest.fixture(scope="module")
+def light3_model(ref3_setup):
+    from compositesim.circuit.ref3_light import build_light3
+
+    return build_light3(ref3_setup[0])
+
+
+def test_light3_native_matches_float64(light3_model, tmp_path):
+    """Ref-3 の軽い版 (モード L) の本番のランタイム (WGSL: Ref-1 の軽い版 + δV の走査 cl1〜cl3 + 縮めた線形ブロック xl) を、
+    同じ式の float64 (`simulate_light3`、xl は縮める前) と比べる。RGBA8 で渡すフレームごとに変わる画素、δV と遅いモードの
+    フレームをまたぐ持ち越しを含む。差は float32 の丸めと xl の縮約の上限。"""
+    from compositesim.circuit.ref1_light import simulate_light
+    from compositesim.circuit.ref3_light import simulate_light3
+    from compositesim.runtime.export import export_ref3_light
+
+    lm = light3_model
+    H, W, B = lm.base.height, lm.base.width, lm.base.dac_bits
+    top = (1 << B) - 1
+    rng = np.random.default_rng(1)
+    frames = [rng.integers(0, top + 1, (H, W, 3)), np.full((H, W, 3), top), rng.integers(0, top + 1, (H, W, 3))]
+    d = export_ref3_light(lm, tmp_path, codes=frames[0])
+    assert d["dims"]["xl"]["d"] < 0.3 * d["dims"]["xl"]["d_full"]  # 実測 144 → 33
+    pix = np.stack([np.concatenate([np.rint(f * 255.0 / top), np.full((H, W, 1), 255)], axis=-1) for f in frames]).astype(np.uint8)
+    y, _ = native_rt.ref1_run(tmp_path, len(frames), lm.n, checked=True, pixels=pix)
+    yr, _ = simulate_light3(lm, frames)
+    assert np.abs(yr - simulate_light(lm.base, frames)[0]).max() > 1e-3  # δV の分が実際に効く (実測 2.6 mV)
+    assert np.abs(y - yr).max() < 2e-6 + d["dims"]["xl"]["bound"]  # 実測 3.5e-7 V
+
+
+def test_light3_chain_close_to_full(ref3_setup, light3_model, tmp_path):
+    """Ref-3 の軽い版の鎖 (受像機の表示まで) を、本番の Ref-3 の鎖 (モード A) と比べる。
+    灰色 (基準の絵) はほぼ同じ (実測 最大 1/255)。ほかの絵は線形化の誤差の分だけ違う (実測 PSNR 49.9 dB、最大 4/255。
+    カラーバー 75 % は 47.0 dB・4/255、乱数の絵は 54.8 dB・3/255)。"""
+    from compositesim.receiver import ReceiverConfig
+    from compositesim.runtime.export import export_chain
+
+    model, codes, sp = ref3_setup[:3]
+    lm = light3_model
+    fsc = 1.0 / (8 * model.T)
+    vt = model.gen.video_timing(fsc)
+    rcfg = ReceiverConfig.for_timing(vt, width=640, picture=model.gen.picture_window(fsc), yc="comb")
+    n, fs = sp.n, 1.0 / model.T
+    export_chain(tmp_path / "full", fs, n, receiver=rcfg, ref1=sp)
+    assert export_chain(tmp_path / "light", fs, n, receiver=rcfg, ref1=lm, ref1_codes=codes)["source"] == "light3"
+    bits = lm.base.dac_bits
+    res = {}
+    for nm, c in (("picture", codes), ("gray", np.full_like(codes, lm.base.ref))):
+        out = {}
+        for mode in ("full", "light"):
+            nc = native_rt.NativeChain(tmp_path / mode)
+            nc.set_pixels(_code16(c, bits))
+            for _ in range(40):  # 結合コンデンサ (出力は 2 フレームほど) と受像機の AGC・ACC が落ち着くまで
+                nc.step()
+            assert nc.info()["late"] == 0
+            out[mode] = nc.rgba(0, 2)[..., :3].astype(np.float64)
+            nc.close()
+        h, w = out["full"].shape[:2]
+        d = (out["light"] - out["full"])[h // 20 : h - h // 20, w // 20 : w - w // 20]
+        res[nm] = (10 * np.log10(255.0**2 / max(float(np.mean(d**2)), 1e-30)), np.abs(d).max())
+    assert res["gray"][1] <= 2, res
+    assert res["picture"][0] > 40 and res["picture"][1] <= 10, res
+
+
 # ---- G1 を 1 ブロック先に送るパイプライン ----
 
 

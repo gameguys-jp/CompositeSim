@@ -63,7 +63,7 @@ pub struct GemmSpec {
 }
 
 /// チャンクの先頭の直達の入力 (Ref-3 のモード C の x の G(1) V_{K0})。出力 (チャンク s、列 col = i·p + q) に
-/// Σ_c G[q][c] · A[base + s·nd + c] を足す (チャンクの中の V の変化はテプリッツに畳んである。`export.linear_block(cum=…)`)。
+/// Σ_c G[q][c] · A[base + s·stride + c] を足す (チャンクの中の V の変化はテプリッツに畳んである。`export.linear_block(cum=…)`)。
 /// 係数はシェーダに焼き込む (f32)。累積のレジスタの初期値として K のループの前に入れる (`dir_init`。後処理で足すと、
 /// 32 個の累積を持ったまま一時の値が増えて、実機で x.gemm_y が 0.34 ms 重かった)。
 #[derive(Clone, Debug)]
@@ -72,6 +72,8 @@ pub struct DirEpi {
     pub base: u32,
     pub p: u32,
     pub nd: u32,
+    /// チャンクの間隔 (A の要素、≥ nd)
+    pub stride: u32,
     /// G (p × nd、行が出力)
     pub g: Vec<f32>,
 }
@@ -79,7 +81,7 @@ pub struct DirEpi {
 /// 直達の入力の WGSL の関数: gdq(q) (出力 q の係数の行。実行時の添字で定数の配列を引かないよう select で選ぶ)、
 /// gdv(s) (チャンク s の入力)。
 fn dir_src(d: &DirEpi) -> String {
-    assert!((1..=4).contains(&d.nd) && d.g.len() == (d.p * d.nd) as usize);
+    assert!((1..=4).contains(&d.nd) && d.stride >= d.nd && d.g.len() == (d.p * d.nd) as usize);
     let ty = if d.nd == 1 { "f32".to_string() } else { format!("vec{}<f32>", d.nd) };
     let row = |q: u32| {
         let v: Vec<String> = (0..d.nd).map(|c| crate::ref1::lit(d.g[(q * d.nd + c) as usize])).collect();
@@ -92,7 +94,7 @@ fn dir_src(d: &DirEpi) -> String {
     let ld: Vec<String> = (0..d.nd).map(|c| format!("A[o + {c}u]")).collect();
     let mut s = String::new();
     let _ = writeln!(s, "fn gdq(q: u32) -> {ty} {{\n  return {sel};\n}}");
-    let _ = writeln!(s, "fn gdv(s: u32) -> {ty} {{\n  let o = {}u + s * {}u;\n  return {ty}({});\n}}", d.base, d.nd, ld.join(", "));
+    let _ = writeln!(s, "fn gdv(s: u32) -> {ty} {{\n  let o = {}u + s * {}u;\n  return {ty}({});\n}}", d.base, d.stride, ld.join(", "));
     s
 }
 
@@ -842,6 +844,8 @@ pub struct LinearBlock {
     /// チャンクごとに nd 本 (持ち主が置き場を決める)
     dir: Option<Vec<f32>>,
     pub dir_off: u32,
+    /// その入力のチャンクの間隔 (要素、0 なら nd。Ref-3 のモード L の xl は vec4 で書くので 4)
+    pub dir_stride: u32,
 }
 
 /// 種類のスロットのブロックの表 (gemm_k: タイルの中の並べ替え、gemm_y: 種類ごとに並べた行の枠)。
@@ -1191,6 +1195,7 @@ impl LinearBlock {
             acc,
             dir,
             dir_off: 0,
+            dir_stride: 0,
         })
     }
 
@@ -1215,7 +1220,13 @@ impl LinearBlock {
     #[allow(clippy::too_many_arguments)]
     pub fn program_opt(&self, gpu: &Gpu, pipes: &mut Pipelines, input: &wgpu::Buffer, in_row0: u32, out: &wgpu::Buffer,
                        out_row0: u32, off: Option<&wgpu::Buffer>, commit: bool) -> Res<Program> {
-        self.program_impl(gpu, pipes, input, in_row0, out, out_row0, off, commit, None)
+        self.program_impl(gpu, pipes, input, in_row0, out, out_row0 * self.p, off, commit, None)
+    }
+
+    /// `program` と同じで、出力の先頭の位置を語で与える (p の倍数でなくてよい。Ref-3 の軽い版の xl を生成側の出力に足す)。
+    pub fn program_words(&self, gpu: &Gpu, pipes: &mut Pipelines, input: &wgpu::Buffer, in_row0: u32, out: &wgpu::Buffer,
+                         out_word0: u32) -> Res<Program> {
+        self.program_impl(gpu, pipes, input, in_row0, out, out_word0, None, true, None)
     }
 
     /// 漸化式のブロックで、最後の出力をリングの面に書く (`RingOut`)。scratch は強制応答の置き場 (行 0 がサンプル 0)。
@@ -1224,9 +1235,10 @@ impl LinearBlock {
         self.program_impl(gpu, pipes, input, in_row0, scratch, 0, None, true, Some(ring))
     }
 
+    /// out_w0: 出力の先頭 (サンプル 0 の出力 0) の位置 (語)。
     #[allow(clippy::too_many_arguments)]
     fn program_impl(&self, gpu: &Gpu, pipes: &mut Pipelines, input: &wgpu::Buffer, in_row0: u32, out: &wgpu::Buffer,
-                    out_row0: u32, off: Option<&wgpu::Buffer>, commit: bool, ring: Option<&RingOut>) -> Res<Program> {
+                    out_w0: u32, off: Option<&wgpu::Buffer>, commit: bool, ring: Option<&RingOut>) -> Res<Program> {
         if in_row0 < self.h {
             return Err(format!("{}: 入力の履歴が足りません", self.name));
         }
@@ -1258,7 +1270,7 @@ impl LinearBlock {
                 };
             // 1. チャンクごとにゼロ状態から漸化式: 終端の状態 → b (局所のスキャンまで)。single でなければ強制応答も出力に書く
             let mode = if single { RecMode::Ends } else { RecMode::Full };
-            let ks = rec_k_src(self, rc, in_row0, out_row0 * self.p, off.is_some(), mode);
+            let ks = rec_k_src(self, rc, in_row0, out_w0, off.is_some(), mode);
             let p1 = pipes.get(gpu, &format!("{nm}.rec_k{}", if single { "0" } else { "" }), &ks)?;
             let mut bufs: Vec<&wgpu::Buffer> = vec![input, &self.w, &self.e, &self.units, &self.mu, out];
             if let Some(o) = off {
@@ -1273,7 +1285,7 @@ impl LinearBlock {
                 // 3'. 漸化式を回し直し、強制応答 + 自由応答 w[s] · Pc を 1 回で書く (と次のフレームの z0)
                 // Pc を vec4 で読む (調整用に CSRT_REC_PCV = 0 でスカラー)
                 let vec = std::env::var("CSRT_REC_PCV").map_or(true, |v| v != "0");
-                let os = rec_k_src(self, rc, in_row0, out_row0 * self.p, off.is_some(), RecMode::Out { commit, vec });
+                let os = rec_k_src(self, rc, in_row0, out_w0, off.is_some(), RecMode::Out { commit, vec });
                 let p3 = pipes.get(gpu, &format!("{nm}.rec_out{}", if commit { "" } else { "_nc" }), &os)?;
                 let pc = if vec { self.pcv.as_ref().ok_or("rec_out: PCV がない")? } else { &self.tp };
                 let mut bufs: Vec<&wgpu::Buffer> = vec![input, &self.w, pc, out];
@@ -1288,7 +1300,7 @@ impl LinearBlock {
                 return Ok(prog);
             }
             // 3. 自由応答 w[s] · Pc を足す (と次のフレームの z0)。ring ならリングの面に書く
-            let fs = rec_free_src(self, out_row0 * self.p, commit, ring.map(|r| (r.cap, r.plane0, r.scale, r.word)));
+            let fs = rec_free_src(self, out_w0, commit, ring.map(|r| (r.cap, r.plane0, r.scale, r.word)));
             let p2 = pipes.get(gpu, &format!("{nm}.rec_free"), &fs)?;
             let mut bufs: Vec<&wgpu::Buffer> = vec![&self.w, &self.tp, out];
             if commit {
@@ -1360,7 +1372,7 @@ impl LinearBlock {
             n_sig: self.n_sig,
             tri: Some((self.p, self.h, self.l)),
             hold: self.hold,
-            c_base: out_row0 * self.p,
+            c_base: out_w0,
             ldc: self.l * self.p,
             off_p: if off.is_some() { self.p } else { 0 },
             txn: 0,
@@ -1372,7 +1384,13 @@ impl LinearBlock {
             typed: self.typed.as_ref().map(|tb| tb.spec_y.clone()),
             bvec: gemm_bvec(),
             acc: self.acc,
-            dir: self.dir.as_ref().map(|gd| DirEpi { base: self.dir_off, p: self.p, nd: self.n_dir(), g: gd.clone() }),
+            dir: self.dir.as_ref().map(|gd| DirEpi {
+                base: self.dir_off,
+                p: self.p,
+                nd: self.n_dir(),
+                stride: if self.dir_stride == 0 { self.n_dir() } else { self.dir_stride },
+                g: gd.clone(),
+            }),
         };
         let mut g2 = g2;
         (g2.txn, g2.ty, g2.tm, g2.tn) = gemm_shape("CSRT_GEMM_Y", self.l * self.p, false);

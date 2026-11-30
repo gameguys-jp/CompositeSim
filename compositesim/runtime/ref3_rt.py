@@ -241,25 +241,9 @@ class Ref3Split:
         self.y_op = float(dk.model.op.y[oi])
 
         # ---- クランプ: V_{k+1} = (1 − E_p) V_k + Σ_lag Σ_bit C[p, lag, bit] · bit(コード_{k−lag}) ----
-        cm = model.clamp
-        nx = cm.nx
-        Pd, Gpd, Gcd = cm.pat[0][0][:nx, :nx], cm.pat[0][1][:nx], cm.pat[0][2][:nx]
-        self.clamp_E = np.empty(PATTERNS)
-        self.clamp_C = np.zeros((PATTERNS, CLAMP_LAGS, B))
-        tail = 0.0
-        for p, (Phi, Gp, Gc) in enumerate(cm.pat):
-            rows = Phi[nx, :nx]
-            self.clamp_E[p] = 1.0 - Phi[nx, nx]
-            # x_k (DAC の状態) = Σ_j Pd^j (Gpd u_{k−2−j} + Gcd u_{k−1−j})。遅れ 2 までを持ち、残り (j ≥ 1 の Pd^j) を落とす
-            self.clamp_C[p, 0] = Gc[nx]
-            self.clamp_C[p, 1] = Gp[nx] + rows @ Gcd
-            self.clamp_C[p, 2] = rows @ (Gpd + Pd @ Gcd)
-            h, t = Pd @ (Gpd + Pd @ Gcd), 0.0
-            for _ in range(64):
-                t += np.abs(rows @ h).sum()
-                h = Pd @ h
-            tail = max(tail, t * V_LOGIC)
-        self.clamp_C *= V_LOGIC
+        self.clamp_E, self.clamp_C, tail = model.clamp.taps(B)
+        if self.clamp_C.shape != (PATTERNS, CLAMP_LAGS, B):
+            raise AssertionError("クランプの係数の形")
         self.clamp_tail = tail
         if tail > clamp_tol:
             raise ValueError(f"クランプの DAC の RC をタップに畳む誤差 {tail:.2e} V / サンプルが大きすぎます")

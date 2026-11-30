@@ -507,7 +507,7 @@ def cmd_runtime(args: argparse.Namespace) -> None:
                 raise SystemExit("--light は本番のランタイム (--native) だけ")
             from .circuit.ref1_light import build_light
 
-            lm = build_light(model, ds=args.light, log=print)
+            lm = build_light(model, ds=args.light or 10, log=print)
             print(f"信号源: Ref-1 の軽い版 (モード L: 遅いモード {lm.ds} 個、FIR {lm.lf} サンプル、切った誤差の上限 {lm.bound:.1e} V)")
             _runtime_native(args, lm, fs, n, ChannelConfig(**ch_kw), cfg, timing.lines_per_frame % 2 == 1, t0, codes=codes)
             return
@@ -523,8 +523,6 @@ def cmd_runtime(args: argparse.Namespace) -> None:
     elif args.source == "ref3":
         if not args.native:
             raise SystemExit("Ref-3 は本番のランタイム (--native) だけ")
-        if args.light is not None:
-            raise SystemExit("Ref-3 はモード L に対応していません (--reduce は使える)")
         from .circuit.ref1_sim import oscillator_grid
         from .circuit.ref3_sim import Ref3Model
         from .runtime.ref1_gpu import LATENCY
@@ -539,6 +537,14 @@ def cmd_runtime(args: argparse.Namespace) -> None:
         n = vt.samples_per_frame
         fs = 1.0 / T
         cfg = ReceiverConfig.for_timing(vt, width=args.out_width, picture=pic, **rx_kw)
+        if args.light is not None:
+            from .circuit.ref3_light import build_light3
+
+            lm = build_light3(model, ds=args.light or 11, log=print)
+            print(f"信号源: Ref-3 の軽い版 (モード L: 遅いモード {lm.base.ds} 個、FIR {lm.base.lf} サンプル、"
+                  f"切った誤差の上限 {lm.base.bound:.1e} V、δV の FIR {lm.lv} サンプル・上限 {lm.bound:.1e} V)")  # fmt: skip
+            _runtime_native(args, lm, fs, n, ChannelConfig(**ch_kw), cfg, timing.lines_per_frame % 2 == 1, t0, codes=codes)
+            return
         sp = Ref3Split(model, n, codes, start=vt.frame_offset(0) + LATENCY, passes=args.passes or 2)
         print(f"信号源: Ref-3 (格子 {args.grid}、固定点 {sp.passes} 回、線形ブロック a・x の状態 {sp.sys_a.d}・{sp.sys_x.d}、"
               f"F 群 {len(sp.F)}、クランプの DAC の RC を畳んだ誤差 {sp.clamp_tail:.1e} V)")  # fmt: skip
@@ -826,8 +832,9 @@ def main() -> None:
     ru.add_argument("--emu-ms", type=float, default=8.0, help="--native のパイプラインの計測で、エミュレータが 1 フレームに使う時間 (ms)")
     ru.add_argument("--reduce", type=float, nargs="?", const=1e-7, default=None, metavar="TOL",
                     help="--native の Ref-1 の線形ブロックを平衡化で縮め、変調器の表の弱い項を落とす (モード C、誤差の上限 TOL [V]、既定 1e-7)")
-    ru.add_argument("--light", type=int, nargs="?", const=10, default=None, metavar="DS",
-                    help="--native の Ref-1 を軽い版にする (モード L: 灰色の絵のまわりで線形化、遅いモード DS 個、既定 10)")
+    ru.add_argument("--light", type=int, nargs="?", const=0, default=None, metavar="DS",
+                    help="--native の Ref-1・Ref-3 を軽い版にする (モード L: 灰色の絵のまわりで線形化、遅いモード DS 個、"
+                         "既定は Ref-1 で 10、Ref-3 で 11)")  # fmt: skip
     ru.add_argument("--light-rx", action=argparse.BooleanOptionalAction, default=None,
                     help="--native の受像機を軽い版にする (段 2 を 4fsc。既定は --light のときだけ)")
     ru.add_argument("--anim", action="store_true", help="--native の Ref-1 で、動く四角の画素を毎フレーム渡す (anim.gif を出す)")
