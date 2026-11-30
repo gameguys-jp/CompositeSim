@@ -54,7 +54,9 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   cl3 を行の終わりまでの合成を読むだけにして、実機の 1 GHz で G1 + G2 4.26 → 3.58 ms (600 フレームすべて間に合う。PLAN §9)。
   Ref-3 のモード C は 860 MHz では 1 フレームの余裕が 1〜2 ms しかなく、実機の揺らぎで 1〜3 % が落ちる (作業のスレッドを
   大きいコアに載せた。軽い受像機でも落ちる)。パイプラインの深さ 2 (`csrt_chain_set_depth`、表示が 1 フレーム遅れる) で
-  600 フレーム中の落ちが 12〜18 → 0〜2、同じフレームを 2 回見せるのが 49〜87 → 0 (PLAN §4.3・§9)。次は Phase 7 の残り。
+  600 フレーム中の落ちが 12〜18 → 0〜2、同じフレームを 2 回見せるのが 49〜87 → 0 (PLAN §4.3・§9)。
+  fc85 (別のプロジェクトの仮想のゲーム機) のセッションの依頼で、fc85 のタイミング (6fsc の主クロック、228 fsc / ライン、XOR の
+  複合同期) の Ref-3 の Python 側を作った (PLAN §6.3。段階 1。本番のランタイムとモード L はこれから)。次は Phase 7 の残り。
 - 決定事項、根拠、ロードマップ、進捗は `docs/PLAN.md` にある。設計判断を変えたときは `docs/PLAN.md` も更新する。
 
 ## コマンド
@@ -74,6 +76,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   - Ref-2 (`test_ref2.py`) は出力段の表と 1 フレームを `out/cache` に保存して使い回す (なければ 1 分ほど)。
   - Ref-3 (`test_ref3.py`) は変調器の表 2 組・出力段の表・1 フレームを `out/cache` に保存して使い回す (なければ 10 分ほど)。
   - Ref-3 のモード L (`test_ref3_light.py`) は係数を `out/cache/ref3_light_*.pkl` に保存して使い回す (なければ数分)。
+  - fc85 (`test_fc85.py`) は出力段の表と 1 フレームを `out/cache` に保存する (変調器の表は Ref-3 と共用)。ngspice を含めて 2.5 分ほど。
   - ランタイムのテスト (`test_runtime.py`) は 15 秒ほど。受像機のテストは Rust の遅いパスを使う (cargo がなく DLL もなければスキップ)。
     Ref-1 のテストは表の参照の 1 フィールドを `out/cache` に保存して使い回す。
 - 1 件だけ: `python -m pytest -q "tests/test_roundtrip.py::test_bar_vectors"`
@@ -98,6 +101,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   - パレットの全色の図 (既定) か、画像をパレットの最も近い色にしたものを 1 フレーム生成し、理想受像機で L0 (理想の色) と比べる。
     `--spice LINE` で回路全体の ngspice と比べる。出力は `--out` (既定 `out/ref2`)。
 - Ref-3 (エンコーダ IC 型): `python -m compositesim ref3 [--pattern bars75] [--spice LINE] [--calibrate]` (引数は ref1 と同じ。出力は既定 `out/ref3`)。
+- fc85 のタイミングの Ref-3: `python -m compositesim fc85 [--dot-phase K] [--pattern bars75] [--spice LINE]` (理想受像機はトラップ。出力は既定 `out/fc85`)。
 - 受像機: `python -m compositesim receive [--source l0|ref1] [--yc trap|comb] [--ch KEY=VALUE ...] [--rx KEY=VALUE ...]`
   - 信号源 → 伝送路 (`ChannelConfig`) → 受像機 (`ReceiverConfig`) を数フレーム流し、フィールドごとの同期・色の状態を表示する。
   - 表示を `field_NNN.png` (480i は `frame.png` も) として `--out` (既定 `out/receive`) に出す。
@@ -291,6 +295,22 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
     合わせる。1 − E を f32 で掛け重ねない) → xl (`program_words` で生成側の出力の語の位置に `acc`)。xl のチャンクの先頭の δV は
     4 要素の間隔 (`LinearBlock::dir_stride` = 4)。
   - 回路・線形化・クランプを変えたら、`test_ref3_light.py` と `test_native_rt.py` の `test_light3_*` で確かめる。
+
+## fc85 の規約 (`circuit/fc85.py`。PLAN §6.3)
+
+- fc85 のセッションの依頼の鎖。回路と定数は Ref-3 と同じで、デジタル部 (`Fc85Generator`)・ワンショット (`Fc85OneShot`)・
+  クランプのエッジの位置だけが違う (`Fc85Model(Ref3Model)`。`Ref3Model` の `gen`・`_one_shot`・`_clamp_taus`・`carrier`・
+  `_probe_section` を差し替える)。
+- 格子は 8fsc。主クロック m は 4m/3 + 2 サンプル (原点は Ref-1 の qa と同じ相。変調器の表を Ref-3 と共用し、`carrier` が確かめる)。
+  ドット d の出力は (6 + 4K + 16d)/3 サンプル + t_pd に変わる (区間内の位置は 3 通り)。エッジは 1/3 サンプルの整数で求め、
+  同じ類の位置は同じ浮動小数点の値にする (`ClampModel.pattern_ids` が照合する)。
+- `dot_phase` K は 0〜5 に直す (K と K + 6 は同じ)。コードはラスタ全体 (262, 342, 3) で、DAC は表示の範囲 (`pic_x`・`pic_y`)
+  の外で 0 (読まない)。`quantize` は表示の範囲の画像をラスタに置く。論理信号の式を変えたら `Fc85Config.rev` を上げる
+  (フレームのキャッシュのキー)。
+- 複合同期は HSYNC XOR VSYNC (`sync_dots`)。`VideoTiming.pulses` に同期パルスをそのまま渡す (L0・受像機の較正用)。
+  `VideoTiming` の時刻の原点はライン 0 のドット 0 (実際の出力はサンプル 2 + 4K/3 + t_pd/T。L0 と比べるときは同期でそろえる)。
+- 受像機はトラップが既定 (228 fsc のラインでは理想受像機のくし形は使えない)。表示の窓は `Fc85Generator.receiver_config`
+  (既定は fc85 の窓: ドット 22〜341、ライン 19〜258)。
 
 ## 受像機・伝送路の規約 (`receiver/`、`channel.py`、`scenario.py`)
 

@@ -103,17 +103,36 @@ def affine_scan(a: np.ndarray, r: np.ndarray, x0: float, max_len: int = 1 << 16)
     return out
 
 
+def _nearest(x: np.ndarray, options: list[float]) -> np.ndarray:
+    """区間内のエッジの位置 x → 想定の位置の列 options の番号 (どれとも合わなければ止める)。"""
+    x = np.asarray(x, dtype=float)
+    if not x.size:
+        return np.zeros(0, dtype=np.int64)
+    d = np.abs(x[:, None] - np.asarray(options)[None, :])
+    i = np.argmin(d, axis=1)
+    if d[np.arange(len(x)), i].max() > 1e-9:
+        raise ValueError("区間内のエッジの位置が想定の類にない")
+    return i
+
+
 class ClampModel:
     """RGB 入力の結合コンデンサとクランプ (CL)。チャンネルごとに状態 [ロジックの RC (DAC の状態)、V_x]。
 
     dV_x/dt = g(t)(v_d − V_x)/C_in、g = 1/R_b (+ 1/R_on はクランプの間)。v_d は DAC のバッファの出力 (画素のビットの LTI)。
     区間内のエッジ (画素のビットは τ_pd、クランプは τ_a・τ_b) で区切って、区間ごとの遷移を厳密に作る
     (パターン: 0 = クランプの外、1 = 中、2 = 入り (τ_a)、3 = 出 (τ_b))。
+
+    エッジの位置は何通りあってもよい (fc85 は画素のエッジが 3 通り、クランプの入り・出が 2 通りずつ)。τ_pd・τ_a・τ_b に
+    列を渡すと、パターンは 画素の類 c × [外、中、入り (τ_a の各値)、出 (τ_b の各値)] の並び (`pattern_ids`)。どれも 1 通りなら
+    上の 0〜3 と同じ。画素のエッジのない区間は類 0 (前の値と今の値が同じなので、どの類でも同じ)。
     """
 
-    def __init__(self, ref: Ref3, T: float, tau_pd: float, tau_a: float, tau_b: float):
+    def __init__(self, ref: Ref3, T: float, tau_pd, tau_a, tau_b):
         p = ref.p
         self.T = T
+        self.tp = [float(t) for t in np.atleast_1d(tau_pd)]
+        self.ta = [float(t) for t in np.atleast_1d(tau_a)]
+        self.tb = [float(t) for t in np.atleast_1d(tau_b)]
         ss = compile_circuit(ref.dac_channel("r"))
         A, B, C, D = ss.A, ss.B, ss.C[0], ss.D[0]
         nx, m = B.shape
@@ -135,7 +154,7 @@ class ClampModel:
         g_off = 1.0 / p.r_in_bias
         sys_ = [system(g_off), system(g_off + 1.0 / p.r_clamp)]
 
-        def pattern(s0: int, s1: int, ts: float | None):
+        def pattern(s0: int, s1: int, ts: float | None, tau_pd: float):
             cuts = sorted({0.0, tau_pd, 1.0} | ({ts} if ts is not None else set()))
             Phi, Gp, Gc = np.eye(nx + 1), np.zeros((nx + 1, m)), np.zeros((nx + 1, m))
             for a, b in zip(cuts[:-1], cuts[1:]):
@@ -155,13 +174,22 @@ class ClampModel:
                     Gc = Gc + G
             return Phi, Gp, Gc
 
-        self.pat = [pattern(0, 0, None), pattern(1, 1, None), pattern(0, 1, tau_a), pattern(1, 0, tau_b)]
-        P0 = self.pat[0]
-        for P in self.pat[1:]:  # DAC の状態の遷移はクランプによらない
-            if not (np.allclose(P[0][:nx], P0[0][:nx], rtol=1e-12, atol=1e-15) and np.allclose(P[1][:nx], P0[1][:nx], atol=1e-15)
-                    and np.allclose(P[2][:nx], P0[2][:nx], atol=1e-15)):  # fmt: skip
-                raise AssertionError("DAC の状態の遷移がクランプで変わる")
-        mu, V = np.linalg.eig(P0[0][:nx, :nx])
+        self.npc = 2 + len(self.ta) + len(self.tb)  # 画素の類 1 つあたりのパターンの数
+        self.pat = []
+        for tp in self.tp:
+            self.pat += [pattern(0, 0, None, tp), pattern(1, 1, None, tp)]
+            self.pat += [pattern(0, 1, t, tp) for t in self.ta] + [pattern(1, 0, t, tp) for t in self.tb]
+        for c in range(len(self.tp)):
+            P0 = self.pat[c * self.npc]
+            for P in self.pat[c * self.npc + 1 : (c + 1) * self.npc]:  # DAC の状態の遷移はクランプによらない
+                if not (np.allclose(P[0][:nx], P0[0][:nx], rtol=1e-12, atol=1e-15) and np.allclose(P[1][:nx], P0[1][:nx], atol=1e-15)
+                        and np.allclose(P[2][:nx], P0[2][:nx], atol=1e-15)):  # fmt: skip
+                    raise AssertionError("DAC の状態の遷移がクランプで変わる")
+            if not np.allclose(P0[0][:nx], self.pat[0][0][:nx], rtol=1e-12, atol=1e-15):
+                raise AssertionError("DAC の状態の遷移 Φ が画素のエッジの位置で変わる")
+        # DAC の状態への駆動 (画素の類、[前の値、今の値]、nx、m)
+        self._gd = np.array([[P[1][:nx], P[2][:nx]] for P in self.pat[:: self.npc]])
+        mu, V = np.linalg.eig(self.pat[0][0][:nx, :nx])
         if np.abs(mu.imag).max(initial=0) > 0 or np.linalg.cond(V) > 1e8:
             raise NotImplementedError("DAC の前段の遷移を対角にできない")
         self.mu, self.V, self.Vi = mu.real, V.real, np.linalg.inv(V.real)
@@ -170,6 +198,22 @@ class ClampModel:
     def patterns(s: np.ndarray, s_tau: np.ndarray) -> np.ndarray:
         """bf の値 (エッジの後) と区間内のエッジ → パターンの番号。"""
         return np.where(s_tau > 0, np.where(s == 1, 2, 3), np.where(s == 1, 1, 0))
+
+    def pattern_ids(self, s: np.ndarray, s_tau: np.ndarray, pix_tau: np.ndarray | None = None) -> np.ndarray:
+        """bf の値 (エッジの後)・区間内のエッジと、画素のエッジの位置 (0 ならなし) → パターンの番号 (エッジの位置が何通りでも)。
+        どの位置も 1 通りなら `patterns` と同じ。"""
+        s, st = np.asarray(s), np.asarray(s_tau)
+        kind = np.where(s == 1, 1, 0)
+        rise, fall = (st > 0) & (s == 1), (st > 0) & (s != 1)
+        kind[rise] = 2 + _nearest(st[rise], self.ta)
+        kind[fall] = 2 + len(self.ta) + _nearest(st[fall], self.tb)
+        if pix_tau is None or len(self.tp) == 1:
+            return kind
+        pt = np.asarray(pix_tau)
+        cls = np.zeros(len(kind), dtype=np.int64)
+        e = pt > 0
+        cls[e] = _nearest(pt[e], self.tp)
+        return cls * self.npc + kind
 
     def steady(self, u: np.ndarray) -> np.ndarray:
         """一定の入力 u (m,) での状態 [x、V_x] (結合コンデンサに電流が流れないので V_x = v_d)。"""
@@ -183,8 +227,15 @@ class ClampModel:
         N = u.shape[1]
         X0 = self.steady(u_prev) if X0 is None else X0
         prev = np.concatenate([u_prev[:, None], u[:, :-1]], axis=1)
-        Phi, Gp, Gc = self.pat[0]
-        drive = self.Vi @ (Gp[:nx] @ prev + Gc[:nx] @ u)
+        if len(self.tp) == 1:
+            drive = self.Vi @ (self._gd[0, 0] @ prev + self._gd[0, 1] @ u)
+        else:  # 画素のエッジの位置の類ごとに
+            cls = np.asarray(pat) // self.npc
+            drive = np.empty((nx, N))
+            for c in range(len(self.tp)):
+                sel = cls == c
+                if sel.any():
+                    drive[:, sel] = self.Vi @ (self._gd[c, 0] @ prev[:, sel] + self._gd[c, 1] @ u[:, sel])
         w0 = self.Vi @ X0[:nx]
         w = np.empty((nx, N + 1))
         w[:, 0] = w0
@@ -202,6 +253,8 @@ class ClampModel:
     def taps(self, bits: int) -> tuple[np.ndarray, np.ndarray, float]:
         """V_{k+1} = (1 − E_p) V_k + Σ_lag Σ_bit C[p, lag, bit] · bit(コード_{k−lag}) の係数 (E (4,)、C (4, 3, bits) [V]) と、
         DAC のロジックの RC を遅れ 2 までのタップに畳んで落とした分の上限 [V / サンプル] (本番のランタイムの形)。"""
+        if len(self.tp) > 1:
+            raise NotImplementedError("タップの形は画素のエッジの位置が 1 通りの回路だけ")
         nx = self.nx
         Pd, Gpd, Gcd = self.pat[0][0][:nx, :nx], self.pat[0][1][:nx], self.pat[0][2][:nx]
         E = np.empty(len(self.pat))
@@ -339,17 +392,19 @@ class Ref3Model:
     """Ref-3 のコンパイル済みモデル。T は格子の間隔 (8fsc)。"""
 
     def __init__(self, timing, T: float, params: Ref3Params | None = None, digital: DigitalConfig | None = None, m_mod: int = 16,
-                 n_s: int = 33, memory: int = 4, s_range: tuple[float, float] = (1.25, 1.95), cache: bool = True, log=None):  # fmt: skip
+                 n_s: int = 33, memory: int = 4, s_range: tuple[float, float] = (1.25, 1.95), cache: bool = True, log=None,
+                 gen=None):  # fmt: skip
+        """gen: デジタル部 (None なら `timing` の Ref-1 の `TimingGenerator`)。ほかのデジタル部 (fc85) は `signals`・`quantize`・
+        `video_timing`・`cfg.dac_bits` を同じ形で持ち、ワンショットとクランプの位置は `_one_shot`・`_clamp_taus` で差し替える。"""
         self.ref = Ref3(params)
         self.T = T
-        self.gen = TimingGenerator(timing, digital or DigitalConfig(dac_bits=self.ref.p.dac_bits))
+        self.gen = gen if gen is not None else TimingGenerator(timing, digital or DigitalConfig(dac_bits=self.ref.p.dac_bits))
         if self.gen.cfg.dac_bits != self.ref.p.dac_bits:
             raise ValueError("DAC のビット数がデジタル部と回路で違います")
         self.log = log or (lambda *_: None)
         self.cache = cache
-        self.osh = OneShot(self.gen, T, self.ref.t_bf_delay, self.ref.t_bf_width)
-        _, tau_pd = self.gen.edge_offset(T)
-        self.clamp = ClampModel(self.ref, T, tau_pd, self.osh.tau_a, self.osh.tau_b)
+        self.osh = self._one_shot()
+        self.clamp = ClampModel(self.ref, T, *self._clamp_taus())
         # L1 (線形、V_x は FOH)
         c_l1 = self.ref.l1()
         ms = ModalSystem.from_state_space(compile_circuit(c_l1))
@@ -365,9 +420,33 @@ class Ref3Model:
         self.m_mod = m_mod
         self._out_table: PortTable | None = None
         # MOD_U・MOD_V (位相別の表。キャリアは qa、nqa の 1 周期)
-        car = self.gen.signals(8, 8, T)
+        car = self.carrier()
         self.mod_u = self._mod_tables(self.ref.mod_u(), car, n_s, memory, s_range)
         self.mod_v = self._mod_tables(self.ref.mod_v(), car, n_s, memory, s_range)
+
+    # ---- デジタル部ごとの差し替え ----
+    def _one_shot(self):
+        return OneShot(self.gen, self.T, self.ref.t_bf_delay, self.ref.t_bf_width)
+
+    def _clamp_taus(self) -> tuple:
+        """クランプのブロックの区間内のエッジの位置 (画素、bf の入り、bf の出)。"""
+        _, tau_pd = self.gen.edge_offset(self.T)
+        return tau_pd, self.osh.tau_a, self.osh.tau_b
+
+    def carrier(self) -> LogicSignals:
+        """キャリア (qa、nqa) の 1 周期を含むロジック出力 (サンプル 8〜15)。変調器の表のキーに入る。"""
+        return self.gen.signals(8, 8, self.T)
+
+    def _probe_section(self) -> tuple[int, int, np.ndarray]:
+        """出力段の表の範囲を決める区間 (n0、n、コード): フロントポーチから、カラーバーのラインと白のライン。"""
+        from ..patterns import color_bars
+
+        tm = self.gen.timing
+        codes = self.gen.quantize(color_bars(self.gen.cfg.width_px, tm.height, 1.0))
+        codes[1::2] = (1 << self.gen.cfg.dac_bits) - 1
+        line = tm.active_lines[tm.height // 2]
+        spl = tm.samples_per_line
+        return line * spl - FRONT, 2 * spl + 2 * FRONT, codes
 
     # ---- 論理信号 ----
     def signals(self, n0: int, n: int, codes: np.ndarray | None = None) -> LogicSignals:
@@ -379,7 +458,7 @@ class Ref3Model:
     # ---- 変調器 ----
     def mod_drive(self, s: np.ndarray, k: np.ndarray):
         """MOD ブロックの入力 [vcc, vsig, vcarp (qa), vcarn (nqa)] と τ (U と V で同じ)。"""
-        return carrier_drive(self.gen.signals(8, 8, self.T), s, k)
+        return carrier_drive(self.carrier(), s, k)
 
     def _mod_tables(self, c_mod, car: LogicSignals, n_s: int, memory: int, s_range) -> ModTables:
         M = self.m_mod
@@ -423,8 +502,9 @@ class Ref3Model:
 
     def clamp_run(self, sig: LogicSignals) -> np.ndarray:
         """V_x (3, N + 1) の格子点の値 (初期状態は最初の入力での直流の定常状態)。"""
-        pat = ClampModel.patterns(sig.values[sig.index("bf")], sig.tau[sig.index("bf")])
         b = self.gen.cfg.dac_bits
+        pix = [sig.index(f"{ch}{i}") for ch in "rgb" for i in range(b)]
+        pat = self.clamp.pattern_ids(sig.values[sig.index("bf")], sig.tau[sig.index("bf")], sig.tau[pix].max(axis=0))
         out = []
         for ch in "rgb":
             u = V_LOGIC * np.stack([sig.values[sig.index(f"{ch}{i}")] for i in range(b)]).astype(float)
@@ -445,15 +525,8 @@ class Ref3Model:
             if self.cache and path.exists():
                 self._out_table = pickle.loads(path.read_bytes())
             else:
-                from ..patterns import color_bars
-
                 self.log("出力段の解の表を作成中…")
-                tm = self.gen.timing
-                codes = self.gen.quantize(color_bars(self.gen.cfg.width_px, tm.height, 1.0))
-                codes[1::2] = (1 << self.gen.cfg.dac_bits) - 1
-                line = tm.active_lines[tm.height // 2]
-                spl = tm.samples_per_line
-                r = self.simulate(line * spl - FRONT, 2 * spl + 2 * FRONT, codes, method="probe")
+                r = self.simulate(*self._probe_section(), method="probe")
                 self._out_table = build_table(self.out_dk, r.extra["ports"])
                 if self.cache:
                     CACHE_DIR.mkdir(parents=True, exist_ok=True)

@@ -52,6 +52,9 @@ class VideoTiming:
     sync_rise: float = 140e-9
     blank_rise: float = 140e-9
     burst_rise: float = 300e-9
+    # 同期パルス (開始, 終了) [s] の明示の列。None なら half_lines から作る (fc85 の XOR の複合同期のように、半ラインの種類で
+    # 書けないとき)
+    pulses: tuple[tuple[float, float], ...] | None = None
 
     def __post_init__(self) -> None:
         spl = self.samples_per_cycle * Fraction(self.cycles_per_line)
@@ -120,6 +123,8 @@ class VideoTiming:
 
     def sync_pulses(self) -> list[tuple[float, float]]:
         """フレーム内の同期パルス (開始, 終了) のリスト (秒、50% 点)。"""
+        if self.pulses is not None:
+            return [tuple(p) for p in self.pulses]
         half = self.line_period / 2
         pulses: list[tuple[float, float]] = []
         for h, kind in enumerate(self.half_lines):

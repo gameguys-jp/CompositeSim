@@ -215,14 +215,30 @@ def cmd_ref1(args: argparse.Namespace) -> None:
     from .circuit.ref1_sim import Ref1Model, evaluate_frame, oscillator_grid, plot_spice_compare
     from .timing import FSC_NTSC
 
-    ref3 = getattr(args, "circuit", "ref1") == "ref3"
-    label, tag = ("Ref-3", "ref3") if ref3 else ("Ref-1", "ref1")
-    if ref3:
+    circuit = getattr(args, "circuit", "ref1")
+    ref3 = circuit in ("ref3", "fc85")
+    label, tag = {"ref1": ("Ref-1", "ref1"), "ref3": ("Ref-3", "ref3"), "fc85": ("fc85", "fc85")}[circuit]
+    if circuit == "fc85":
+        from .circuit.fc85 import Fc85Config, Fc85Generator, Fc85Model
+
+        cfg85 = Fc85Config(dot_phase=args.dot_phase)
+
+        def Model(timing, T, log=None):
+            return Fc85Model(T, cfg85, log=log)
+
+        timing = Fc85Generator(cfg85).timing
+        if args.yc == "comb":  # 228 fsc のラインでは隣のラインの色が反転しない
+            print("fc85 は 1 ラインが 228 fsc で、理想受像機のくし形は使えない。トラップ (notch) にする")
+            args.yc = "notch"
+        if args.calibrate:
+            raise SystemExit("fc85 の回路は Ref-3 と同じ (調整は ref3 --calibrate)")
+    elif ref3:
         from .circuit.ref3_sim import Ref3Model as Model
     else:
         Model = Ref1Model
 
-    timing = TIMINGS[args.timing]()
+    if circuit != "fc85":
+        timing = TIMINGS[args.timing]()
     if args.grid == "osc":
         T, _ = oscillator_grid(log=print)
         fsc = 1 / (8 * T)
@@ -757,7 +773,8 @@ def main() -> None:
     osc.add_argument("--m", type=int, default=128, help="1 周期のステップ数")
     osc.set_defaults(func=cmd_osc)
 
-    for name, help_, pre in (("ref1", "Ref-1 (ゲーム機風の生成回路)", 40), ("ref3", "Ref-3 (エンコーダ IC 型の生成回路)", 16)):
+    for name, help_, pre in (("ref1", "Ref-1 (ゲーム機風の生成回路)", 40), ("ref3", "Ref-3 (エンコーダ IC 型の生成回路)", 16),
+                             ("fc85", "fc85 のタイミング (6fsc の主クロック、228 fsc/ライン) の Ref-3", 16)):  # fmt: skip
         # Ref-3 の ngspice の区間はフロントポーチから (結合コンデンサが最初の画素の電圧で始まらないように)
         r1 = sub.add_parser(name, help=f"{help_}を計算し、L0 (1 フレーム) または ngspice (短区間) と比べる")
         r1.add_argument("--pattern", default="bars75", help="bars75 | bars100 | ramp | multiburst | smooth")
@@ -775,6 +792,8 @@ def main() -> None:
         r1.add_argument("--calibrate", action="store_true", help="加算器の利得の調整値 (trim) を求めて表示する")
         r1.add_argument("--scale", type=int, default=2)
         r1.add_argument("--out", default=f"out/{name}")
+        if name == "fc85":
+            r1.add_argument("--dot-phase", type=int, default=0, help="ドット 0 の主クロック K (副搬送波の立ち上がりが 0、0〜11、K と K + 6 は同じ)")
         r1.set_defaults(func=cmd_ref1, circuit=name)
 
     r2 = sub.add_parser("ref2", help="Ref-2 (デジタル位相選択型の生成回路) を計算し、L0 (1 フレーム) または ngspice (短区間) と比べる")
