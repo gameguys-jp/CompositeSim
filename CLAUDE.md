@@ -53,7 +53,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   (鎖の表示はモード A と PSNR 47〜55 dB)。xl の入力を、行の中で δV を直線とみなした行の差 3 本にし (誤差の上限 0.0074 IRE)、
   cl3 を行の終わりまでの合成を読むだけにして、実機の 1 GHz で G1 + G2 4.26 → 3.58 ms (600 フレームすべて間に合う。PLAN §9)。
   Ref-3 のモード C は 860 MHz では 1 フレームの余裕が 1〜2 ms しかなく、実機の揺らぎで 1〜3 % が落ちる (作業のスレッドを
-  大きいコアに載せた。軽い受像機でも落ちる。確実に収めるにはパイプラインを 1 段深くする案。PLAN §9)。次は Phase 7 の残り。
+  大きいコアに載せた。軽い受像機でも落ちる)。パイプラインの深さ 2 (`csrt_chain_set_depth`、表示が 1 フレーム遅れる) で
+  600 フレーム中の落ちが 12〜18 → 0〜2、同じフレームを 2 回見せるのが 49〜87 → 0 (PLAN §4.3・§9)。次は Phase 7 の残り。
 - 決定事項、根拠、ロードマップ、進捗は `docs/PLAN.md` にある。設計判断を変えたときは `docs/PLAN.md` も更新する。
 
 ## コマンド
@@ -109,7 +110,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   - `--passes 0`: OUT の固定点の回数を誤差の予算 (`--budget`、既定 1e-5) で自動選択する。
   - Rust の遅いパス (`native/slowpath`) は、初回 (またはソースが新しいとき) に cargo で自動ビルドされる。
   - `--native`: 本番のランタイム (Rust + wgpu) で回す。バンドルを `--out`/bundle に書き、GPU の時間 (G1 / G2)、同期の 1 フレーム、
-    パイプライン (`--emu-ms`、既定 8 ms のエミュレータの時間をはさむ) で CPU が止まる時間を表示する。`--backend vulkan|dx12`。
+    パイプライン (`--emu-ms`、既定 8 ms のエミュレータの時間をはさむ。`--depth 2` でパイプラインの深さ 2) で CPU が止まる時間を
+    表示する。`--backend vulkan|dx12`。
   - `--anim`: Ref-1 の鎖で、動く四角の画素を毎フレーム渡し (`set_pixels`)、表示を読み (`read_rgba`)、`anim.gif` を出す。
   - `--source ref2`: Ref-2 の鎖 (`--native` だけ)。`--pattern palette` でパレットの全色、ほかの絵はパレットの最も近い色にする。
   - `--source ref3`: Ref-3 の鎖 (`--native` だけ、モード A・C・L。`--light` の DS の既定は 11、Ref-1 は 10)。
@@ -119,7 +121,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   - `--light-rx` / `--no-light-rx`: 受像機を軽い版 (段 2 を 4fsc) にするか。既定は `--light` のときだけ軽い版。
   - `native/runtime` も初回 (またはソースが新しいとき) に cargo で自動ビルドされる。動いている Python が DLL を読み込んでいるとビルドに失敗する。
 - C の組み込み例 (`native/runtime` で): `gcc -O2 -std=c11 -Iinclude examples/emu_demo.c target/release/compositesim_rt.dll -o emu_demo.exe`、
-  実行は `emu_demo BUNDLE FRAMES OUT.ppm [EMU_MS]` (DLL を PATH に置く)。BUNDLE は Ref-1 の鎖 (`runtime --native` の `--out`/bundle でよい)。
+  実行は `emu_demo BUNDLE FRAMES OUT.ppm [EMU_MS] [DEPTH]` (DLL を PATH に置く)。BUNDLE は Ref-1 の鎖 (`runtime --native` の `--out`/bundle でよい)。
   EMU_MS (例 8) でエミュレータの 1 フレームの仕事の代わりに回り続け、1 フレームで CPU が止まる時間を測る。
 - 実機 (Android) での計測 (`native/runtime/examples/bench.rs`。PLAN §9):
   - Adreno では共有メモリを多く使うカーネルが遅い (表を共有メモリに写さない、まとめて読み書きする行を少なく)。カーネルの形を
@@ -130,7 +132,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
     adb は `%LOCALAPPDATA%\Android\Sdk\platform-tools\adb.exe`。
   - バンドル (`runtime --native` の `--out`/bundle) とバイナリを adb で `/data/local/tmp/csrt` に送り (送った後に chmod 755)、
     `csrt_bench BUNDLE --pix random --warm 10 --emu-ms 0` (Git Bash では `MSYS_NO_PATHCONV=1`。端末のパスが Windows のパスに化ける)。
-    `--unpaced` で 59.94 Hz にそろえずに続けて回す (`CSRT_LOOKAHEAD=0` と比べる)。
+    `--unpaced` で 59.94 Hz にそろえずに続けて回す (`CSRT_LOOKAHEAD=0` と比べる)。`--depth 2` でパイプラインの深さ 2。
+    結果の `late_frames` (59.94 Hz に間に合わなかった) と `repeat`・`skip` (表示が 1 フレームずつ進まなかった) を見る。
   - 携帯機の GPU は負荷が続かないとクロックが上がらない (`--warm`)。時間はクロックにほぼ反比例するので、出力のクロックと一緒に見る。
     端末の性能モードで CPU・GPU の上限が変わる。adb のシェルから起動したプロセスは小さいコアに置かれやすい。
   - 結果の確かめ: `csrt_bench … --dump FILE` で最後の表示の YUV (2H × W × 3、f32) を書き出し、PC の同じ実行と比べる
@@ -375,9 +378,15 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
     (`test_chain_lookahead_matches_step` が、間を空けずに submit を続けた表示を同期と比べる)。
   - 画素とパレットは `set_pixels` で詰めて持ち (`Pixels::pack`)、次の仕事の最初に GPU に書く (`upload`)。送った後の G1 の pending writes に
     次のフレームの画素が混ざらないように、呼び出し側から GPU に直接書かない。
-  - 表示の読み戻し用のバッファは 2 枚 (ブロックの偶奇)。作業のスレッドが G2 の完了を待って map し、次にそこへ写す G2 の前に
-    unmap する (`Back::release`。G2 を流す経路 (`second_half`、`profile`) は必ず通す)。`read_rgba` は map 済みなら写すだけ、
-    `map_rgba` は先頭のポインタを返す (次の submit・step まで有効)。状態 (`Disp`: 表示するブロック、map 済みか) は共有する。
+  - パイプラインの深さ D (`set_depth`・`csrt_chain_set_depth`、1 か 2、既定 1。PLAN §4.3): `submit(N)` は N − D を待つ
+    (`in_flight` は古い順の列)。表示は N − D + 1 まで (`Disp::limit`)。D = 2 はちょうどそのブロックで、作業のスレッドが
+    済ませていなければ読むときに待つ (`Disp::target`、作業のスレッドがブロックごとに `finished` を進めて `Condvar` で知らせる)。
+    D = 1 は待たずに済ませた最新 (前と同じ)。作業のスレッドを使わないときは 1。重い機械 (実機の Ref-3 のモード C) 向けで、
+    表示が 1 フレーム遅れる。情報の `depth`・`shown`、`csrt_bench --depth`、`runtime --native --depth`。
+  - 表示の読み戻し用のバッファは 3 枚 (ブロックの番号 mod 3 = `NB`、深さの上限 + 1)。作業のスレッドが G2 の完了を待って map し、
+    次にそこへ写す G2 の前に unmap する (`Back::release`。G2 を流す経路 (`second_half`、`profile`) は必ず通す)。`read_rgba` は
+    map 済みなら写すだけ、`map_rgba` は先頭のポインタを返す (次の submit・step まで有効)。状態 (`Disp`: バッファごとのブロックの
+    番号と G2 の送信、map 済みか) は共有する。G1 の偶奇 (`slot`) と表示のバッファの番号 (frame mod 3) は別。
   - C ABI を変えたら、`include/compositesim_rt.h`、`native_rt.py` の argtypes、`examples/emu_demo.c` をそろえる
     (`test_c_header_demo` が gcc でビルドして ctypes と突き合わせる)。
   - 画素は `set_pixels` (RGBA8 / DAC のコード u16 / パレット番号 u8)。GPU の `ref1.bits` が DAC のコード → 論理出力のビットにする

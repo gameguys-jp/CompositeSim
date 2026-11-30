@@ -2,13 +2,13 @@
  * emu_demo.c — compositesim_rt の C ABI の使い方 (エミュレータの 1 フレームの流れ)。
  *
  *   gcc -O2 -std=c11 -Iinclude examples/emu_demo.c target/release/compositesim_rt.dll -o emu_demo.exe
- *   emu_demo BUNDLE FRAMES OUT.ppm [EMU_MS]
+ *   emu_demo BUNDLE FRAMES OUT.ppm [EMU_MS] [DEPTH]
  *
  * BUNDLE は Ref-1 の回路の鎖 (compositesim.runtime.export.export_chain(..., ref1=...))。
  * 映像チップの出力として、横の濃淡 (R)・縦の濃淡 (G)・B = 128 の上を動く白い四角 (RGBA8) を毎フレーム渡し、
  * 最後の表示 (フィールドの行) を PPM に書く。1 フレームで CPU が止まる時間 (表示の読み出し + 画素 + submit) を表示する。
  * EMU_MS (既定 0) を渡すと、フレームごとにその時間だけ回り続けて、エミュレータの 1 フレームの仕事の代わりにする
- * (その間に鎖の作業のスレッドが前のフレームを済ませる)。
+ * (その間に鎖の作業のスレッドが前のフレームを済ませる)。DEPTH (既定 1) はパイプラインの深さ (csrt_chain_set_depth)。
  */
 #ifndef _WIN32
 #define _POSIX_C_SOURCE 199309L
@@ -57,7 +57,7 @@ static void make_frame(uint32_t *pix, uint32_t w, uint32_t h, uint32_t f) {
 
 int main(int argc, char **argv) {
     if (argc < 4) {
-        fprintf(stderr, "usage: %s BUNDLE FRAMES OUT.ppm [EMU_MS]\n", argv[0]);
+        fprintf(stderr, "usage: %s BUNDLE FRAMES OUT.ppm [EMU_MS] [DEPTH]\n", argv[0]);
         return 2;
     }
     char err[1024] = {0};
@@ -77,6 +77,7 @@ int main(int argc, char **argv) {
     uint32_t *disp = malloc((size_t)rows * dw * 4);
     int frames = atoi(argv[2]);
     double emu_ms = argc > 4 ? atof(argv[4]) : 0.0;
+    if (argc > 5) CHECK(csrt_chain_set_depth(c, (uint32_t)atoi(argv[5]), err, sizeof err));
     double sum = 0.0, worst = 0.0;
     int counted = 0;
     for (int f = 0; f < frames; f++) {

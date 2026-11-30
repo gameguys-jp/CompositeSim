@@ -654,6 +654,7 @@ def _runtime_native(args, source, fs: float, n: int, channel, cfg, interlaced: b
     # パイプライン (エミュレータの使い方): [エミュレータの 1 フレーム] → 表示を読む (前のフレーム) → 画素を渡す → submit。
     # CPU が止まる時間を測る (1 フレームの GPU の仕事は鎖の中の作業のスレッドが回す。出力の配列は使い回す)
     nc = native_rt.NativeChain(bundle, backend=args.backend)
+    nc.set_depth(args.depth)
     rows = (0, 1) if interlaced else (0, 2)  # 240p はフィールドの行だけ読む
     pix = None
     if isinstance(source, Ref2Split):
@@ -689,8 +690,9 @@ def _runtime_native(args, source, fs: float, n: int, channel, cfg, interlaced: b
     t = np.median(tm[2:] or tm, axis=0) * 1e3
     pm = np.median(parts[2:] or parts, axis=0) / 1e3
     where = "作業のスレッド、呼び出し側は待たない" if inf["worker"] else "submit の中 (CSRT_WORKER=0)"
-    print(f"パイプライン (エミュレータの時間 {args.emu_ms:.0f} ms をはさむ) の 1 フレームで CPU が止まる時間: {t[3]:.2f} ms (中央値)")
-    print(f"  表示の読み出し {t[0]:.2f} ms (前のフレーム)、画素を渡す {t[1]:.2f} ms、submit {t[2]:.2f} ms "
+    print(f"パイプライン (深さ {args.depth}、エミュレータの時間 {args.emu_ms:.0f} ms をはさむ) の 1 フレームで CPU が止まる時間: "
+          f"{t[3]:.2f} ms (中央値)")  # fmt: skip
+    print(f"  表示の読み出し {t[0]:.2f} ms ({args.depth} つ前のフレーム)、画素を渡す {t[1]:.2f} ms、submit {t[2]:.2f} ms "
           f"(前のフレームの仕事を待った時間 {pm[5]:.2f} ms)")  # fmt: skip
     print(f"  1 フレームの GPU の仕事 ({where}): 画素と段 1 の記録・送信 {pm[0]:.2f} ms、段 1 の完了の待ち {pm[1]:.2f} ms、"
           f"遅いパス {pm[2]:.2f} ms、表 {pm[3]:.2f} ms、段 2 の記録・送信 {pm[4]:.2f} ms")  # fmt: skip
@@ -830,6 +832,8 @@ def main() -> None:
     ru.add_argument("--native", action="store_true", help="本番のランタイム (Rust + wgpu、native/runtime) で回す")
     ru.add_argument("--backend", default="", help="--native の GPU の API (vulkan | dx12 | 空なら既定)")
     ru.add_argument("--emu-ms", type=float, default=8.0, help="--native のパイプラインの計測で、エミュレータが 1 フレームに使う時間 (ms)")
+    ru.add_argument("--depth", type=int, default=1, choices=(1, 2),
+                    help="--native のパイプラインの深さ (2: 表示が 1 フレーム遅れる代わりに、作業が 1 フレーム遅れても止まらない)")  # fmt: skip
     ru.add_argument("--reduce", type=float, nargs="?", const=1e-7, default=None, metavar="TOL",
                     help="--native の Ref-1 の線形ブロックを平衡化で縮め、変調器の表の弱い項を落とす (モード C、誤差の上限 TOL [V]、既定 1e-7)")
     ru.add_argument("--light", type=int, nargs="?", const=0, default=None, metavar="DS",

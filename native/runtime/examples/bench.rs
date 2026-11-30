@@ -1,8 +1,10 @@
 //! 計測用: 鎖のバンドル (`runtime --native` の `--out`/bundle) を回して、GPU の時間 (カーネルごと) と、同期・パイプラインの
 //! CPU の時間を出す。Python のない実機 (Android など) で、PC の `runtime --native` と同じ計り方をする。
 //!
-//!     csrt_bench BUNDLE [--frames N] [--emu-ms MS] [--profiles R] [--pix FILE] [--rows interlaced|field] [--backend B] [--warm S] [--unpaced] [--dump FILE]
+//!     csrt_bench BUNDLE [--frames N] [--emu-ms MS] [--profiles R] [--pix FILE] [--rows interlaced|field] [--backend B] [--warm S] [--unpaced] [--dump FILE] [--depth D]
 //!
+//! - `--depth D`: パイプラインの深さ (`Chain::set_depth`、既定 1)。表示が 1 フレームずつ進まなかった (同じフレームを 2 回
+//!   見せたか飛ばした) 回数も数える。
 //! - `--warm S`: 測る前に S 秒、同期で回し続ける (携帯機の GPU は負荷が続かないとクロックが上がらない)。
 //! - `--unpaced`: パイプラインを 59.94 Hz にそろえずに続けて回す (1 フレームの周期 = GPU の仕事 + GPU が空く時間)。
 //!   環境変数 `CSRT_LOOKAHEAD=0` (次のフレームの G1 を先に送らない) と比べる。
@@ -74,6 +76,7 @@ fn run() -> Res<()> {
         (600usize, 16.0f64, 10usize, None::<String>, None::<String>, String::new(), 0.0f64);
     let mut unpaced = false;
     let mut dump: Option<String> = None;
+    let mut depth = 1u32;
     let mut i = 2;
     while i < args.len() {
         if args[i] == "--unpaced" {
@@ -91,6 +94,7 @@ fn run() -> Res<()> {
             "--backend" => backend = v,
             "--warm" => warm_s = v.parse().map_err(|e| format!("--warm: {e}"))?,
             "--dump" => dump = Some(v),
+            "--depth" => depth = v.parse().map_err(|e| format!("--depth: {e}"))?,
             a => return Err(format!("不明な引数 {a}")),
         }
         i += 2;
@@ -227,6 +231,9 @@ fn run() -> Res<()> {
     let mut late_frames = 0usize;
     let period = Duration::from_secs_f64(1.0 / 59.94);
     let mut next = Instant::now() + period;
+    c.set_depth(depth)?;
+    // 表示が 1 フレームずつ進まなかった回数 (同じフレームを 2 回、飛ばした)
+    let (mut repeat, mut skip, mut prev_shown) = (0usize, 0usize, None::<u64>);
     for f in 0..frames {
         // エミュレータの 1 フレーム (眠る) の後、表示の周期 (59.94 Hz) にそろえる (--unpaced ならそろえない)
         std::thread::sleep(emu);
@@ -242,6 +249,12 @@ fn run() -> Res<()> {
         let ta = Instant::now();
         c.read_rgba(&mut out, row0, step)?;
         let tb_ = Instant::now();
+        let sh = c.shown();
+        if let (Some(a), Some(b), true) = (prev_shown, sh, f > 2) {
+            repeat += (b == a) as usize;
+            skip += (b > a + 1) as usize;
+        }
+        prev_shown = sh;
         set_pix(&mut c)?;
         let tc = Instant::now();
         c.submit(None)?;
@@ -273,8 +286,9 @@ fn run() -> Res<()> {
     println!("  作業のスレッド: 段 1 の記録・送信 {:.3} ms、段 1 の完了の待ち {:.3} ms (中央値、95 % 点 {:.3})、遅いパス {:.3} ms、表 {:.3} ms、段 2 の記録・送信 {:.3} ms",
              median(&mut pe1), median(&mut pw1.clone()), quantile(&mut pw1.clone(), 0.95), median(&mut psl), median(&mut ptb), median(&mut pe2));
     println!("  59.94 Hz に間に合わなかったフレーム: {late_frames}、段 1 を先に送ったフレーム {}、late {}、表の範囲外 (変調器 {}, 出力段 {})", c.ahead, c.late, c.oor.total[0], c.oor.total[1]);
+    println!("  パイプラインの深さ {depth}: 表示が 1 フレームずつ進まなかった回数: 同じフレーム {repeat}、飛ばした {skip}");
     println!(
-        "RESULT {{\"gpu\": \"{}\", \"n\": {}, \"g1_us\": {g1:.1}, \"g2_us\": {g2:.1}, \"g1_run_us\": [{g1min:.1}, {g1med:.1}, {g1max:.1}], \"g2_run_us\": [{g2min:.1}, {g2med:.1}, {g2max:.1}], \"g1\": {}, \"g2\": {}, \"step_ms\": {:.3}, \"step_cpu_ms\": [{:.3}, {:.3}, {:.3}, {:.3}, {:.3}], \"stall_ms\": [{st_med:.3}, {st_p95:.3}, {st_max:.3}], \"wait1_ms\": [{:.3}, {:.3}], \"wait_worker_ms\": {:.3}, \"late_frames\": {late_frames}, \"ahead\": {}, \"late\": {}, \"oor\": [{}, {}]}}",
+        "RESULT {{\"gpu\": \"{}\", \"n\": {}, \"g1_us\": {g1:.1}, \"g2_us\": {g2:.1}, \"g1_run_us\": [{g1min:.1}, {g1med:.1}, {g1max:.1}], \"g2_run_us\": [{g2min:.1}, {g2med:.1}, {g2max:.1}], \"g1\": {}, \"g2\": {}, \"step_ms\": {:.3}, \"step_cpu_ms\": [{:.3}, {:.3}, {:.3}, {:.3}, {:.3}], \"stall_ms\": [{st_med:.3}, {st_p95:.3}, {st_max:.3}], \"wait1_ms\": [{:.3}, {:.3}], \"wait_worker_ms\": {:.3}, \"late_frames\": {late_frames}, \"depth\": {depth}, \"repeat\": {repeat}, \"skip\": {skip}, \"ahead\": {}, \"late\": {}, \"oor\": [{}, {}]}}",
         c.gpu.info.replace('"', "'"),
         c.n(),
         json_kernels(&k1),

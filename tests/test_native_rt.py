@@ -1394,6 +1394,74 @@ def test_chain_lookahead_matches_step(ref2_setup, tmp_path, monkeypatch):
         o.close()
 
 
+def test_chain_depth2(ref2_setup, tmp_path, monkeypatch):
+    """パイプラインの深さ 2 (`set_depth`): submit の後の表示 (rgba・map_rgba) はちょうど 1 つ前に渡したフレーム
+    (作業のスレッドが済ませていなければ待つ。遅れがそろい、同じフレームを 2 回見せない) で、同期 (step) のそのフレームの
+    表示とビット単位で同じ。間を空けずに submit を続けても同じ。flush の後は最後のフレーム。
+    深さは 1〜2 だけ。作業のスレッドを使わないとき (CSRT_WORKER=0) は深さ 1 と同じ。"""
+    import time
+
+    from compositesim.receiver import ReceiverConfig
+    from compositesim.runtime.export import export_chain
+
+    model, pix, sp = ref2_setup[:3]
+    fsc = 1.0 / (8 * model.T)
+    vt = model.gen.video_timing(fsc)
+    rcfg = ReceiverConfig.for_timing(vt, width=640, picture=model.gen.picture_window(fsc), yc="comb")
+    export_chain(tmp_path, 1.0 / model.T, sp.n, receiver=rcfg, ref1=sp, ref1_codes=pix)
+    frames = [_moving_box(pix, f).astype(np.uint8) for f in range(7)]
+    a = native_rt.NativeChain(tmp_path)
+    ref = []
+    for p in frames:
+        a.set_pixels(p)
+        a.step()
+        ref.append(a.rgba())
+    assert all(not np.array_equal(ref[f], ref[f + 1]) for f in range(len(ref) - 1))
+    b = native_rt.NativeChain(tmp_path)
+    for d in (0, 3):
+        with pytest.raises(RuntimeError):
+            b.set_depth(d)
+    b.set_depth(2)
+    assert b.info()["depth"] == 2
+    for f, p in enumerate(frames):
+        b.set_pixels(p)
+        b.submit()
+        time.sleep(0.1)  # 作業のスレッドが済ませる
+        got, mapped = b.rgba(), b.rgba_mapped().copy()
+        if f:
+            assert b.info()["shown"] == f - 1, f
+            assert np.array_equal(got, ref[f - 1]) and np.array_equal(mapped, ref[f - 1]), f
+        else:
+            assert b.info()["shown"] == -1
+    b.flush()
+    assert np.array_equal(b.rgba(), ref[-1]) and b.info()["shown"] == len(frames) - 1
+    # 間を空けずに (読むときに作業のスレッドを待つ): 表示はちょうど 1 つ前のフレーム
+    c = native_rt.NativeChain(tmp_path)
+    c.set_depth(2)
+    for f, p in enumerate(frames):
+        c.set_pixels(p)
+        c.submit()
+        got = c.rgba()
+        assert c.info()["shown"] == f - 1, f
+        if f:
+            assert np.array_equal(got, ref[f - 1]), f
+    c.flush()
+    ic = c.info()
+    assert ic["late"] == 0 and np.array_equal(c.rgba(), ref[-1]) and np.array_equal(c.yuv(), a.yuv())
+    monkeypatch.setenv("CSRT_WORKER", "0")
+    e = native_rt.NativeChain(tmp_path)
+    e.set_depth(2)
+    for f, p in enumerate(frames):
+        e.set_pixels(p)
+        e.submit()
+        if f:
+            assert np.array_equal(e.rgba(), ref[f - 1]), f
+    e.flush()
+    assert np.array_equal(e.rgba(), ref[-1])
+    for o in (a, b, c, e):
+        o.close()
+
+
 def test_chain_lookahead_host_source(tmp_path):
     """ホストの信号源 (入力は仕事に写して渡し、前半で GPU に書く) でも、間を空けずに submit を続けた表示が同期と同じ。"""
     from compositesim.receiver import ReceiverConfig

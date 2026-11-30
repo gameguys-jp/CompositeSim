@@ -106,6 +106,8 @@ def load() -> ctypes.CDLL:
     lib.csrt_chain_submit.restype = c_int
     lib.csrt_chain_flush.argtypes = [ctypes.c_void_p, ctypes.c_char_p, c_size]
     lib.csrt_chain_flush.restype = c_int
+    lib.csrt_chain_set_depth.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_char_p, c_size]
+    lib.csrt_chain_set_depth.restype = c_int
     lib.csrt_chain_read_rgba.argtypes = [ctypes.c_void_p, ctypes.c_void_p, c_size, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_char_p, c_size]
     lib.csrt_chain_pixel_size.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
     lib.csrt_chain_pixel_size.restype = c_int
@@ -249,6 +251,10 @@ class NativeChain:
         err = self._err
         if self.lib.csrt_chain_flush(self.h, err, ERR_LEN):
             raise RuntimeError(err.value.decode("utf-8", errors="replace"))
+
+    def set_depth(self, depth: int) -> None:
+        """パイプラインの深さ (1 か 2)。submit は depth 個前のフレームを待ち、表示は depth − 1 個前に渡したフレームまで。"""
+        self._check(self.lib.csrt_chain_set_depth(self.h, depth, self._err, ERR_LEN))
 
     def _check(self, rc: int) -> None:
         if rc:

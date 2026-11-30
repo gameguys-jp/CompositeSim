@@ -18,6 +18,9 @@
  *     submit の直後に呼んでも前のフレームの表示になるが、作業のスレッドの GPU の呼び出しと重なって遅くなる。
  *   - 先頭のポインタと行の間隔で画面を受け取るフロントエンド (RetroArch の video_refresh など) には、写さずに
  *     csrt_chain_map_rgba のポインタを渡せる (240p は行の間隔を 2 行分にするとフィールドの行になる)。
+ *   - 1 フレームの GPU の仕事が 1 フレームの時間の近くまで重い機械 (携帯機で重い回路を回すとき) では、
+ *     csrt_chain_set_depth(c, 2, ...) でパイプラインを 1 段深くする。submit は 2 つ前のフレームを待ち (作業のスレッドが
+ *     1 フレームまで遅れても止まらない)、表示はいつも 2 つ前に渡したフレームまで (遅れが 1 フレーム増え、毎回そろう)。
  *   - 遅延 0 にしたいときは submit の後に csrt_chain_flush を呼ぶ (そのフレームの仕事が終わるまで待つ)。
  *   - csrt_chain_step は 1 フレームを呼び出し側のスレッドで同期で済ませる (検証用。submit の後で使うときは先に flush する)。
  *   - 環境変数 CSRT_WORKER=0 なら作業のスレッドを使わない (submit が前のフレームの遅いパスと段 2、このフレームの段 1 を送る)。
@@ -75,6 +78,11 @@ int32_t csrt_chain_set_palette(CsrtChain *c, const uint32_t *rgba, size_t count,
 int32_t csrt_chain_submit(CsrtChain *c, const float *input, size_t n_in, char *err, size_t err_len);
 int32_t csrt_chain_step(CsrtChain *c, const float *input, size_t n_in, char *err, size_t err_len);
 
+/* パイプラインの深さ depth (1 か 2、既定 1。いつ変えてもよく、次の submit から効く)。submit は depth 個前に渡したフレームが
+   済むのを待ち、read_rgba・map_rgba の表示は depth − 1 個前に渡したフレームまで (読むのが次の submit の前なら、depth 個前の
+   submit で渡したフレーム)。作業のスレッドを使わないとき (CSRT_WORKER=0) は 1。 */
+int32_t csrt_chain_set_depth(CsrtChain *c, uint32_t depth, char *err, size_t err_len);
+
 /* パイプラインに残ったフレームの仕事が終わるのを待つ (表示が最後に渡したフレームまで進む)。 */
 int32_t csrt_chain_flush(CsrtChain *c, char *err, size_t err_len);
 
@@ -96,7 +104,9 @@ int32_t csrt_chain_read_yuv(const CsrtChain *c, float *out, size_t n_out, char *
    打ち切られ、回路からずれる。ふつうは 0), oor_mod_total, oor_out_total (その合計), encode1_us, wait1_us, slow_us,
    tables_us, encode2_us (ここまでは作業のスレッドの時間), total_us (submit / step の呼び出し), wait_worker_us (submit が前のフレームを待った時間),
    ahead (前のフレームの後半の前に、次のフレームの段 1 を送ったフレームの数の合計。GPU の仕事が 1 フレームに収まらないときに増える),
-   tex (出力段の表をテクスチャから読むか。Adreno で 1。環境変数 CSRT_TEX = 0 / 1 で変える) */
+   tex (出力段の表をテクスチャから読むか。Adreno で 1。環境変数 CSRT_TEX = 0 / 1 で変える),
+   depth (パイプラインの深さ), shown (最後に read_rgba・map_rgba で読んだ表示のフレームの番号。最初の submit / step が 0、
+   まだ表示できるフレームがなかったら −1。1 ずつ進まなかったら、同じフレームを 2 回見せたか飛ばした) */
 void csrt_chain_info(const CsrtChain *c, char *info, size_t info_len);
 
 #ifdef __cplusplus

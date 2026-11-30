@@ -5,7 +5,7 @@
 //! - 伝送路が何もしない (利得 1 だけ) なら、伝送路のカーネルを飛ばして信号源の出力を受像機の入力に写す。
 //! - G1・G2 の起動の列 (`Program`) は作っておく。Vulkan では最初に 1 回だけコマンドバッファに記録して送り直す (`vk.rs`)。
 //!   ほかのバックエンド (と `CSRT_VK=0`) は毎ブロック wgpu で記録し直す (バインドグループは作っておく)。
-//! - G2 の render が描いた行を YUV と RGBA8 で書き、最後に RGBA8 を読み戻し用のバッファ (2 枚を交互) に写す。
+//! - G2 の render が描いた行を YUV と RGBA8 で書き、最後に RGBA8 を読み戻し用のバッファ (3 枚、ブロックの番号 mod 3) に写す。
 //!   `read_rgba` は表示するブロックの G2 の送信だけを待つ。
 //!
 //! パイプライン (`submit`、エミュレータ向け) では、1 ブロックの GPU の仕事 (画素の書き込み → G1 の記録と送信 → G1 の完了を待つ →
@@ -26,10 +26,20 @@
 //! あると使用率が上がらず、仕事が 1 フレームを超えてもクロックを上げないことがある。PLAN §9)。G1 は遅いパスの結果を使わない
 //! (段 2 の表だけが遅いパスの結果) ので、表示は変わらない。遅いパスへの読み戻しはブロックの偶奇で 2 枚、G1 のプログラムも 2 本。
 //! ふつう (GPU の仕事がエミュレータの 1 フレームより短い) は N が来る前に N − 1 が済んでいて、先に送ることはない。
+//!
+//! パイプラインの深さ D (`set_depth`、1 か 2。既定 1): `submit(N)` は N − D が済むのを待つ (作業のスレッドを使うときだけ。
+//! 使わないときは 1)。D = 2 は、1 ブロックの仕事 (G1 + 遅いパス + G2) が 1 フレームの近くまで重い機械向けで、作業のスレッドが
+//! 1 フレームまで遅れても呼び出し側を止めない (GPU に先に送る G1 は 1 ブロックまでのまま)。表示はブロック N − D + 1 までに
+//! 抑える。D ≥ 2 の表示はちょうどそのブロックで、作業のスレッドがまだ済ませていなければ読むときに待つ (PC のような速い機械でも
+//! 1 フレーム遅れて、遅れが毎回そろう。同じフレームを 2 回見せたり飛ばしたりしない)。読むのが次の submit の直前なら、
+//! その submit がどのみち待つブロックで、止まる時間は増えない。D = 1 は待たずに、済ませた最新のブロック (前と同じ)。
+//! 表示の読み戻し用のバッファは NB = 3 枚 (ブロックの番号 mod 3)。呼び出し側が見ている表示 (N − D 以降) と、次の submit までに
+//! 作業のスレッドが写すブロック (N まで) のバッファは重ならない。
 
+use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::Instant;
 
@@ -39,6 +49,10 @@ use crate::gpu::{Gpu, Pipelines, Profiler, Program, Res, Sub};
 use crate::receiver::{OutOfRange, Receiver};
 use crate::ref1::{check_palette, Generator, Pixels};
 
+/// パイプラインの深さの上限 (`Chain::set_depth`)
+pub const MAX_DEPTH: u32 = 2;
+/// 表示の読み戻し用のバッファの数 (深さの上限 + 1)
+const NB: usize = MAX_DEPTH as usize + 1;
 
 /// 1 ブロックの時間 (µs)
 #[derive(Clone, Copy, Default, Debug)]
@@ -62,6 +76,9 @@ pub struct StepTiming {
 /// 1 ブロックの前半への入力 (次の submit / step で GPU に書く画素とパレット、ホストの信号源の入力)
 #[derive(Default)]
 struct Job {
+    /// ブロックの番号 (最初の submit / step が 0)。表示の読み戻し用のバッファは frame mod NB
+    frame: u64,
+    /// ブロックの偶奇 (G1 のプログラム、遅いパスへの読み戻し)
     slot: usize,
     first: bool,
     pix: Option<(Vec<u8>, u32)>,
@@ -71,6 +88,7 @@ struct Job {
 
 /// G1 を送ったブロック (後半を待つ)
 struct Started {
+    frame: u64,
     slot: usize,
     /// G1 の送信
     sub: Sub,
@@ -94,23 +112,39 @@ struct Back {
     g1_first: Option<Program>,
     /// G1 (ブロックの偶奇 i: 遅いパスへの読み戻しを受像機の rb_hc[i]・rb_e[i] に写す)
     g1: [Program; 2],
-    /// G2 (最後に表示の RGBA8 を読み戻し用のバッファ rb[i] に写す)
-    g2: [Program; 2],
+    /// G2 (最後に表示の RGBA8 を読み戻し用のバッファ rb[i] に写す。i = ブロックの番号 mod NB)
+    g2: Vec<Program>,
     /// 検証用の行も書く G2 (step で collect のときだけ作る)
-    g2_collect: [Option<Program>; 2],
+    g2_collect: Vec<Option<Program>>,
     rgba: wgpu::Buffer,
-    rb: [wgpu::Buffer; 2],
+    rb: Vec<wgpu::Buffer>,
     kc: [f64; 4],
-    disp: Arc<Mutex<Disp>>,
+    disp: Arc<DispShared>,
 }
 
 /// 表示の読み戻しの状態 (呼び出し側と GPU の側で共有)
 #[derive(Default)]
 struct Disp {
-    /// 最後に G2 を送ったブロックの (送信、読み戻し用のバッファの番号)。None: まだ描いていない
-    shown: Option<(Sub, usize)>,
+    /// 読み戻し用のバッファごとに、写したブロックの番号と G2 の送信 (None: すべての送信)。
+    /// None: まだ写していないか、写す G2 の前 (`Back::release`)
+    held: [Option<(u64, Option<Sub>)>; NB],
     /// 読み戻し用のバッファが map 済みか (作業のスレッドが G2 の完了後に map する)
-    mapped: [bool; 2],
+    mapped: [bool; NB],
+    /// 表示してよいのは番号がこれより小さいブロック (呼び出し側が submit・step・flush で決める)
+    limit: u64,
+    /// 表示を読むときに、作業のスレッドが済ませるのを待つブロック (深さ 2 以上の submit の後: limit − 1)
+    target: Option<u64>,
+    /// 作業のスレッドが済ませた (後半まで回した、失敗も含む) ブロックの数 (作業のスレッドを作る前のブロックも数える)
+    finished: u64,
+    /// 最後に表示を読んだ (map した) ブロック
+    shown: Option<u64>,
+}
+
+/// 表示の状態と、作業のスレッドがブロックを済ませたことの知らせ
+#[derive(Default)]
+struct DispShared {
+    state: Mutex<Disp>,
+    cv: Condvar,
 }
 
 /// 1 ブロックの結果
@@ -155,13 +189,14 @@ impl Back {
         Ok(prog)
     }
 
-    fn g2_program(&mut self, collect: bool, slot: usize) -> Res<Program> {
+    /// G2 (表示の RGBA8 を読み戻し用のバッファ rb[idx] に写す)
+    fn g2_program(&mut self, collect: bool, idx: usize) -> Res<Program> {
         let gpu = self.gpu.clone();
         let mut p = self.rx.stage2(&gpu, &mut self.pipes, collect, &self.rgba, self.kc)?;
         p.finish(&gpu, &mut self.pipes)?;
         // 表示の RGBA8 → 読み戻し用のバッファ
         let (h2, w) = self.rx.shape();
-        p.copy(&self.rgba, 0, &self.rb[slot], 0, 4 * (h2 * w) as u64);
+        p.copy(&self.rgba, 0, &self.rb[idx], 0, 4 * (h2 * w) as u64);
         Ok(p)
     }
 
@@ -208,6 +243,7 @@ impl Back {
         self.begin_block(&job);
         let sub = self.g1_for(&job).run(&self.gpu)?;
         Ok(Started {
+            frame: job.frame,
             slot: job.slot,
             sub,
             encode1: t.elapsed().as_secs_f64() * 1e6,
@@ -217,38 +253,41 @@ impl Back {
     }
 
     fn disp(&self) -> Res<MutexGuard<'_, Disp>> {
-        self.disp.lock().map_err(|_| "鎖の表示の状態が壊れています".into())
+        self.disp.state.lock().map_err(|_| "鎖の表示の状態が壊れています".into())
     }
 
-    /// rb[slot] に写す G2 の前: map してあれば unmap する (表示しているのはもう一方のバッファ)。
-    fn release(&self, slot: usize) -> Res<()> {
+    /// rb[idx] に写す G2 の前: map してあれば unmap し、表示に使わないようにする (呼び出し側が見ている表示は
+    /// ほかのバッファ。モジュールの説明)。
+    fn release(&self, idx: usize) -> Res<()> {
         let mut d = self.disp()?;
-        if d.mapped[slot] {
-            self.gpu.unmap(&self.rb[slot]);
-            d.mapped[slot] = false;
+        if d.mapped[idx] {
+            self.gpu.unmap(&self.rb[idx]);
+            d.mapped[idx] = false;
         }
+        d.held[idx] = None;
         Ok(())
     }
 
-    /// 後半: G1 (送信 g1。None: すべての送信) の完了を待って遅いパスと表を済ませ、G2 を送る (表示は rb[slot] に写す)。
-    /// map = true なら G2 の完了を待って rb[slot] を map する (作業のスレッド)。
-    fn second_half(&mut self, slot: usize, collect: bool, map: bool, g1: Option<&Sub>) -> Res<Done> {
+    /// 後半: G1 (送信 g1。None: すべての送信) の完了を待って遅いパスと表を済ませ、G2 を送る (表示は rb[frame mod NB] に写す)。
+    /// map = true なら G2 の完了を待ってそのバッファを map する (作業のスレッド)。
+    fn second_half(&mut self, slot: usize, frame: u64, collect: bool, map: bool, g1: Option<&Sub>) -> Res<Done> {
         self.rx.slow(&self.gpu, slot, g1)?;
         let t = Instant::now();
-        if collect && self.g2_collect[slot].is_none() {
-            self.g2_collect[slot] = Some(self.g2_program(true, slot)?);
+        let idx = (frame % NB as u64) as usize;
+        if collect && self.g2_collect[idx].is_none() {
+            self.g2_collect[idx] = Some(self.g2_program(true, idx)?);
         }
-        self.release(slot)?;
-        let prog = if collect { self.g2_collect[slot].as_ref().unwrap() } else { &self.g2[slot] };
+        self.release(idx)?;
+        let prog = if collect { self.g2_collect[idx].as_ref().unwrap() } else { &self.g2[idx] };
         let sub = prog.run(&self.gpu)?;
         let encode2 = t.elapsed().as_secs_f64() * 1e6;
         if map {
-            self.gpu.map_wait_sub(&self.rb[slot], Some(&sub))?;
+            self.gpu.map_wait_sub(&self.rb[idx], Some(&sub))?;
         }
         {
             let mut d = self.disp()?;
-            d.shown = Some((sub, slot));
-            d.mapped[slot] = map;
+            d.held[idx] = Some((frame, Some(sub)));
+            d.mapped[idx] = map;
         }
         Ok(Done {
             cpu_us: self.rx.cpu_us,
@@ -265,7 +304,7 @@ impl Back {
 
     /// G1 を送ったブロックの後半 (前半の時間と配列を結果に移す)。
     fn finish(&mut self, s: Started, collect: bool, map: bool) -> Res<Done> {
-        let mut d = self.second_half(s.slot, collect, map, Some(&s.sub))?;
+        let mut d = self.second_half(s.slot, s.frame, collect, map, Some(&s.sub))?;
         (d.encode1, d.spare, d.spare_in) = (s.encode1, s.spare, s.spare_in);
         Ok(d)
     }
@@ -334,7 +373,8 @@ struct Worker {
 
 impl Worker {
     /// lookahead: 次のブロックが来ていれば、前のブロックの後半の前にその G1 を送る (`Receiver::lookahead`)。
-    fn start(back: Arc<Mutex<Back>>, lookahead: bool) -> Res<Worker> {
+    /// ブロックを済ませるたびに (失敗も) disp の finished を 1 進めて知らせる (深さ 2 以上の表示の読み出しが待つ)。
+    fn start(back: Arc<Mutex<Back>>, disp: Arc<DispShared>, lookahead: bool) -> Res<Worker> {
         let (jtx, jrx) = mpsc::channel::<Job>();
         let (dtx, drx) = mpsc::channel::<Res<Done>>();
         let handle = std::thread::Builder::new()
@@ -375,6 +415,10 @@ impl Worker {
                         d.cpu_us[0] += wait_us;
                         Ok(d)
                     });
+                    if let Ok(mut d) = disp.state.lock() {
+                        d.finished += 1;
+                    }
+                    disp.cv.notify_all();
                     if dtx.send(r).is_err() {
                         break;
                     }
@@ -397,6 +441,10 @@ impl Worker {
     fn wait(&self) -> Res<Done> {
         self.done.recv().map_err(|_| "作業のスレッドが止まりました".to_string())?
     }
+
+    fn alive(&self) -> bool {
+        self.handle.as_ref().is_some_and(|h| !h.is_finished())
+    }
 }
 
 impl Drop for Worker {
@@ -416,8 +464,8 @@ pub struct Chain {
     /// 画素の大きさと詰め方 (GPU に書くのは Back)
     pix: Option<Pixels>,
     pub rgba: wgpu::Buffer,
-    /// 表示の RGBA8 の読み戻し (G2 の最後で写す。ブロックごとに交互)
-    rb: [wgpu::Buffer; 2],
+    /// 表示の RGBA8 の読み戻し (G2 の最後で写す。ブロックの番号 mod NB)
+    rb: Vec<wgpu::Buffer>,
     disp: wgpu::Buffer,
     /// (n, 2H, W, 1 ブロックのライン数)
     dims: (u32, u32, u32, u32),
@@ -429,10 +477,13 @@ pub struct Chain {
     spare: Vec<Vec<u8>>,
     spare_in: Vec<Vec<f32>>,
     /// read_rgba で読む表示 (GPU の側と共有)
-    disp_state: Arc<Mutex<Disp>>,
+    disp_state: Arc<DispShared>,
     pub frames: u64,
-    /// パイプライン (`submit`): 渡したが、まだ結果を受け取っていないブロックのスロットと G1 の送信 (スレッドを使わないとき)
-    in_flight: Option<(usize, Option<Sub>)>,
+    /// パイプライン (`submit`): 渡したが、まだ結果を受け取っていないブロック (古い順に、偶奇、番号、G1 の送信
+    /// (スレッドを使わないとき))
+    in_flight: VecDeque<(usize, u64, Option<Sub>)>,
+    /// パイプラインの深さ (`set_depth`)
+    depth: u32,
     pub timing: StepTiming,
     /// 後半の前に次のブロックの G1 を送ったブロックの数 (受け取ったブロックまでの合計)
     pub ahead: u64,
@@ -471,11 +522,11 @@ impl Chain {
         let rgba = gpu.storage("rgba", 4 * (h2 * w) as u64);
         // まだ描いていない行は YUV が 0 の色 (不透明の黒)
         gpu.write(&rgba, 0, &vec![0xff00_0000u32; (h2 * w) as usize]);
-        let rb = [gpu.readback("rgba_rb0", 4 * (h2 * w) as u64)?, gpu.readback("rgba_rb1", 4 * (h2 * w) as u64)?];
+        let rb = (0..NB).map(|i| gpu.readback(&format!("rgba_rb{i}"), 4 * (h2 * w) as u64)).collect::<Res<Vec<_>>>()?;
         let dims = (n, h2, w, rx.lines());
         let disp = rx.disp.clone();
         let pix = ref1.as_ref().map(|r| r.pixels().clone());
-        let disp_state = Arc::new(Mutex::new(Disp::default()));
+        let disp_state = Arc::new(DispShared::default());
         let mut back = Back {
             gpu: gpu.clone(),
             pipes: Pipelines::default(),
@@ -485,8 +536,8 @@ impl Chain {
             fphase: ref1.as_ref().and_then(|r| r.frame_phase()),
             g1_first: None,
             g1: [Program::default(), Program::default()],
-            g2: [Program::default(), Program::default()],
-            g2_collect: [None, None],
+            g2: Vec::new(),
+            g2_collect: (0..NB).map(|_| None).collect(),
             rgba: rgba.clone(),
             rb: rb.clone(),
             kc: [bd.scalar("rx.KR")?, bd.scalar("rx.KB")?, bd.scalar("rx.U_SCALE")?, bd.scalar("rx.V_SCALE")?],
@@ -498,7 +549,7 @@ impl Chain {
         }
         back.g1 = [back.g1_program(ref1.as_ref(), false, 0)?, back.g1_program(ref1.as_ref(), false, 1)?];
         let lookahead = back.rx.lookahead();
-        back.g2 = [back.g2_program(false, 0)?, back.g2_program(false, 1)?];
+        back.g2 = (0..NB).map(|i| back.g2_program(false, i)).collect::<Res<Vec<_>>>()?;
         Ok(Chain {
             gpu,
             generator: ref1,
@@ -515,7 +566,8 @@ impl Chain {
             spare_in: Vec::new(),
             disp_state,
             frames: 0,
-            in_flight: None,
+            in_flight: VecDeque::new(),
+            depth: 1,
             timing: StepTiming::default(),
             ahead: 0,
             lookahead,
@@ -594,7 +646,7 @@ impl Chain {
 
     /// 受像機を見る (検証用。パイプラインに残ったブロックがないときだけ)。
     pub fn with_rx<R>(&self, f: impl FnOnce(&Receiver) -> R) -> Res<R> {
-        if self.in_flight.is_some() {
+        if !self.in_flight.is_empty() {
             return Err("鎖: submit の後は flush してから受像機を見る".into());
         }
         Ok(f(&self.back()?.rx))
@@ -614,6 +666,7 @@ impl Chain {
             _ => return Err("鎖: 入力はホストの信号源のときだけ (n 個)".into()),
         };
         Ok(Job {
+            frame: self.frames,
             slot: (self.frames & 1) as usize,
             first: self.frames == 0,
             pix: self.pend_pix.take(),
@@ -646,7 +699,7 @@ impl Chain {
     /// 1 ブロック (同期): 画素 → G1 → 遅いパス → G2。input はホストの信号源のとき (n 個、生成側の 75 Ω 終端の電圧)。
     /// wait = true なら G2 の完了まで待つ (時間を測るとき)。collect = true なら検証用の行も書く。
     pub fn step(&mut self, input: Option<&[f32]>, wait: bool, collect: bool) -> Res<()> {
-        if self.in_flight.is_some() {
+        if !self.in_flight.is_empty() {
             return Err("鎖: submit の後は flush してから step を使う".into());
         }
         let job = self.next_job(input)?;
@@ -660,61 +713,97 @@ impl Chain {
         }
         self.timing = tm;
         self.frames += 1;
+        self.set_limit(self.frames, false)
+    }
+
+    /// パイプラインの深さ D (1〜`MAX_DEPTH`、既定 1。いつ変えてもよく、次の submit から効く)。`submit(N)` は N − D が済むのを
+    /// 待ち、表示はブロック N − D + 1 までにする (モジュールの説明)。D ≥ 2 では、表示はちょうどそのブロックで、
+    /// 作業のスレッドがまだ済ませていなければ読むときに待つ (同じフレームを 2 回見せたり飛ばしたりしない。読むのが次の submit の
+    /// 直前なら、その submit がどのみち待つブロック)。D = 1 は待たずに、済ませた最新のブロック。
+    /// 作業のスレッドを使わないとき (`CSRT_WORKER=0`) は 1。
+    pub fn set_depth(&mut self, depth: u32) -> Res<()> {
+        if !(1..=MAX_DEPTH).contains(&depth) {
+            return Err(format!("鎖: パイプラインの深さは 1〜{MAX_DEPTH} ({depth})"));
+        }
+        self.depth = depth;
+        Ok(())
+    }
+
+    pub fn depth(&self) -> u32 {
+        self.depth
+    }
+
+    fn disp(&self) -> Res<MutexGuard<'_, Disp>> {
+        self.disp_state.state.lock().map_err(|_| "鎖の表示の状態が壊れています".into())
+    }
+
+    /// 表示してよいのを番号が limit より小さいブロックにする。wait = true なら、表示を読むときにブロック limit − 1 を
+    /// 作業のスレッドが済ませるのを待つ。
+    fn set_limit(&self, limit: u64, wait: bool) -> Res<()> {
+        let mut d = self.disp()?;
+        d.limit = limit;
+        d.target = if wait { limit.checked_sub(1) } else { None };
         Ok(())
     }
 
     /// パイプライン化した 1 ブロック (エミュレータ向け): このブロック (画素、G1 → 遅いパス → G2) を作業のスレッドに渡し、
-    /// 前のブロックが済むのを待って (作業のスレッドがエミュレータの 1 フレームの間に済ませている) 戻る。
-    /// 表示は 1 ブロック遅れる (前のブロックの G2 の結果)。前のブロックが済んでいなければ、作業のスレッドはこのブロックの G1 を
-    /// 前のブロックの後半より先に送る (GPU を空けない。`Receiver::lookahead`)。
+    /// D (`set_depth`) 個前のブロックが済むのを待って (作業のスレッドがエミュレータのフレームの間に済ませている) 戻る。
+    /// 表示は D ブロック遅れる (表示してよいのは、このブロックの D − 1 個前まで)。前のブロックが済んでいなければ、作業のスレッドは
+    /// このブロックの G1 を前のブロックの後半より先に送る (GPU を空けない。`Receiver::lookahead`)。
     pub fn submit(&mut self, input: Option<&[f32]>) -> Res<()> {
         let t0 = Instant::now();
         // 環境変数 CSRT_LOOKAHEAD=0 で先に送らない (比べるとき)。GPU の側 (Back) のロックはここで取らない
         // (作業のスレッドが前のブロックの間ずっと持っている)
         let lookahead = self.lookahead && std::env::var("CSRT_LOOKAHEAD").map_or(true, |v| v != "0");
         if self.worker.is_none() && std::env::var("CSRT_WORKER").map_or(true, |v| v != "0") {
-            self.worker = Some(Worker::start(self.back.clone(), lookahead)?);
+            // ここまでのブロック (step・profile) は済んでいる
+            self.disp()?.finished = self.frames;
+            self.worker = Some(Worker::start(self.back.clone(), self.disp_state.clone(), lookahead)?);
         }
+        // 作業のスレッドを使わないと、G1 を 2 ブロック先に送ることになる (受像機のリングと遅いパスへの読み戻しが足りない)
+        let depth = if self.worker.is_some() { self.depth as usize } else { 1 };
         let mut tm = StepTiming::default();
         let job = self.next_job(input)?;
-        let slot = job.slot;
-        let prev = self.in_flight.take();
+        let (slot, frame) = (job.slot, job.frame);
         let mut tw = Instant::now();
-        let d = match &self.worker {
+        let mut done = Vec::new();
+        match &self.worker {
             Some(w) => {
                 w.send(job)?;
-                self.in_flight = Some((slot, None));
+                self.in_flight.push_back((slot, frame, None));
                 tw = Instant::now();
-                match prev {
-                    Some(_) => Some(w.wait()?),
-                    None => None,
+                while self.in_flight.len() > depth {
+                    self.in_flight.pop_front();
+                    done.push(w.wait()?);
                 }
             }
             None => {
                 // その場で: このブロックの G1 → 前のブロックの後半 (lookahead でなければ逆)
+                let prev = self.in_flight.pop_front();
                 let back = self.back.clone();
                 let mut b = back.lock().map_err(|_| "鎖の GPU の側の状態が壊れています")?;
-                let mut d = None;
-                if let (false, Some((ps, psub))) = (lookahead, &prev) {
-                    d = Some(b.second_half(*ps, false, false, psub.as_ref())?);
+                if let (false, Some((ps, pf, psub))) = (lookahead, &prev) {
+                    done.push(b.second_half(*ps, *pf, false, false, psub.as_ref())?);
                 }
                 let s = b.first_half(job)?;
-                if let (true, Some((ps, psub))) = (lookahead, &prev) {
-                    d = Some(b.second_half(*ps, false, false, psub.as_ref())?);
-                    d.as_mut().unwrap().ahead = true;
+                if let (true, Some((ps, pf, psub))) = (lookahead, &prev) {
+                    let mut d = b.second_half(*ps, *pf, false, false, psub.as_ref())?;
+                    d.ahead = true;
+                    done.push(d);
                 }
                 drop(b);
                 tm.encode1 = s.encode1;
                 self.spare.extend(s.spare);
                 self.spare_in.extend(s.spare_in);
-                self.in_flight = Some((slot, Some(s.sub)));
-                d
+                self.in_flight.push_back((slot, frame, Some(s.sub)));
             }
-        };
-        if let Some(mut d) = d {
-            self.accept(&mut d);
+        }
+        for d in &mut done {
+            self.accept(d);
+        }
+        if let Some(d) = done.last() {
             let e1 = tm.encode1;
-            tm = Self::timing_of(&d);
+            tm = Self::timing_of(d);
             if self.worker.is_none() {
                 tm.encode1 = e1;
             }
@@ -723,19 +812,19 @@ impl Chain {
         tm.total = t0.elapsed().as_secs_f64() * 1e6;
         self.timing = tm;
         self.frames += 1;
-        Ok(())
+        self.set_limit((self.frames + 1).saturating_sub(depth as u64), depth >= 2)
     }
 
     /// パイプラインに残ったブロックを済ませる (表示が最後の入力のブロックまで進む)。
     pub fn flush(&mut self) -> Res<()> {
-        if let Some((slot, sub)) = self.in_flight.take() {
+        while let Some((slot, frame, sub)) = self.in_flight.pop_front() {
             let mut d = match &self.worker {
                 Some(w) => w.wait()?,
-                None => self.back()?.second_half(slot, false, false, sub.as_ref())?,
+                None => self.back()?.second_half(slot, frame, false, false, sub.as_ref())?,
             };
             self.accept(&mut d);
         }
-        Ok(())
+        self.set_limit(self.frames, false)
     }
 
     /// G1 と G2 をカーネルごとの時間を測りながら 1 ブロック流す (入力は step と同じ)。
@@ -749,17 +838,17 @@ impl Chain {
         b.begin_block(&job);
         let t1 = prof.run(&gpu, b.g1_for(&job))?;
         b.rx.slow(&gpu, job.slot, None)?;
-        b.release(job.slot)?;
-        let t2 = prof.run(&gpu, &b.g2[job.slot])?;
+        let idx = (job.frame % NB as u64) as usize;
+        b.release(idx)?;
+        let t2 = prof.run(&gpu, &b.g2[idx])?;
         (self.late, self.lines, self.oor) = (b.rx.late, b.rx.lines, b.rx.oor);
         drop(b);
         self.spare.extend(job.pix.map(|p| p.0));
         self.spare_in.extend(job.input);
-        // 表示は rb[slot] に写してある (Profiler はコピーも流し、完了を待つ)
-        if let Ok(mut d) = self.disp_state.lock() {
-            d.shown = None;
-        }
+        // 表示は rb[idx] に写してある (Profiler はコピーも流し、完了を待つ)
+        self.disp()?.held[idx] = Some((job.frame, None));
         self.frames += 1;
+        self.set_limit(self.frames, false)?;
         Ok((t1, t2))
     }
 
@@ -778,20 +867,49 @@ impl Chain {
     }
 
     /// 表示する読み戻し用のバッファを map 済みにして (作業のスレッドが済ませていればそのまま)、状態のロックと番号を返す。
-    /// 表示は最後に G2 を送ったブロック。待つのはその G2 の送信の完了だけ。map したバッファは、次にそこへ写す G2 の前に
-    /// unmap する (`Back::release`)。
+    /// 表示は G2 を送ったブロックのうち、表示してよい (`Disp::limit`) 最新のもの。待つのはその G2 の送信の完了だけ。
+    /// 深さ 2 以上の submit の後は、先に作業のスレッドがブロック limit − 1 を済ませるのを待つ (`Disp::target`)。
+    /// map したバッファは、次にそこへ写す G2 の前に unmap する (`Back::release`)。
     fn mapped_display(&self) -> Res<(MutexGuard<'_, Disp>, usize)> {
-        let mut d = self.disp_state.lock().map_err(|_| "鎖の表示の状態が壊れています")?;
-        let (sub, slot) = match &d.shown {
-            Some((s, i)) => (Some(s.clone()), *i),
-            // まだ受け取っていない (最初のブロックの前、profile の後): GPU の完了をすべて待って、最後に写したほうを読む
-            None => (None, ((self.frames + 1) & 1) as usize),
-        };
-        if !d.mapped[slot] {
-            self.gpu.map_wait_sub(&self.rb[slot], sub.as_ref())?;
-            d.mapped[slot] = true;
+        let mut d = self.disp()?;
+        if let Some(t) = d.target {
+            while d.finished <= t {
+                let (g, r) = self
+                    .disp_state
+                    .cv
+                    .wait_timeout(d, std::time::Duration::from_millis(200))
+                    .map_err(|_| "鎖の表示の状態が壊れています")?;
+                d = g;
+                // 作業のスレッドが止まっていたら待たない (済ませた最新のブロックを見せる)
+                if r.timed_out() && !self.worker.as_ref().is_some_and(|w| w.alive()) {
+                    break;
+                }
+            }
         }
-        Ok((d, slot))
+        let limit = d.limit;
+        let best = (0..NB).filter_map(|i| d.held[i].as_ref().filter(|h| h.0 < limit).map(|h| (h.0, i))).max();
+        let (sub, idx) = match best {
+            Some((f, i)) => {
+                d.shown = Some(f);
+                (d.held[i].as_ref().and_then(|h| h.1.clone()), i)
+            }
+            // まだ表示できるブロックがない (最初): 次のブロックが写すバッファ (次の submit までは写さない。0 のまま)
+            None => {
+                d.shown = None;
+                (None, (self.frames % NB as u64) as usize)
+            }
+        };
+        if !d.mapped[idx] {
+            self.gpu.map_wait_sub(&self.rb[idx], sub.as_ref())?;
+            d.mapped[idx] = true;
+        }
+        Ok((d, idx))
+    }
+
+    /// 最後に読んだ (`read_rgba`・`map_rgba`) 表示のブロックの番号 (最初の submit / step が 0。None: まだ表示できるブロックが
+    /// なかった)。
+    pub fn shown(&self) -> Option<u64> {
+        self.disp().ok().and_then(|d| d.shown)
     }
 
     /// 最後に G2 を送ったブロックの表示を RGBA8 (u32、R が下位のバイト) で読む。行は row0 から row_step おき

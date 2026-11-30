@@ -381,6 +381,16 @@ pub unsafe extern "C" fn csrt_chain_submit(c: *mut chain::Chain, input: *const f
     status(guard(|| c.submit(inp)), err, err_len)
 }
 
+/// パイプラインの深さ (1 か 2、既定 1)。submit(N) は N − depth が済むのを待ち、表示は depth フレーム遅れる。
+///
+/// # Safety
+/// c は有効な鎖、err は err_len バイト。
+#[no_mangle]
+pub unsafe extern "C" fn csrt_chain_set_depth(c: *mut chain::Chain, depth: u32, err: *mut c_char, err_len: usize) -> i32 {
+    let c = &mut *c;
+    status(guard(|| c.set_depth(depth)), err, err_len)
+}
+
 /// パイプラインに残ったフレームを済ませる (表示が最後に渡したフレームまで進む)。
 ///
 /// # Safety
@@ -486,7 +496,7 @@ pub unsafe extern "C" fn csrt_chain_info(c: *const chain::Chain, info: *mut c_ch
         info,
         info_len,
         &format!(
-            "{{\"gpu\": \"{}\", \"frames\": {}, \"late\": {}, \"lines\": {}, \"worker\": {}, \"vk\": {}, \"oor_mod\": {}, \"oor_out\": {}, \"oor_mod_total\": {}, \"oor_out_total\": {}, \"encode1_us\": {:.1}, \"wait1_us\": {:.1}, \"slow_us\": {:.1}, \"tables_us\": {:.1}, \"encode2_us\": {:.1}, \"total_us\": {:.1}, \"wait_worker_us\": {:.1}, \"ahead\": {}, \"tex\": {}}}",
+            "{{\"gpu\": \"{}\", \"frames\": {}, \"late\": {}, \"lines\": {}, \"worker\": {}, \"vk\": {}, \"oor_mod\": {}, \"oor_out\": {}, \"oor_mod_total\": {}, \"oor_out_total\": {}, \"encode1_us\": {:.1}, \"wait1_us\": {:.1}, \"slow_us\": {:.1}, \"tables_us\": {:.1}, \"encode2_us\": {:.1}, \"total_us\": {:.1}, \"wait_worker_us\": {:.1}, \"ahead\": {}, \"tex\": {}, \"depth\": {}, \"shown\": {}}}",
             c.gpu.info.replace('"', "'"),
             c.frames,
             c.late,
@@ -506,6 +516,8 @@ pub unsafe extern "C" fn csrt_chain_info(c: *const chain::Chain, info: *mut c_ch
             t.wait_worker,
             c.ahead,
             c.gpu.tex_tables as u32,
+            c.depth(),
+            c.shown().map_or(-1, |f| f as i64),
         ),
     );
 }
