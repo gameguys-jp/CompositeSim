@@ -1,4 +1,4 @@
-"""コマンドライン: python -m compositesim {roundtrip | golden | bench | dgdp | osc | ref1 | ref2 | receive | runtime} ..."""
+"""コマンドライン: python -m compositesim {roundtrip | golden | bench | dgdp | osc | ref1 | ref2 | ref3 | receive | runtime} ..."""
 
 from __future__ import annotations
 
@@ -211,9 +211,16 @@ def cmd_osc(args: argparse.Namespace) -> None:
 
 
 def cmd_ref1(args: argparse.Namespace) -> None:
-    """Ref-1 (ゲーム機風の生成回路) をブロック分割のモデルで計算し、ngspice または L0 と比べる。"""
+    """Ref-1 (ゲーム機風の生成回路) か Ref-3 (エンコーダ IC 型) をブロック分割のモデルで計算し、ngspice または L0 と比べる。"""
     from .circuit.ref1_sim import Ref1Model, evaluate_frame, oscillator_grid, plot_spice_compare
     from .timing import FSC_NTSC
+
+    ref3 = getattr(args, "circuit", "ref1") == "ref3"
+    label, tag = ("Ref-3", "ref3") if ref3 else ("Ref-1", "ref1")
+    if ref3:
+        from .circuit.ref3_sim import Ref3Model as Model
+    else:
+        Model = Ref1Model
 
     timing = TIMINGS[args.timing]()
     if args.grid == "osc":
@@ -224,15 +231,18 @@ def cmd_ref1(args: argparse.Namespace) -> None:
         T = 1.0 / timing.fs
         print(f"格子: 規格の値 T = {T * 1e9:.6f} ns")
     if args.calibrate:
-        from .circuit.ref1_sim import calibrate
+        if ref3:
+            from .circuit.ref3_sim import calibrate
+        else:
+            from .circuit.ref1_sim import calibrate
 
         print("出力のレベルの調整 (白 714 mV、同期 −286 mV、バースト 286 mV p-p):")
         p, _ = calibrate(timing, T, log=print)
         print(f"trim_y = {p.trim_y:.5f}、trim_sync = {p.trim_sync:.5f}、trim_c = {p.trim_c:.5f}")
         return
     t0 = time.perf_counter()
-    model = Ref1Model(timing, T, log=print)
-    print(f"モデルの準備 {time.perf_counter() - t0:.1f} s (OUT: {model.out_dk.d} 状態、変調器の表: 区間内 {model.mod.M} 点)")
+    model = Model(timing, T, log=print)
+    print(f"モデルの準備 {time.perf_counter() - t0:.1f} s (OUT: {model.out_dk.d} 状態、変調器の表: 区間内 {model.m_mod} 点)")
     outdir = Path(args.out)
     outdir.mkdir(parents=True, exist_ok=True)
     img = _make_input(args, timing.height, model.gen.picture_window()[1])
@@ -257,7 +267,7 @@ def cmd_ref1(args: argparse.Namespace) -> None:
             pp = float(np.ptp(b[sk:]))
             print(f"{name:6s} {pp:8.4f} {np.abs(e).max() * 1e3:8.3f}mV {np.abs(e).max() / pp:9.2e} {np.sqrt(np.mean(e**2)) / pp:12.2e}")
         tk = np.arange(n) * T
-        plot_spice_compare(tk[sk:], r.y[sk:], sp["out"][sk:], outdir / "spice_compare.png", f"Ref-1 composite, line {args.spice}")
+        plot_spice_compare(tk[sk:], r.y[sk:], sp["out"][sk:], outdir / "spice_compare.png", f"{label} composite, line {args.spice}")
         np.savez(outdir / "spice_compare.npz", t=tk, model=r.y, spice=sp["out"])
         print(f"出力: {outdir.resolve()}")
         return
@@ -265,7 +275,7 @@ def cmd_ref1(args: argparse.Namespace) -> None:
     t1 = time.perf_counter()
     ev = evaluate_frame(model, img, args.frame, yc=args.yc, log=print)
     print(f"1 フレームの計算と復調 {time.perf_counter() - t1:.1f} s。回路の遅延 {ev.delay:.2f} サンプル ({ev.delay * T * 1e9:.1f} ns)")
-    for name, dm in (("Ref-1", ev.demod_ref1), ("L0", ev.demod_l0)):
+    for name, dm in ((label, ev.demod_ref1), ("L0", ev.demod_l0)):
         amp = dm.burst_amplitude_pp
         ok = ~np.isnan(amp)
         print(f"  {name:5s} バースト {np.mean(amp[ok]):.2f} IRE p-p (ばらつき {np.std(amp[ok]):.3f})、位相の補正 {dm.phase_error_deg:+.2f}°")
@@ -279,7 +289,7 @@ def cmd_ref1(args: argparse.Namespace) -> None:
           f"Y/C の差 {(ev.chroma_delay - ev.luma_delay) * T * 1e9:+.1f} ns")
     print(f"L0 との差 (復調画像の PSNR): 同期でそろえて {ev.psnr:.1f} dB、輝度の遅延を戻して {ev.psnr_aligned:.1f} dB")
     save_image(model.gen.code_image(codes), outdir / "input.png", scale=args.scale)
-    save_image(ev.image_ref1, outdir / "decoded_ref1.png", scale=args.scale)
+    save_image(ev.image_ref1, outdir / f"decoded_{tag}.png", scale=args.scale)
     save_image(ev.image_l0, outdir / "decoded_l0.png", scale=args.scale)
     vt = ev.decoder.timing
     mid = vt.active_lines[vt.height // 2]
@@ -715,23 +725,25 @@ def main() -> None:
     osc.add_argument("--m", type=int, default=128, help="1 周期のステップ数")
     osc.set_defaults(func=cmd_osc)
 
-    r1 = sub.add_parser("ref1", help="Ref-1 (ゲーム機風の生成回路) を計算し、L0 (1 フレーム) または ngspice (短区間) と比べる")
-    r1.add_argument("--pattern", default="bars75", help="bars75 | bars100 | ramp | multiburst | smooth")
-    r1.add_argument("--image", help="入力画像のパス")
-    r1.add_argument("--timing", default="240p", choices=sorted(TIMINGS))
-    r1.add_argument("--width", type=int, default=256, help="画像の横画素数 (Ref-1 は 256 画素)")
-    r1.add_argument("--grid", default="osc", choices=["osc", "nominal"], help="格子の間隔: 主発振器の周期定常解 / 規格の値")
-    r1.add_argument("--yc", default="comb", choices=["notch", "comb"])
-    r1.add_argument("--frame", type=int, default=0)
-    r1.add_argument("--spice", type=int, metavar="LINE", help="ライン LINE の近くの短区間を ngspice (回路全体) と比べる")
-    r1.add_argument("--samples", type=int, default=1900, help="ngspice と比べるサンプル数")
-    r1.add_argument("--pre", type=int, default=40, help="ラインの先頭より前から始めるサンプル数")
-    r1.add_argument("--skip", type=int, default=40, help="最初に比べないサンプル数 (変調器の立ち上がり)")
-    r1.add_argument("--div", type=int, default=64, help="ngspice の最大刻み = T / div")
-    r1.add_argument("--calibrate", action="store_true", help="加算器の利得の調整値 (trim) を求めて表示する")
-    r1.add_argument("--scale", type=int, default=2)
-    r1.add_argument("--out", default="out/ref1")
-    r1.set_defaults(func=cmd_ref1)
+    for name, help_, pre in (("ref1", "Ref-1 (ゲーム機風の生成回路)", 40), ("ref3", "Ref-3 (エンコーダ IC 型の生成回路)", 16)):
+        # Ref-3 の ngspice の区間はフロントポーチから (結合コンデンサが最初の画素の電圧で始まらないように)
+        r1 = sub.add_parser(name, help=f"{help_}を計算し、L0 (1 フレーム) または ngspice (短区間) と比べる")
+        r1.add_argument("--pattern", default="bars75", help="bars75 | bars100 | ramp | multiburst | smooth")
+        r1.add_argument("--image", help="入力画像のパス")
+        r1.add_argument("--timing", default="240p", choices=sorted(TIMINGS))
+        r1.add_argument("--width", type=int, default=256, help="画像の横画素数 (256 画素)")
+        r1.add_argument("--grid", default="osc", choices=["osc", "nominal"], help="格子の間隔: 主発振器の周期定常解 / 規格の値")
+        r1.add_argument("--yc", default="comb", choices=["notch", "comb"])
+        r1.add_argument("--frame", type=int, default=0)
+        r1.add_argument("--spice", type=int, metavar="LINE", help="ライン LINE の近くの短区間を ngspice (回路全体) と比べる")
+        r1.add_argument("--samples", type=int, default=1900, help="ngspice と比べるサンプル数")
+        r1.add_argument("--pre", type=int, default=pre, help="ラインの先頭より前から始めるサンプル数")
+        r1.add_argument("--skip", type=int, default=40, help="最初に比べないサンプル数 (変調器の立ち上がり)")
+        r1.add_argument("--div", type=int, default=64, help="ngspice の最大刻み = T / div")
+        r1.add_argument("--calibrate", action="store_true", help="加算器の利得の調整値 (trim) を求めて表示する")
+        r1.add_argument("--scale", type=int, default=2)
+        r1.add_argument("--out", default=f"out/{name}")
+        r1.set_defaults(func=cmd_ref1, circuit=name)
 
     r2 = sub.add_parser("ref2", help="Ref-2 (デジタル位相選択型の生成回路) を計算し、L0 (1 フレーム) または ngspice (短区間) と比べる")
     r2.add_argument("--pattern", default="palette", help="palette (パレットの全色) | bars75 | bars100 | ramp | multiburst | smooth (パレットの最も近い色にする)")

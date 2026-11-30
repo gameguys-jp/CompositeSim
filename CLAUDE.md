@@ -42,7 +42,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   59.94 Hz にそろえると 746 MHz で 15.35 ms、600 フレーム中 28 が間に合わない)。変調器の表も Adreno ではテクスチャから読んで
   ref1.mod 3.34 → 2.77 ms、Adreno で表が大きいとき出力段の F 群のまとめて読む行を 4 にして F 群 1.88 → 1.43 ms。
   漸化式の rec_k の内側のループを 8 行までにして、モード C は 59.94 Hz で 600 フレームすべて間に合う (3 回。前は 22〜28 が落ちた)。
-  次は Phase 7 の残り (Ref-3 など)。
+  参照回路 Ref-3 (エンコーダ IC 型: RGB の結合コンデンサとクランプ、同期からのワンショット、fsc の方形波と RC の移相器) の
+  Python 側を作り、ngspice・受像機と比べた (PLAN §6.2)。次は Ref-3 の本番のランタイムと Phase 7 の残り。
 - 決定事項、根拠、ロードマップ、進捗は `docs/PLAN.md` にある。設計判断を変えたときは `docs/PLAN.md` も更新する。
 
 ## コマンド
@@ -59,6 +60,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
     Ref-2 の本番の試験は Ref2Model の 2 フレームを `out/cache` に保存して使い回す (なければ 1 分ほど)。
     リンクの試験は `native/tv` を初回に cargo でビルドする (数分)。gcc がなければ C の例とリンクの試験はスキップ。
   - Ref-2 (`test_ref2.py`) は出力段の表と 1 フレームを `out/cache` に保存して使い回す (なければ 1 分ほど)。
+  - Ref-3 (`test_ref3.py`) は変調器の表 2 組・出力段の表・1 フレームを `out/cache` に保存して使い回す (なければ 10 分ほど)。
   - ランタイムのテスト (`test_runtime.py`) は 15 秒ほど。受像機のテストは Rust の遅いパスを使う (cargo がなく DLL もなければスキップ)。
     Ref-1 のテストは表の参照の 1 フィールドを `out/cache` に保存して使い回す。
 - 1 件だけ: `python -m pytest -q "tests/test_roundtrip.py::test_bar_vectors"`
@@ -82,6 +84,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 - Ref-2 (デジタル位相選択型): `python -m compositesim ref2 [--pattern palette|bars75|…] [--spice LINE] [--calibrate]`
   - パレットの全色の図 (既定) か、画像をパレットの最も近い色にしたものを 1 フレーム生成し、理想受像機で L0 (理想の色) と比べる。
     `--spice LINE` で回路全体の ngspice と比べる。出力は `--out` (既定 `out/ref2`)。
+- Ref-3 (エンコーダ IC 型): `python -m compositesim ref3 [--pattern bars75] [--spice LINE] [--calibrate]` (引数は ref1 と同じ。出力は既定 `out/ref3`)。
 - 受像機: `python -m compositesim receive [--source l0|ref1] [--yc trap|comb] [--ch KEY=VALUE ...] [--rx KEY=VALUE ...]`
   - 信号源 → 伝送路 (`ChannelConfig`) → 受像機 (`ReceiverConfig`) を数フレーム流し、フィールドごとの同期・色の状態を表示する。
   - 表示を `field_NNN.png` (480i は `frame.png` も) として `--out` (既定 `out/receive`) に出す。
@@ -219,6 +222,24 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   - フレームの先頭の前は区間 0 の終わりのコードが一定 (直流の定常状態)。`Ref2Model.simulate` (区間 0 のエッジを入れない) と同じ。
   - 画素は回路のパレットの番号 (`PIX_INDEX8`、`PIX_CODE16` の下位 6 ビット)。RGBA8・パレットの設定はエラー。
     `pixel_size` の DAC のビット数は 0。リンクで送るときもパレットの番号 (パレットは送らない)。
+
+## Ref-3 の規約 (`ref3.py`、`ref3_sim.py`。PLAN §6.2)
+
+- Ref-1 の回路 (`Ref3(Ref1)`) に、RGB 入力の結合コンデンサとクランプ、IC のワンショット (bf)、U・V で別の移相器を足したもの。
+  ブロックは CL (クランプ) → L1 → MOD_U・MOD_V (表 2 組) → OUT。ワンショットは論理信号 `bf` (`OneShot`、エッジは区間内の
+  決まった位置 τ_a・τ_b) として `Ref3Model.signals` の最後に足す。バーストのゲートも bf (`Ref1.burst_signal`)。
+- CL (`ClampModel`): チャンネルごとに [ロジックの RC、V_x] を区間のパターン (外・中・入り・出) ごとに厳密に離散化し、V_x の漸化式を
+  `affine_scan` で解く。V_x は下流 (L1、OUT) へ FOH の入力 (直列の電圧源 x{ch}、入力名 vxr・vxg・vxb、`simulate_mixed`) で渡す。
+- 初期状態は最初の入力での直流の定常状態で、結合コンデンサもその画素の電圧で始まる (クランプは 1 ラインで 21 % しか戻さない)。
+  区間はフロントポーチ (`FRONT`、DAC が黒) から始める。映像期間の途中から始めると出力が実際には起きない範囲に動き、出力段の表の
+  範囲を出て、ngspice も出力段が遮断して止まる。
+- 移相器: キャリアが方形波で変調器がスイッチとして働くので、基本波の ±45° では U と V が直交しない (V の軸 69.7°)。V の C (`c_q_v`)
+  と U の信号段の利得 (`trim_u`、バーストを含む) を `calibrate_quadrature` (変調器の DK の基本波) で合わせる。変調器・移相器・L1 を
+  変えたら、`calibrate_quadrature` → `ref3 --calibrate` (trim) の順に合わせ直す。
+- U と V の移相器は IC の入力バッファ (`_car_in`) から駆動する。ピンに直につなぐと、ロジックの出力抵抗を通して互いの負荷が効き、
+  MOD_U・MOD_V のブロックに分けられない (変調器の出力で 2 % 違った)。ブロックの境界は理想バッファ・理想電源にする。
+- 表のキャッシュのキーはブロックの回路の SPICE の文を含む (定数を変えると作り直す)。ngspice の回路全体ではクランプを B 電源
+  (`clamp_spice_lines`) で足し、積分は Gear 法 (台形法は副搬送波のエッジで刻みが詰まって止まる)。
 
 ## 受像機・伝送路の規約 (`receiver/`、`channel.py`、`scenario.py`)
 

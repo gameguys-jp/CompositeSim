@@ -445,7 +445,7 @@ def evaluate_frame(model: Ref1Model, image: np.ndarray, frame_index: int = 0, yc
     ps, pw = gen.picture_window(fsc)
     codes = gen.quantize(image)
     n0 = vt.frame_offset(frame_index)
-    log("Ref-1 の 1 フレームを計算中…")
+    log("1 フレームを計算中…")
     r = model.simulate(n0, vt.samples_per_frame, codes, method=method)
     if method == "table" and r.extra["out_of_range"]:
         log(f"警告: 出力段の表の範囲外の点 {r.extra['out_of_range']}")

@@ -63,6 +63,44 @@ def ref1_frames(model, image: np.ndarray, n_frames: int, log=None) -> Iterator[n
         yield x
 
 
+def ref3_frame(model, image: np.ndarray, warmup: float = 0.25, cache: bool = True, log=None) -> np.ndarray:
+    """Ref-3 (`Ref3Model`、出力段まで表で計算) の 1 フレーム (ボルト、75 Ω 終端)。`ref1_frame` と同じく前の `warmup` フレーム分を
+    余分に計算して捨てる。始めるのはフロントポーチ (DAC が黒。結合コンデンサの初期状態がクランプの落ち着いた値に近い)。
+    結果は `out/cache` に保存する。
+    """
+    from .circuit.ref1_sim import CACHE_DIR, _hash
+    from .circuit.ref3_sim import FRONT
+
+    codes = model.gen.quantize(image)
+    vt = model.gen.video_timing(1.0 / (8 * model.T))
+    n = vt.samples_per_frame
+    spl = vt.samples_per_line
+    nw = int(round(warmup * n / spl)) * spl + FRONT
+    key = _hash("ref3-frame-v1", model.T, model.ref.p, model.gen.cfg, codes.tobytes(), nw)
+    path = CACHE_DIR / f"ref3frame_{key}.npy"
+    if cache and path.exists():
+        return np.load(path)
+    log = log or (lambda *_: None)
+    log("Ref-3 の 1 フレームを計算中…")
+    r = model.simulate(vt.frame_offset(0) - nw, n + nw, codes, method="table")
+    if r.extra["out_of_range"]:
+        log(f"警告: 出力段の表の範囲外の点 {r.extra['out_of_range']}")
+    x = r.y[nw:].copy()
+    if cache:
+        CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        np.save(path, x)
+    return x
+
+
+def ref3_frames(model, image: np.ndarray, n_frames: int, log=None) -> Iterator[np.ndarray]:
+    """Ref-3 の 1 フレームを n_frames 回繰り返す (240p だけ。`ref1_frames` と同じ)。"""
+    if model.gen.timing.lines_per_frame % 2:
+        raise ValueError("繰り返しで正しいのは 240p (半ラインなし) だけです")
+    x = ref3_frame(model, image, log=log)
+    for _ in range(n_frames):
+        yield x
+
+
 def ref2_frame(model, pix: np.ndarray, warmup: float = 0.25, cache: bool = True, log=None) -> np.ndarray:
     """Ref-2 (`Ref2Model`、表で計算) の 1 フレーム (ボルト、75 Ω 終端)。pix はパレットの番号 (H, width_px)。
 

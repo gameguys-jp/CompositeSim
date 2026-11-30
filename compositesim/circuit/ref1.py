@@ -114,6 +114,8 @@ def _divider(ckt: Circuit, name: str, node: str, frac: float, r_tot: float, extr
 class Ref1:
     """Ref-1 の回路。`full()` が回路全体、`l1()`、`mod()`、`out()` がブロック。"""
 
+    burst_signal = "bgate"  # 変調器の信号段 (U) にバーストのオフセットを足す論理信号 (Ref-3 はワンショットの bf)
+
     def __init__(self, params: Ref1Params | None = None):
         self.p = params or Ref1Params()
 
@@ -166,13 +168,17 @@ class Ref1:
         inverting("mx4", {"b": 1.0, "ny": 1.0}, "yb_")  # Y − B
         inverting("mx5", {"yb_": 1.0}, "by")
 
+    def uv_gain(self, tag: str) -> float:
+        """変調器の信号段の利得の調整 (信号とバーストの両方。Ref-3 が U と V の大きさをそろえるのに使う)。"""
+        return 1.0
+
     def _uv(self, ckt: Circuit) -> None:
         """変調器の信号段 (U、V): 反転加算 (+ 非反転入力の分圧でバイアス) + 低域通過 2 極 + バッファ → vsu、vsv。"""
         p = self.p
         c1 = 1.0 / (2 * math.pi * p.r_uv * p.f_uv)
         c2 = 1.0 / (2 * math.pi * p.r_uv2 * p.f_uv)
         for tag, src, w, burst in (("u", "by", 0.492111, True), ("v", "ry", 0.877283, False)):
-            g = p.k_mod * w  # vs の偏差 = −g · src
+            g = p.k_mod * w * self.uv_gain(tag)  # vs の偏差 = −g · src
             r_in = p.r_uv / g
             noise_gain = 1.0 + p.r_uv / r_in
             sj, pn = f"s{tag}_sj", f"s{tag}_p"
@@ -183,8 +189,8 @@ class Ref1:
             frac = p.v_sig_bias / noise_gain / VCC
             extra = []
             if burst:  # バーストゲート (5 V) で出力が +k_mod · burst_u 動くように
-                dv_p = p.k_mod * p.burst_u / noise_gain
-                extra = [("bgate", dv_p / V_LOGIC / p.r_ref, p.r_o)]
+                dv_p = p.k_mod * self.uv_gain(tag) * p.burst_u / noise_gain
+                extra = [(self.burst_signal, dv_p / V_LOGIC / p.r_ref, p.r_o)]
             _divider(ckt, f"s{tag}_d", pn, frac, p.r_ref, extra)
             ckt.R(f"s{tag}_l", f"s{tag}_o", f"s{tag}_c", p.r_uv2).C(f"s{tag}_l", f"s{tag}_c", "0", c2)
             ckt.OpAmp(f"s{tag}_b", f"s{tag}_c", f"vs{tag}", f"vs{tag}")
