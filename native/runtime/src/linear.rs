@@ -58,6 +58,83 @@ pub struct GemmSpec {
     pub bvec: bool,
     /// 出力 C に足す (書き換えずに C + 積。Ref-3 の線形ブロック x を a の出力に足す)
     pub acc: bool,
+    /// 直達だけの入力を足す (gemm_y だけ。`DirEpi`)
+    pub dir: Option<DirEpi>,
+}
+
+/// 直達だけの入力 (状態を駆動せず、遅れ 0 で出力に効くだけの信号。Ref-3 のモード C の x の V_k)。行列積の窓に入れると
+/// K が増える (テプリッツの対角だけの列) ので、gemm_y で別に足す: 出力 (チャンク s、列 col = i·p + q) に
+/// Σ_c G[q][c] · A[base + (s·L + i)·nd + c]。係数はシェーダに焼き込む (f32)。
+/// 累積のレジスタの初期値として K のループの前に入れる (`dir_init`。後処理で足すと、32 個の累積を持ったまま一時の値が
+/// 増えて、実機で x.gemm_y が 0.34 ms 重かった。vec4 の面にして読み出しを減らしても変わらなかった)。
+#[derive(Clone, Debug)]
+pub struct DirEpi {
+    /// サンプル 0 の入力の位置 (A の要素)
+    pub base: u32,
+    pub l: u32,
+    pub p: u32,
+    pub nd: u32,
+    /// G (p × nd、行が出力)
+    pub g: Vec<f32>,
+}
+
+/// 直達だけの入力の WGSL の関数: gdq(q) (出力 q の係数の行。実行時の添字で定数の配列を引かないよう select で選ぶ)、
+/// gdv(r) (サンプル r の入力)。
+fn dir_src(d: &DirEpi) -> String {
+    assert!((1..=4).contains(&d.nd) && d.g.len() == (d.p * d.nd) as usize);
+    let ty = if d.nd == 1 { "f32".to_string() } else { format!("vec{}<f32>", d.nd) };
+    let row = |q: u32| {
+        let v: Vec<String> = (0..d.nd).map(|c| crate::ref1::lit(d.g[(q * d.nd + c) as usize])).collect();
+        format!("{ty}({})", v.join(", "))
+    };
+    let mut sel = row(d.p - 1);
+    for q in (0..d.p - 1).rev() {
+        sel = format!("select({sel}, {}, q == {q}u)", row(q));
+    }
+    let ld: Vec<String> = (0..d.nd).map(|c| format!("A[o + {c}u]")).collect();
+    let mut s = String::new();
+    let _ = writeln!(s, "fn gdq(q: u32) -> {ty} {{\n  return {sel};\n}}");
+    let _ = writeln!(s, "fn gdv(r: u32) -> {ty} {{\n  let o = {}u + r * {}u;\n  return {ty}({});\n}}", d.base, d.nd, ld.join(", "));
+    s
+}
+
+/// 累積のレジスタ c{i}_{j} の初期値を直達だけの入力の分にする (K のループの前)。スレッドの列は行によらないので、4 列の組ごとに
+/// 係数の行と (p ≥ 4 なら 4 列は 2 サンプルまで) どちらのサンプルかを先に作る。組ごとのブロックにして、一時の値をループに残さない。
+fn dir_init(d: &DirEpi, tm: u32, tn: u32, tym: u32, txn: u32, srow: &dyn Fn(&str) -> String) -> String {
+    let (l, p) = (d.l, d.p);
+    let dot = |v: &str, g: &str| if d.nd == 1 { format!("{v} * {g}") } else { format!("dot({v}, {g})") };
+    let mut s = String::new();
+    for j4 in 0..tn / 4 {
+        let _ = writeln!(s, "  {{\n    let dc = n0 + tx * 4u + {}u;", row_off(4 * j4, txn));
+        if p >= 4 {
+            // 最後の列が N を超える組は、その列を書かない。読む行はチャンクの中に収める
+            let _ = writeln!(s, "    let dia = dc / {p}u;\n    let dib = min((dc + 3u) / {p}u, {}u);", l - 1);
+            for q in 0..4 {
+                let _ = writeln!(s, "    let dg{q} = gdq((dc + {q}u) % {p}u);\n    let ds{q} = (dc + {q}u) / {p}u != dia;");
+            }
+        }
+        for i in 0..tm {
+            let _ = writeln!(s, "    {{\n      let s = {};\n      if (s < M && dc < N) {{", srow(&format!("ty * 4u + {}u", row_off(i, tym))));
+            if p >= 4 {
+                let _ = writeln!(s, "        let va = gdv(s * {l}u + dia);\n        let vb = gdv(s * {l}u + dib);");
+                for q in 0..4 {
+                    let _ = writeln!(s, "        c{i}_{} = {};", 4 * j4 + q, dot(&format!("select(va, vb, ds{q})"), &format!("dg{q}")));
+                }
+            } else {
+                for q in 0..4 {
+                    let _ = writeln!(
+                        s,
+                        "        if (dc + {q}u < N) {{ c{i}_{} = {}; }}",
+                        4 * j4 + q,
+                        dot(&format!("gdv(s * {l}u + (dc + {q}u) / {p}u)"), &format!("gdq((dc + {q}u) % {p}u)"))
+                    );
+                }
+            }
+            let _ = writeln!(s, "      }}\n    }}");
+        }
+        let _ = writeln!(s, "  }}");
+    }
+    s
 }
 
 /// 窓を画素の種類ごとのスロットにした行列積 (bits のみ。`compositesim/runtime/export.py` の `window_plan`)。
@@ -182,7 +259,7 @@ pub fn gemm_src(g: &GemmSpec) -> String {
     // ワークグループのメモリ: A のタイル (NAS 個の vec4) と B のタイル。種類ごとの後処理のスキャンはその上に重ねる
     let n_as4 = bk * sa;
     let mut sm4 = n_as4 + nbt * bk * sb;
-    if let (Some(_), Some(sc)) = (ty, &g.scan) {
+    if let (true, Some(sc)) = (scan_sm(g), &g.scan) {
         sm4 = sm4.max((bm * sc.c_scan.max(1)).div_ceil(4));
     }
     assert!(sm4 * 16 <= 16384, "ワークグループのメモリ {} B", sm4 * 16);
@@ -252,6 +329,10 @@ pub fn gemm_src(g: &GemmSpec) -> String {
             let _ = writeln!(s, "    }}");
         }
         let _ = writeln!(s, "  }}\n  return v;\n}}");
+    }
+    if let Some(d) = &g.dir {
+        assert!(!g.bits && g.scan.is_none() && ty.is_none(), "直達だけの入力は f32 の入力の gemm_y");
+        s.push_str(&dir_src(d));
     }
     let _ = writeln!(
         s,
@@ -323,6 +404,9 @@ pub fn gemm_src(g: &GemmSpec) -> String {
     // bits の窓の語: 1 スレッドが 1 行 (wv なら 4 行の組)
     let n_rw = if wv { (bm / 4).div_ceil(nt) } else { bm.div_ceil(nt) };
     let sh = ty.map_or(0, |t| t.sh);
+    if let Some(d) = &g.dir {
+        s.push_str(&dir_init(d, tm, tn, tym, txn, &srow));
+    }
     // 窓の部分と状態の部分。次の刻みの値をレジスタに先読みしてから計算する (グローバルの待ちを隠す)
     for part in 0..2 {
         if part == 1 && g.kw == 0 {
@@ -533,6 +617,27 @@ pub fn gemm_src(g: &GemmSpec) -> String {
             return s;
         }
         assert!(bn >= sc.c && bm % 64 == 0, "スキャンの後処理は全列が 1 タイル、行は 64 の倍数");
+        if scan_sm(g) {
+            // 走査の列はワークグループのメモリに置いて局所のスキャン (1 ワークグループ = 1 タイル)、写す列は w[s + h] に
+            let csm = sc.c_scan.max(1);
+            for i in 0..tm {
+                for j in 0..tn {
+                    let _ = writeln!(
+                        s,
+                        "  {{\n    let s = m0 + ty * 4u + {}u;\n    let col = tx * 4u + {}u;\n    if (s < M && col < {c}u) {{\n      if (col < {cs}u) {{\n        let o = (s - m0) * {csm}u + col;\n        Sm[o / 4u][o % 4u] = c{i}_{j};\n      }} else {{\n        let h = U[({nu}u + col - {cs}u) * 3u + 2u];\n        if (s + h <= M) {{ Wt[(s + h) * {c}u + col] = c{i}_{j}; }}\n      }}\n    }}\n  }}",
+                        row_off(i, tym),
+                        row_off(j, txn),
+                        c = sc.c,
+                        cs = sc.c_scan,
+                        nu = sc.nu
+                    );
+                }
+            }
+            s.push_str(&tile_scan_epi(&TileScan { r: bm, step: nt, tile: "wid.y", s: sc.s, c: sc.c, cs: csm, nu: sc.nu }, &|i| {
+                format!("Sm[({i}) / 4u][({i}) % 4u]")
+            }));
+            return s;
+        }
         for i in 0..tm {
             for j in 0..tn {
                 let _ = writeln!(
@@ -594,6 +699,18 @@ pub fn gemm_src(g: &GemmSpec) -> String {
     }
     s.push_str("}\n");
     s
+}
+
+/// 行列積の後処理の局所のスキャンを、ワークグループのメモリに置いた b で行うか (`tile_scan_epi`)。種類のスロットは常に。
+/// そうでなければ 1 ワークグループ = 1 タイル (BM = 64) で、走査の列がワークグループのメモリ (16 KB) に入るとき。
+/// DRAM の w の上で 64 行を逐次に読み書きする形 (`scan_epilogue`) より速く (実機の Ref-3 の x.gemm_k 0.71 → 0.55 ms)、
+/// 式と足す順は同じで結果はビット単位で同じ。調整用に `CSRT_SCAN_SM=0` で前の形。
+fn scan_sm(g: &GemmSpec) -> bool {
+    match &g.scan {
+        None => false,
+        Some(_) if g.typed.is_some() => true,
+        Some(sc) => g.bm() == 64 && sc.c_scan.max(1) <= 64 && std::env::var("CSRT_SCAN_SM").map_or(true, |v| v != "0"),
+    }
 }
 
 /// 局所のスキャン: (単位, 64 行の小タイル) の組をスレッドに配る。w には b が入っている (走査の列の行 s + 1)。
@@ -737,6 +854,9 @@ pub struct LinearBlock {
     typed: Option<TypedBlk>,
     /// 出力を書き換えずに足す (`{name}.acc`、行列積のブロックだけ。`GemmSpec::acc`)
     pub acc: bool,
+    /// 直達だけの入力の係数 (`{name}.dir`、p × nd。`DirEpi`)。入力は列 (in_row0 + n 行 × n_sig) の後ろ (`dir_base`) に、
+    /// 同じ行の並びで nd 本
+    dir: Option<Vec<f32>>,
 }
 
 /// 種類のスロットのブロックの表 (gemm_k: タイルの中の並べ替え、gemm_y: 種類ごとに並べた行の枠)。
@@ -1002,6 +1122,13 @@ impl LinearBlock {
         if acc && rec.is_some() {
             return Err(format!("{name}: 出力に足すのは行列積のブロックだけ"));
         }
+        let dir = bd.f32(&k("dir")).ok();
+        if let Some(g) = &dir {
+            let nd = g.len() / p.max(1) as usize;
+            if bits || rec.is_some() || ntp.is_some() || nd == 0 || nd > 4 || g.len() != nd * p as usize {
+                return Err(format!("{name}: 直達だけの入力は f32 の入力の行列積のブロックで 4 本まで"));
+            }
+        }
         let typed = match ntp {
             Some(nt) => {
                 if !bits || hold.is_some() || rec.is_some() {
@@ -1073,11 +1200,22 @@ impl LinearBlock {
             rec,
             typed,
             acc,
+            dir,
         })
     }
 
     pub fn n(&self) -> u32 {
         self.s * self.l
+    }
+
+    /// 直達だけの入力の数 (`DirEpi`。0 なら無し)
+    pub fn n_dir(&self) -> u32 {
+        self.dir.as_ref().map_or(0, |g| g.len() as u32 / self.p)
+    }
+
+    /// 直達だけの入力の面の先頭 (f32 の要素): 列 (in_row0 + n 行 × n_sig) の後ろ。面の行 r (nd 本) が列の行 r と同じサンプル
+    pub fn dir_base(&self, in_row0: u32) -> u32 {
+        (in_row0 + self.n()) * self.n_sig
     }
 
     /// 入力 (行 in_row0 がサンプル 0。前に H 行以上の履歴) → 出力 (行 out_row0 がサンプル 0) の 1 フレーム。
@@ -1205,6 +1343,7 @@ impl LinearBlock {
                 typed: self.typed.as_ref().map(|tb| tb.spec_k.clone()),
                 bvec: gemm_bvec(),
                 acc: false,
+                dir: None,
             };
             let mut g1 = g1;
             let kc = if g1.bvec { self.kcv.as_ref().ok_or("gemm_k: KCV がない")? } else { &self.kc };
@@ -1248,6 +1387,14 @@ impl LinearBlock {
             typed: self.typed.as_ref().map(|tb| tb.spec_y.clone()),
             bvec: gemm_bvec(),
             acc: self.acc,
+            // 直達だけの入力は列の後ろの面の、同じ行
+            dir: self.dir.as_ref().map(|gd| DirEpi {
+                base: self.dir_base(in_row0) + in_row0 * self.n_dir(),
+                l: self.l,
+                p: self.p,
+                nd: self.n_dir(),
+                g: gd.clone(),
+            }),
         };
         let mut g2 = g2;
         (g2.txn, g2.ty, g2.tm, g2.tn) = gemm_shape("CSRT_GEMM_Y", self.l * self.p, false);

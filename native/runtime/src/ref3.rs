@@ -10,7 +10,8 @@
 //! 2. `ref3.cl2` (1 ワークグループ): CA を処理の先頭の V_x (VC) から走査し、チャンクの先頭の V_x (VS) と次の処理の VC を書く
 //! 3. `ref3.cl3` (チャンクごと): 写像を作り直してワークグループの中で走査し、V_x[K + i + 1] を VXB の行 HV + i に書く
 //!    (チャンクの終わりの値は 2 の次のチャンクの先頭とビット単位で同じ式)。
-//!    モード C (x の信号が 6) は行 HV + i に [ΔV = V_x[K + i + 1] − V_x[K + i], V_x[K + i]] を書く (`Ref3Split.x_reduced`。
+//!    モード C (x に直達だけの入力がある) は行 HV + i に ΔV = V_x[K + i + 1] − V_x[K + i] を、その後ろの面
+//!    (`LinearBlock::dir_base`) の行 HV + i に V_x[K + i] を書く (`Ref3Split.x_reduced`、`linear::DirEpi`。
 //!    前の値は 1 つ前のスレッドと同じ式、ワークグループの先頭は VS)。
 
 use std::fmt::Write as _;
@@ -38,10 +39,10 @@ pub struct Clamp {
     vs: wgpu::Buffer,
     /// 処理の先頭の V_x (vec4)。cl2 が次の処理の分に書き換える
     vc: wgpu::Buffer,
-    /// V_x の列 ((HV + n) × NS、行 HV + i が V_x[K + i + 1]、モード C は [ΔV, V_x[K + i]])
+    /// V_x の列 ((HV + n) × 3、行 HV + i が V_x[K + i + 1]。モード C は ΔV で、後ろに V_x[K + i] の面 (HV + n) × 3)
     pub vxb: wgpu::Buffer,
-    /// x の信号の数 (3: V_x、6: モード C の [ΔV, V])
-    ns: u32,
+    /// x の直達だけの入力の数 (0、モード C は 3: V_x[K + i])
+    nd: u32,
 }
 
 impl Clamp {
@@ -57,15 +58,16 @@ impl Clamp {
             return Err("ref3: クランプの係数の大きさが合いません".into());
         }
         let x = LinearBlock::load(gpu, bd, "x")?;
-        let ns = x.n_sig;
-        if x.n() != n || x.p != 5 || !(ns == 3 || (ns == 6 && x.h == 0)) || x.bits || !x.acc || x.h > hv {
+        let nd = x.n_dir();
+        if x.n() != n || x.p != 5 || x.n_sig != 3 || !(nd == 0 || (nd == 3 && x.h == 0)) || x.bits || !x.acc || x.h > hv {
             return Err("ref3: 線形ブロック x の次元が合いません".into());
         }
         let nc = n.div_ceil(CL_WG);
         let vc = gpu.storage("ref3.vc", 16);
         gpu.write(&vc, 0, &f("vc")?);
-        let vxb = gpu.storage("ref3.vxb", 4 * ns as u64 * (hv + n) as u64);
-        if ns == 3 {
+        // モード C は V_x[K + i] の面を後ろに足す
+        let vxb = gpu.storage("ref3.vxb", 4 * (3 + nd) as u64 * (hv + n) as u64);
+        if nd == 0 {
             let hist = f("vx_hist")?;
             if hist.len() != 3 * hv as usize {
                 return Err("ref3: V_x の履歴の大きさ".into());
@@ -83,7 +85,7 @@ impl Clamp {
             vs: gpu.storage("ref3.vs", 16 * nc as u64),
             vc,
             vxb,
-            ns,
+            nd,
         })
     }
 
@@ -171,7 +173,7 @@ fn main(@builtin(global_invocation_id) g: vec3<u32>, @builtin(local_invocation_i
   let a = cl_scan(lid.x, m);
 {prev}  if (valid) {{
     let v = VS[wid.x].xyz * (1.0 - a.x) + a.yzw;
-    let o = ({hv}u + i) * {ns}u;
+    let o = ({hv}u + i) * 3u;
 {store}  }}
 }}
 "#,
@@ -180,8 +182,7 @@ fn main(@builtin(global_invocation_id) g: vec3<u32>, @builtin(local_invocation_i
             n = self.n,
             hb = self.hb,
             hv = self.hv,
-            ns = self.ns,
-            prev = if self.ns == 6 {
+            prev = if self.nd == 3 {
                 // 前のサンプルの V_x: 1 つ前のスレッドの包含的な走査と同じ式 (先頭のスレッドは VS)
                 "  workgroupBarrier();
   var vp = VS[wid.x].xyz;
@@ -193,20 +194,25 @@ fn main(@builtin(global_invocation_id) g: vec3<u32>, @builtin(local_invocation_i
             } else {
                 ""
             },
-            store = if self.ns == 6 {
-                "    let d = v - vp;
+            store = if self.nd == 3 {
+                format!(
+                    "    let d = v - vp;
     VXB[o] = d.x;
     VXB[o + 1u] = d.y;
     VXB[o + 2u] = d.z;
-    VXB[o + 3u] = vp.x;
-    VXB[o + 4u] = vp.y;
-    VXB[o + 5u] = vp.z;
-"
+    let ov = {dp}u + o;
+    VXB[ov] = vp.x;
+    VXB[ov + 1u] = vp.y;
+    VXB[ov + 2u] = vp.z;
+",
+                    dp = self.x.dir_base(self.hv)
+                )
             } else {
                 "    VXB[o] = v.x;
     VXB[o + 1u] = v.y;
     VXB[o + 2u] = v.z;
 "
+                .to_string()
             }
         )
     }

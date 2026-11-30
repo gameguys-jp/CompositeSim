@@ -824,15 +824,19 @@ def export_ref3(sp, path: str | Path | None, seg: int | None = None, bw: BundleW
     H = max(lag for _, lag in sp.sys_x.taps)
     if H > HV:
         raise ValueError("線形ブロック x の遅れが V_x の履歴より長い")
-    # モード A: V_x の列 (行 j が V_{K+j+1}、タップ (ch, 0)・(ch, 1))。モード C: 行 j が [ΔV_{K+j+1}, V_{K+j}] (遅れ 0、`x_reduced`)
+    # モード A: V_x の列 (行 j が V_{K+j+1}、タップ (ch, 0)・(ch, 1))。モード C: 行 j が ΔV_{K+j+1} (遅れ 0、`x_reduced`) で、
+    # 直達だけの V_{K+j} (係数 `x.dir` = G(1)) は同じ行の並びの面を後ろに置く (gemm_y の後処理で足す。`linear.rs` の `DirEpi`)
+    gdir = None
     if reduce:
-        sx, xbound = sp.x_reduced(reduce)
-        x0, hist = np.zeros(sx.d), np.zeros((0, 6))
+        sx, gdir, xbound = sp.x_reduced(reduce)
+        x0, hist = np.zeros(sx.d), np.zeros((0, 3))
     else:
         sx, xbound = sp.sys_x, 0.0
         x0, hist = sx.steady_state(np.concatenate([sp.V0, sp.V0])), np.tile(sp.V0, (H, 1))
     xd = linear_block(bw, "x", sx, n, Lx, x0, hist, max_terms=_terms(Lx), rec=False)
     bw.scalar("x.acc", 1)
+    if gdir is not None:
+        bw.array("x.dir", gdir)  # (p, 3)
     k = lambda s: f"ref3.{s}"
     bw.array(k("E"), sp.clamp_E)
     bw.array(k("C"), sp.clamp_C)  # (4, 3, B)

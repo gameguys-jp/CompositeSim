@@ -407,14 +407,15 @@ class Ref3Split:
         self._vxb = (frames, out)
         return out
 
-    def x_reduced(self, tol: float) -> tuple[TapSystem, float]:
+    def x_reduced(self, tol: float) -> tuple[TapSystem, np.ndarray, float]:
         """モード C の線形ブロック x: y = G(1) V_k + (差分 ΔV_{k+1} = V_{k+1} − V_k で駆動される系)。
 
         状態 ξ = x − (I − A)^{-1}(B0 + B1) V_k は ξ' = A ξ + (B0 − (I − A)^{-1}(B0 + B1)) ΔV で、出力は C ξ + D0 ΔV + G(1) V_k
         (厳密)。差分の系を ΔV の上限 (`vx_bounds`) の重みで平衡化して縮める (誤差の上限 tol [V]、直流の利得 G(1) はそのまま)。
-        入力は信号 0..2 = ΔV_{k+1}、3..5 = V_k (どちらも遅れ 0。クランプのカーネルが ΔV を f32 の V どうしの引き算で書く)。
+        系の入力は ΔV_{k+1} (信号 0..2、遅れ 0。クランプのカーネルが ΔV を f32 の V どうしの引き算で書く)。V_k の分 G(1) V_k は
+        直達だけなので行列積に入れず、gemm_y の後処理で足す (`x.dir`。窓を 6 本にすると行列積の K が倍になる)。
         V_{k+1} と V_k を別々のタップにして B·V_{k+1} − B·V_k を float32 で求めると、遅いモード (|λ| = 0.999999、ΔV の重みが大きい)
-        が丸めの差を積み上げて 7e-6 V ずれた。先頭 (直流の定常状態、ΔV = 0) の状態は 0。返り値 (系, 上限)。
+        が丸めの差を積み上げて 7e-6 V ずれた。先頭 (直流の定常状態、ΔV = 0) の状態は 0。返り値 (系, G(1) (5 × 3), 上限)。
         """
         sx = self.sys_x
         A, B, C, D = (np.asarray(m, dtype=float) for m in (sx.A, sx.B, sx.C, sx.D))
@@ -425,10 +426,7 @@ class Ref3Split:
         G1 = D0 + D1 + C @ Bt
         _, dv = self.vx_bounds()
         r = reduce_balanced(TapSystem(A, B0 - Bt, C, D0, [(c, 0) for c in range(3)]), dv, tol)
-        rs = r.sys
-        B2 = np.hstack([rs.B, np.zeros((rs.d, 3))])
-        D2 = np.hstack([rs.D, G1])
-        return TapSystem(rs.A, B2, rs.C, D2, [(s, 0) for s in range(6)]), r.bound
+        return r.sys, G1, r.bound
 
     def fac_extra(self, J: int) -> np.ndarray:
         """V_x の分の、変調器の記憶の差 s'[k − 1 − jj] − s'[k − 1] (jj = 1..J−1) の上限 [V] (`export._fac_bound` に足す)。
