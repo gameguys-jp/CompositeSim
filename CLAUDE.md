@@ -45,8 +45,9 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   参照回路 Ref-3 (エンコーダ IC 型: RGB の結合コンデンサとクランプ、同期からのワンショット、fsc の方形波と RC の移相器) の
   Python 側を作り、ngspice・受像機と比べた (PLAN §6.2)。Ref-3 を本番のランタイムに移した (クランプは写像の合成の 2 段の走査、
   V_x の下流は a の出力に足す線形ブロック x、変調器の表は U・V の 2 組。モード A で GPU 1.20 ms、Ref3Model と p-p の 4.9e-7。
-  PLAN §6.2・§9)。Ref-3 のモード C (x は直流の利得 + 差分 ΔV_x で駆動される系を縮める) で GPU 0.91 ms (`--reduce 3e-6` で 0.84 ms)。
-  次は Ref-3 のモード L・実機での計測と Phase 7 の残り。
+  PLAN §6.2・§9)。Ref-3 のモード C (x は直流の利得 + 差分 ΔV_x で駆動される系を縮める) で GPU 0.84 ms (`--reduce 3e-6` も 0.84 ms)。
+  実機では 1 GHz で 14.4 ms で、調速器が 860 MHz を選ぶと 59.94 Hz に間に合わない (PLAN §9)。次は Ref-3 を実機に収めることと
+  モード L、Phase 7 の残り。
 - 決定事項、根拠、ロードマップ、進捗は `docs/PLAN.md` にある。設計判断を変えたときは `docs/PLAN.md` も更新する。
 
 ## コマンド
@@ -380,7 +381,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
     4 行の組を vec4 で、ビットの窓は 4 行の語を vec4<u32> で置いて内側のループでビットを取り出す。ビット単位で同じ
     (`CSRT_GEMM_BV=0` で前の形)。
   - 出力に足す形 (`{name}.acc`、`GemmSpec::acc`): gemm_y が C + 積を書く (Ref-3 の x を a の出力に足す。行列積のブロックだけ)。
-  - 漸化式 (rec_k → scan_fix → rec_free): 状態 ≤ `REC_MAX_D` (8) のとき。係数 (rA・rB・rC・rD・rX0) をシェーダに焼き込み、
+  - 漸化式 (rec_k → scan_fix → rec_free): 状態 ≤ `REC_MAX_D` (9) のとき。係数 (rA・rB・rC・rD・rX0) をシェーダに焼き込み、
     チャンクの中はゼロ状態から回す。チャンクの先頭の状態による分は w · Pc (float64 で作った表) で足す (大きな状態から float32 で回さない)。
     入力の行がチャンクの先頭で 16 B にそろうと (履歴 × 語数と L × 語数が 4 の倍数) rec_k は入力を vec4 で読む。そのため縮めた b は
     チャンク 56 (`export.NATIVE_CHUNK_B`)、受像機の r1・rd はチャンク 20 (`NATIVE_CHUNK_RX`) で履歴を 8 行にそろえる (`_pad_hist`)。

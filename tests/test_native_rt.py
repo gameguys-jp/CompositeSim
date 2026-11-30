@@ -82,7 +82,7 @@ def test_linear_block_matches_sequential(tmp_path, kind, L):
     x0 = rng.standard_normal(A.shape[0])
     hist = rng.standard_normal((H, n_sig))
     bw = BundleWriter()
-    dims = linear_block(bw, "blk", sys, n, L, x0, hist)
+    dims = linear_block(bw, "blk", sys, n, L, x0, hist, rec=False)  # 行列積 (系の状態 9 は REC_MAX_D 以下)
     path = bw.save(tmp_path / "b")
     frames = 3
     sig = rng.standard_normal((frames * n, n_sig))
@@ -145,7 +145,7 @@ def test_linear_block_bits(tmp_path, hold, L, H):
         grp = (np.arange(-H, frames * n) - hold[1]) // hold[0]
         ext = ext[grp - grp[0]]  # 組の中は同じ語
     bw = BundleWriter()
-    dims = linear_block(bw, "blk", sys, n, L, x0, ext[:H], bits=True, scale=scale, R=64, hold=hold)
+    dims = linear_block(bw, "blk", sys, n, L, x0, ext[:H], bits=True, scale=scale, R=64, hold=hold, rec=False)
     assert dims["slots"] == (L + H if hold is None else len(np.unique(grp[: L + H])))
     path = bw.save(tmp_path / "b")
     y, _ = native_rt.linear_run(path, "blk", ext[H:].reshape(frames, n), dims["p"], checked=True)
@@ -180,7 +180,7 @@ def test_linear_block_typed(tmp_path, H):
     hist = np.full(H, 1 | 2, dtype=np.int64)  # 周期の終わり (1 << 5) と違う論理信号、画素なし
     x0 = rng.standard_normal(A.shape[0])
     bw = BundleWriter()
-    dims = linear_block(bw, "blk", sys, n, L, x0, hist.astype(np.uint32), bits=True, scale=scale, typed=(pix, tb, sh, nw))
+    dims = linear_block(bw, "blk", sys, n, L, x0, hist.astype(np.uint32), bits=True, scale=scale, typed=(pix, tb, sh, nw), rec=False)
     assert dims["types"] == 3 and dims["R"] == TYPED_R, dims
     path = bw.save(tmp_path / "b")
     y, _ = native_rt.linear_run(path, "blk", words.astype(np.uint32), dims["p"], checked=True)

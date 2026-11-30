@@ -99,7 +99,9 @@ def chunk_matrices(sys: TapSystem, L: int) -> dict:
     }
 
 
-REC_MAX_D = 8  # 状態がこれ以下のブロックは、チャンクの中を漸化式で回す (`linear_block` の rec)
+# 状態がこれ以下のブロックは、チャンクの中を漸化式で回す (`linear_block` の rec)。9 は Ref-3 のモード C の b (1e-7 で状態 9) を
+# 入れるため (行列積より 3090 Ti で 70 µs、Adreno の 1 GHz で 1.9 ms 速い。8 → 9 で Ref-1・Ref-2・受像機のバンドルは変わらない)
+REC_MAX_D = 9
 TYPED_R = 60  # 画素の種類ごとのスロットのとき、繰り上がりのタイル (チャンク数。gemm_k の 1 ワークグループ)
 TYPED_G = 4  # 種類をそろえる行の組 (gemm_k の 1 スレッドの行)。3 種類が 20 行ずつでも 15 組に入る
 
