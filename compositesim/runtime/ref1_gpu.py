@@ -113,7 +113,8 @@ class DigitalGpu:
         bgate = (self.kind[2 * line] == HalfLine.NORMAL) & (pos >= cfg.burst_start) & (pos < cfg.burst_start + cfg.burst_len)
         bits = torch.full_like(c, const_bits, dtype=torch.int32)
         bits |= sync.int() << self.names.index("sync")
-        bits |= bgate.int() << self.names.index("bgate")
+        if "bgate" in self.names:  # Ref-3 はバーストゲートを IC のワンショット (bf) で作り、映像チップの bgate を使わない
+            bits |= bgate.int() << self.names.index("bgate")
         row = self.row[line]
         px = torch.div(pos - cfg.pic_start, cfg.dot_div, rounding_mode="floor")
         ok = (row >= 0) & (pos >= cfg.pic_start) & (pos < cfg.pic_end)

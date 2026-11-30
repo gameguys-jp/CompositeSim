@@ -699,7 +699,7 @@ def export_ref1(g, path: str | Path | None, seg: int | None = None, bw: BundleWr
     # ---- 線形ブロック ----
     v0 = np.asarray(iv["v0"], dtype=float)
     xA = g.sys_a.steady_state(v0)
-    yA0 = g.sys_a.C @ xA + g.sys_a.D @ v0 + g.off_a
+    yA0 = g.sys_a.C @ xA + g.sys_a.D @ v0 + g.off_a + getattr(g, "ya_extra", 0.0)  # Ref-3 は V_x の分 (線形ブロック x) を足す
     if reduce:
         blocks = ref1_reduced(g, reduce)
     else:
@@ -740,7 +740,7 @@ def export_ref1(g, path: str | Path | None, seg: int | None = None, bw: BundleWr
     coef = g.mod_coef.double().numpy()  # (P, NS, NS, NT, J)
     slots, dims["mod"] = mod_terms(g, reduce)
     k = lambda s: f"ref1.{s}"
-    bw.array(k("mod_pk"), mod_pack(coef, slots), "u32")
+    bw.array(k("mod_pk"), mod_pack(coef, slots), "u32")  # (P · uv, NS, NS, 枠)。uv = 2 なら後ろの P 相が V の表
     bw.array(k("mod_slots"), np.array(slots, dtype=np.int64), "i32")
     bw.array(k("Q0"), g.Q0)
     bw.array(k("ec"), g.ext_const)
@@ -784,7 +784,8 @@ def export_ref1(g, path: str | Path | None, seg: int | None = None, bw: BundleWr
     bw.array(k("ya_hist"), np.tile(yA0, (HY, 1)))
     sc = {"n": n, "HB": HB, "HY": HY, "warm": warm, "seg": seg, "passes": g.passes, "latency": LATENCY, "P": P, "NS": NS, "J": J, "NT": NT, "NV": dims["mod"]["nv"], "R": R, "F": nF, "NN": NN,
               "lo": lo, "inv": inv, "ph0": (g.k - 1) % P, "y_op": g.y_op, "lo0": lo0, "inv0": inv0, "n0": n0s, "lo1": lo1, "inv1": inv1, "n1": n1s,
-              "pw": codes.shape[1], "ph": codes.shape[0], "dac_bits": B, "pix_shift": shift}  # fmt: skip
+              "pw": codes.shape[1], "ph": codes.shape[0], "dac_bits": B, "pix_shift": shift,
+              "uv": int(getattr(g, "uv_tables", 1))}  # fmt: skip
     for nm, v in sc.items():
         bw.scalar(k(nm), v)
     if own:
@@ -793,6 +794,40 @@ def export_ref1(g, path: str | Path | None, seg: int | None = None, bw: BundleWr
         sc,
         dims={nm: {a: b for a, b in d.items() if not isinstance(b, np.ndarray)} for nm, d in dims.items()},
     )
+
+
+def export_ref3(sp, path: str | Path | None, seg: int | None = None, bw: BundleWriter | None = None,
+                chunks: dict[str, int] | None = None) -> dict:  # fmt: skip
+    """Ref-3 の生成側 (`ref3_rt.Ref3Split`) を書く。Ref-1 の分 (`export_ref1`。変調器の表は U と V の 2 組) に、
+    クランプ (`ref3.*`) と線形ブロック x (V_x → a の出力に足す) を足す。モード A だけ。
+
+    クランプ: E (パターン 4)、C (パターン、遅れ 0..2、DAC のビット。論理の電圧を掛けたもの)、フレームの先頭の V_x (vc)、
+    V_x の列 (行 HV + j が V_x[K + j + 1]) の最初の履歴 (vx_hist)、bf・bfr・bff のビットの位置。
+    """
+    own = bw is None
+    bw = BundleWriter() if own else bw
+    dims = export_ref1(sp, None, seg=seg, bw=bw, chunks=chunks)
+    n = sp.n
+    Lx = int((chunks or {}).get("x", divisor_near(n, NATIVE_CHUNK_A)))
+    HV = 4
+    H = max(lag for _, lag in sp.sys_x.taps)
+    if H > HV:
+        raise ValueError("線形ブロック x の遅れが V_x の履歴より長い")
+    xd = linear_block(bw, "x", sp.sys_x, n, Lx, sp.xX0, np.tile(sp.V0, (H, 1)), max_terms=_terms(Lx), rec=False)
+    bw.scalar("x.acc", 1)
+    k = lambda s: f"ref3.{s}"
+    bw.array(k("E"), sp.clamp_E)
+    bw.array(k("C"), sp.clamp_C)  # (4, 3, B)
+    bw.array(k("vc"), np.append(sp.V0, 0.0))
+    bw.array(k("vx_hist"), np.tile(sp.V0, (HV, 1)))
+    S = sp.S
+    for nm, v in {"HV": HV, "bf": S["bf"], "bfr": S["bfr"], "bff": S["bff"], "lags": sp.clamp_C.shape[1]}.items():
+        bw.scalar(k(nm), v)
+    dims["dims"]["x"] = {a: b for a, b in xd.items() if not isinstance(b, np.ndarray)} | {"d": sp.sys_x.d, "d_full": sp.sys_x_full.d}
+    dims["clamp_tail"] = float(sp.clamp_tail)
+    if own:
+        bw.save(path)
+    return dims
 
 
 def export_ref1_light(lm, path: str | Path | None, codes: np.ndarray | None = None, bw: BundleWriter | None = None,
@@ -1070,11 +1105,12 @@ def export_chain(path: str | Path, fs: float, n: int, channel=None, receiver=Non
     """信号源 → 伝送路 → 受像機を 1 つのバンドルに書く。
 
     ref1 (生成側): `Ref1Gpu` (device="cpu") なら Ref-1 の回路、`LightModel` なら軽い版 (モード L、最初の画素は ref1_codes)、
-    `Ref2Split` なら Ref-2 (最初の画素は ref1_codes のパレットの番号)、None ならホストから渡す。
+    `Ref2Split` なら Ref-2 (最初の画素は ref1_codes のパレットの番号)、`Ref3Split` なら Ref-3、None ならホストから渡す。
     reduce: Ref-1 の線形ブロックを縮める (モード C、`export_ref1`)。
     """
     from ..circuit.ref1_light import LightModel
     from .ref2_rt import Ref2Split
+    from .ref3_rt import Ref3Split
 
     bw = BundleWriter()
     out = {"source": "ref1" if ref1 is not None else "host"}
@@ -1087,6 +1123,11 @@ def export_chain(path: str | Path, fs: float, n: int, channel=None, receiver=Non
         elif isinstance(ref1, Ref2Split):
             out["source"] = "ref2"
             out["ref2"] = export_ref2(ref1, None, bw=bw, pix=ref1_codes)
+        elif isinstance(ref1, Ref3Split):
+            if reduce:
+                raise NotImplementedError("Ref-3 の縮約 (モード C) はまだ")
+            out["source"] = "ref3"
+            out["ref1"] = export_ref3(ref1, None, bw=bw, chunks=ref1_chunks)
         else:
             out["ref1"] = export_ref1(ref1, None, bw=bw, reduce=reduce, chunks=ref1_chunks)
     out["ch"] = export_channel(None, fs, channel, n, bw=bw)

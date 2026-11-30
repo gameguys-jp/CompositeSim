@@ -43,7 +43,9 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   ref1.mod 3.34 → 2.77 ms、Adreno で表が大きいとき出力段の F 群のまとめて読む行を 4 にして F 群 1.88 → 1.43 ms。
   漸化式の rec_k の内側のループを 8 行までにして、モード C は 59.94 Hz で 600 フレームすべて間に合う (3 回。前は 22〜28 が落ちた)。
   参照回路 Ref-3 (エンコーダ IC 型: RGB の結合コンデンサとクランプ、同期からのワンショット、fsc の方形波と RC の移相器) の
-  Python 側を作り、ngspice・受像機と比べた (PLAN §6.2)。次は Ref-3 の本番のランタイムと Phase 7 の残り。
+  Python 側を作り、ngspice・受像機と比べた (PLAN §6.2)。Ref-3 を本番のランタイムに移した (クランプは写像の合成の 2 段の走査、
+  V_x の下流は a の出力に足す線形ブロック x、変調器の表は U・V の 2 組。モード A で GPU 1.20 ms、Ref3Model と p-p の 4.9e-7。
+  PLAN §6.2・§9)。次は Ref-3 のモード C と Phase 7 の残り。
 - 決定事項、根拠、ロードマップ、進捗は `docs/PLAN.md` にある。設計判断を変えたときは `docs/PLAN.md` も更新する。
 
 ## コマンド
@@ -58,6 +60,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   - モード L (`test_ref1_light.py`) は係数を `out/cache` に保存して使い回す。なければ作成に 2 分ほど (非線形の鎖を数フレーム)。
   - 軽い受像機 (`test_receiver_light.py`) は 10 秒ほど。縮約の単体 (`test_reduce.py`) は数秒。本番のランタイムのテスト (`test_native_rt.py`) は 1 分ほど (cargo がなく DLL もなければスキップ。CUDA 版との比較は CUDA がなければスキップ)。
     Ref-2 の本番の試験は Ref2Model の 2 フレームを `out/cache` に保存して使い回す (なければ 1 分ほど)。
+    Ref-3 の本番の試験は Ref3Model の 2 フレーム (`scenario.ref3_run`) を同じく保存する (なければ 2 分ほど)。
     リンクの試験は `native/tv` を初回に cargo でビルドする (数分)。gcc がなければ C の例とリンクの試験はスキップ。
   - Ref-2 (`test_ref2.py`) は出力段の表と 1 フレームを `out/cache` に保存して使い回す (なければ 1 分ほど)。
   - Ref-3 (`test_ref3.py`) は変調器の表 2 組・出力段の表・1 フレームを `out/cache` に保存して使い回す (なければ 10 分ほど)。
@@ -100,6 +103,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
     パイプライン (`--emu-ms`、既定 8 ms のエミュレータの時間をはさむ) で CPU が止まる時間を表示する。`--backend vulkan|dx12`。
   - `--anim`: Ref-1 の鎖で、動く四角の画素を毎フレーム渡し (`set_pixels`)、表示を読み (`read_rgba`)、`anim.gif` を出す。
   - `--source ref2`: Ref-2 の鎖 (`--native` だけ)。`--pattern palette` でパレットの全色、ほかの絵はパレットの最も近い色にする。
+  - `--source ref3`: Ref-3 の鎖 (`--native` だけ、モード A だけ)。
   - `--reduce [TOL]`: モード C。Ref-1 の線形ブロックを平衡化で縮め、変調器の表の弱い項を 16 ビットにするか落としたバンドルにする
     (誤差の上限 TOL [V]、既定 1e-7)。
   - `--light [DS]`: モード L。生成側を灰色の絵のまわりで線形化したバンドルにする (遅いモードの数 DS、既定 10)。
@@ -240,6 +244,16 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   MOD_U・MOD_V のブロックに分けられない (変調器の出力で 2 % 違った)。ブロックの境界は理想バッファ・理想電源にする。
 - 表のキャッシュのキーはブロックの回路の SPICE の文を含む (定数を変えると作り直す)。ngspice の回路全体ではクランプを B 電源
   (`clamp_spice_lines`) で足し、積分は Gear 法 (台形法は副搬送波のエッジで刻みが詰まって止まる)。
+- 本番のランタイム (`runtime/ref3_rt.py` の `Ref3Split` → `export.export_ref3` → `ref1.rs` + `native/runtime/src/ref3.rs`。PLAN §6.2):
+  - Ref-1 の分け方と同じ属性を持つ (`export_ref1` をそのまま使い、クランプ (`ref3.*`) と線形ブロック x を足す)。分けた形は
+    `Ref3Split.simulate` (float64 の逐次) で Ref3Model と 1e-9 で一致させる。先頭は Ref-1 と同じくフレームの境目 + LATENCY。
+  - bf はタイミングのビット 3 つ (値 bf、立ち上がりの印 bfr、立ち下がりの印 bff)。DigitalGpu の bgate は使わない (`static` は bgate がなくてよい)。
+  - クランプ: V_{k+1} = (1 − E_p) V_k + R_k。DAC のロジックの RC は遅れ 2 までのタップに畳む (`clamp_tail` を確かめる)。GPU では写像
+    (E, R) の合成を 2 段で走査する (ビットのカーネルに融合した 256 サンプルの合成 CA → `ref3.cl2` (1 ワークグループ) → `ref3.cl3`)。
+    写像の式 (`cl_map`) と `Ref3Split.clamp_maps` をそろえる。VXB の行 HV + j が V_x[K + j + 1]。
+  - 線形ブロック x (V_x → a の出力 [s_u, s_v, q0, q1, r] に足す、`x.acc` = 1、行列積だけ)。a の出力の最初の履歴 (ya_hist) には
+    x の分 (`ya_extra`) を足す。V_x が OUT の F 群や直達に効く回路にしたら、分け方を直す (`Ref3Split` が止める)。
+  - 変調器の表は 2 組 (`ref1.uv` = 2、表の位相の並び 2P の後ろが V)。U と V の表の格子 (lo・step・NS・J) は同じにする。
 
 ## 受像機・伝送路の規約 (`receiver/`、`channel.py`、`scenario.py`)
 
@@ -356,6 +370,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
     a.gemm_k が 5 倍遅かった)。B は列を 4 本ずつ詰めた写し (`KCV`・`TPV`、余りの列は 0) から vec4 で読み、f32 の A は
     4 行の組を vec4 で、ビットの窓は 4 行の語を vec4<u32> で置いて内側のループでビットを取り出す。ビット単位で同じ
     (`CSRT_GEMM_BV=0` で前の形)。
+  - 出力に足す形 (`{name}.acc`、`GemmSpec::acc`): gemm_y が C + 積を書く (Ref-3 の x を a の出力に足す。行列積のブロックだけ)。
   - 漸化式 (rec_k → scan_fix → rec_free): 状態 ≤ `REC_MAX_D` (8) のとき。係数 (rA・rB・rC・rD・rX0) をシェーダに焼き込み、
     チャンクの中はゼロ状態から回す。チャンクの先頭の状態による分は w · Pc (float64 で作った表) で足す (大きな状態から float32 で回さない)。
     入力の行がチャンクの先頭で 16 B にそろうと (履歴 × 語数と L × 語数が 4 の倍数) rec_k は入力を vec4 で読む。そのため縮めた b は

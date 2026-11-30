@@ -56,6 +56,8 @@ pub struct GemmSpec {
     /// bits の窓の語も 4 行ずつ vec4<u32> で置き、ビットは内側のループで取り出す (Adreno では vec4 の成分を選んで
     /// ワークグループのメモリに書くのが遅い。PLAN §9)。結果はビット単位で同じ
     pub bvec: bool,
+    /// 出力 C に足す (書き換えずに C + 積。Ref-3 の線形ブロック x を a の出力に足す)
+    pub acc: bool,
 }
 
 /// 窓を画素の種類ごとのスロットにした行列積 (bits のみ。`compositesim/runtime/export.py` の `window_plan`)。
@@ -562,13 +564,14 @@ pub fn gemm_src(g: &GemmSpec) -> String {
                     let o = (0..4).map(|q| format!("tpt(s, col + {q}u)")).collect::<Vec<_>>().join(", ");
                     add.push(format!(" + vec4<f32>({o})"));
                 }
+                let o = format!("({}u + s * {}u + col) / 4u", g.c_base, g.ldc);
+                // acc なら C に足す (そうでなければ前と同じシェーダの文字列)
+                let st = if g.acc { format!("let o = {o};\n      C[o] = C[o] + ") } else { format!("C[{o}] = ") };
                 let _ = writeln!(
                     s,
-                    "  {{\n    let s = {};\n    let col = n0 + tx * 4u + {}u;\n    if (s < M && col < N) {{ C[({}u + s * {}u + col) / 4u] = vec4<f32>({v}){}; }}\n  }}",
+                    "  {{\n    let s = {};\n    let col = n0 + tx * 4u + {}u;\n    if (s < M && col < N) {{ {st}vec4<f32>({v}){}; }}\n  }}",
                     srow(&format!("ty * 4u + {}u", row_off(i, tym))),
                     row_off(4 * j4, txn),
-                    g.c_base,
-                    g.ldc,
                     add.concat()
                 );
             }
@@ -577,13 +580,13 @@ pub fn gemm_src(g: &GemmSpec) -> String {
         for i in 0..tm {
             for j in 0..tn {
                 let off = if g.off_p > 0 { format!(" + OFF[col % {}u]", g.off_p) } else { String::new() };
+                let o = format!("{}u + s * {}u + col", g.c_base, g.ldc);
+                let st = if g.acc { format!("let o = {o};\n      C[o] = C[o] + ") } else { format!("C[{o}] = ") };
                 let _ = writeln!(
                     s,
-                    "  {{\n    let s = {};\n    let col = n0 + tx * 4u + {}u;\n    if (s < M && col < N) {{ C[{}u + s * {}u + col] = c{i}_{j}{off}{}; }}\n  }}",
+                    "  {{\n    let s = {};\n    let col = n0 + tx * 4u + {}u;\n    if (s < M && col < N) {{ {st}c{i}_{j}{off}{}; }}\n  }}",
                     srow(&format!("ty * 4u + {}u", row_off(i, tym))),
                     row_off(j, txn),
-                    g.c_base,
-                    g.ldc,
                     pt("col")
                 );
             }
@@ -732,6 +735,8 @@ pub struct LinearBlock {
     rec: Option<RecCoef>,
     /// 窓を画素の種類ごとのスロットにした (`TypedSpec`)
     typed: Option<TypedBlk>,
+    /// 出力を書き換えずに足す (`{name}.acc`、行列積のブロックだけ。`GemmSpec::acc`)
+    pub acc: bool,
 }
 
 /// 種類のスロットのブロックの表 (gemm_k: タイルの中の並べ替え、gemm_y: 種類ごとに並べた行の枠)。
@@ -993,6 +998,10 @@ impl LinearBlock {
         } else {
             None
         };
+        let acc = bd.scalar(&k("acc")).unwrap_or(0.0) != 0.0;
+        if acc && rec.is_some() {
+            return Err(format!("{name}: 出力に足すのは行列積のブロックだけ"));
+        }
         let typed = match ntp {
             Some(nt) => {
                 if !bits || hold.is_some() || rec.is_some() {
@@ -1063,6 +1072,7 @@ impl LinearBlock {
             e: gpu.storage(&k("e"), f * t as u64 * c.max(1) as u64),
             rec,
             typed,
+            acc,
         })
     }
 
@@ -1194,6 +1204,7 @@ impl LinearBlock {
                 z0: false,
                 typed: self.typed.as_ref().map(|tb| tb.spec_k.clone()),
                 bvec: gemm_bvec(),
+                acc: false,
             };
             let mut g1 = g1;
             let kc = if g1.bvec { self.kcv.as_ref().ok_or("gemm_k: KCV がない")? } else { &self.kc };
@@ -1236,6 +1247,7 @@ impl LinearBlock {
             z0: self.c > 0 && commit,
             typed: self.typed.as_ref().map(|tb| tb.spec_y.clone()),
             bvec: gemm_bvec(),
+            acc: self.acc,
         };
         let mut g2 = g2;
         (g2.txn, g2.ty, g2.tm, g2.tn) = gemm_shape("CSRT_GEMM_Y", self.l * self.p, false);

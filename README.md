@@ -19,7 +19,7 @@
   エミュレータ向けの C ABI (`native/runtime/include/compositesim_rt.h`) で、毎フレームの画素を渡して表示を読む。
 - **参照回路**: Ref-1 (教科書的な構成: 水晶発振、カウンタ、ギルバートセルの変調器、エミッタフォロワの出力段)、
   Ref-2 (デジタル位相選択型: 6fsc の両エッジで 12 相、DAC)、
-  Ref-3 (エンコーダ IC 型: RGB の結合コンデンサとクランプ、同期からのワンショット、fsc の方形波と RC の移相器。Python 側のみ)。
+  Ref-3 (エンコーダ IC 型: RGB の結合コンデンサとクランプ、同期からのワンショット、fsc の方形波と RC の移相器。本番はモード A のみ)。
 - **動作モード**: 回路そのまま (A)、忠実さを保った縮約 (C)、灰色の絵のまわりで線形化した軽い版 (L)、
   画素だけを TCP で送って別の PC で鎖全体を回す「リンク」(`native/link` → `native/tv`)。
 
@@ -67,7 +67,7 @@ python -m compositesim roundtrip --pattern bars75 --timing 240p --yc comb --out 
 python -m compositesim receive --source ref1 --ch length=150 --ch r_source=37.5 --ch r_load=150
 
 # 本番のランタイム (Rust + wgpu) で鎖全体を回し、時間を測る。--out/bundle にバンドルを書く
-#   モード C は --reduce、モード L は --light、Ref-2 は --source ref2
+#   モード C は --reduce、モード L は --light、Ref-2・Ref-3 は --source ref2・ref3
 python -m compositesim runtime --native --yc comb --reduce --out out/runtime
 
 # 線形ブロックを ngspice と比べる
@@ -90,8 +90,8 @@ ngspice、CUDA、cargo、gcc がない環境では、それを使う試験は自
 ## 状態
 
 Phase 1〜6 (規格・回路コンパイラ・非線形・発振器・受像機と伝送路・実時間ランタイム) は完了。Phase 7 は、
-エミュレータ組み込み API、Ref-2、動作モード (C・L・リンク)、携帯機での計測、Ref-3 (エンコーダ IC 型) の Python 側まで進んでいる。
-Ref-3 の本番のランタイム、研究枠、FPGA + ADC による校正は未着手。詳細は [`docs/PLAN.md`](docs/PLAN.md)。
+エミュレータ組み込み API、Ref-2、動作モード (C・L・リンク)、携帯機での計測、Ref-3 (エンコーダ IC 型。本番はモード A) まで進んでいる。
+Ref-3 のモード C、研究枠、FPGA + ADC による校正は未着手。詳細は [`docs/PLAN.md`](docs/PLAN.md)。
 
 ## ライセンス
 

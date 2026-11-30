@@ -1136,6 +1136,129 @@ def test_ref1_480i_frame_phase(tmp_path, reduce):
     assert np.abs(np.asarray(y1) - np.asarray(y2).reshape(frames, n)).max() < 1e-5
 
 
+# ---- Ref-3 (エンコーダ IC 型) ----
+
+
+def _ref3_picture(model) -> np.ndarray:
+    """明るさの違う帯の絵 (カラーバー・白・黒と雑音の帯)。結合コンデンサの電圧 (クランプの V_x) が 0〜5 mV で大きく動く。"""
+    from compositesim.patterns import color_bars
+
+    H, W = model.gen.timing.height, model.gen.cfg.width_px
+    img = color_bars(W, H, 0.75)
+    img[H // 3 : 2 * H // 3] = 1.0
+    img[2 * H // 3 :] = 0.0
+    img[2 * H // 3 + 20 : 2 * H // 3 + 40] = np.random.default_rng(5).random((20, W, 3))
+    return model.gen.quantize(img)
+
+
+@pytest.fixture(scope="module")
+def ref3_setup(tmp_path_factory):
+    """Ref-3 のモデル、画素のコード、本番の形に分けたもの (`Ref3Split`、鎖と同じ先頭)、生成側だけのバンドル。"""
+    from compositesim.circuit.ref1_sim import oscillator_grid
+    from compositesim.circuit.ref3_sim import Ref3Model
+    from compositesim.runtime.export import export_ref3
+    from compositesim.runtime.ref1_gpu import LATENCY
+    from compositesim.runtime.ref3_rt import Ref3Split
+    from compositesim.timing import ntsc_240p
+
+    T, _ = oscillator_grid()
+    model = Ref3Model(ntsc_240p(), T)
+    codes = _ref3_picture(model)
+    vt = model.gen.video_timing(1.0 / (8 * T))
+    sp = Ref3Split(model, vt.samples_per_frame, codes, start=vt.frame_offset(0) + LATENCY)
+    path = tmp_path_factory.mktemp("ref3")
+    export_ref3(sp, path)
+    return model, codes, sp, path
+
+
+def test_ref3_split_matches_model(ref3_setup):
+    """本番の形に分けたもの (bf を値・立ち上がり・立ち下がりの 3 ビットにした線形ブロック a、クランプの漸化式 (DAC の RC はタップに
+    畳む)、V_x → 線形ブロック x、U と V で別の変調器の表、F 群) を float64 で逐次に解くと、Ref3Model (表) と一致する。"""
+    model, codes, sp = ref3_setup[:3]
+    tm = model.gen.timing
+    n = (tm.active_lines[0] + 8) * tm.samples_per_line  # 同期・バースト (bf)・クランプと、映像の最初のライン
+    assert sp.clamp_tail < 1e-15 and sp.sys_x.d < sp.sys_x_full.d
+    y, det = sp.simulate(codes, n, detail=True)
+    r = model.simulate(sp.start, n, codes, method="table")
+    assert np.abs(r.vx).max() > 1e-4  # V_x が実際に動く
+    assert np.abs(det["vx"].T - r.vx).max() < 1e-15
+    assert np.abs(det["s"].T - r.vs).max() < 1e-12
+    assert np.abs(y - r.y).max() < 1e-9  # 実測 1.5e-11
+
+
+def test_ref3_native_matches_model(ref3_setup):
+    """本番のランタイム (WGSL、クランプは 2 段の走査、固定点 2 回、float32) の最初の 2 フレームが、Ref3Model (float64、表) と
+    一致する。1 回目の Ref3Model は 2 フレームで 2 分ほど (out/cache に保存)。"""
+    from compositesim.runtime.ref1_gpu import LATENCY
+    from compositesim.scenario import ref3_run
+
+    model, codes, sp, path = ref3_setup
+    yr = ref3_run(model, codes, 2, start=sp.start).reshape(-1)
+    y, info = native_rt.ref1_run(path, 2, sp.n, checked=True)
+    assert info["oor"] == [[0, 0], [0, 0]]
+    e = np.abs(y.reshape(-1)[LATENCY:] - yr[:-LATENCY])  # 出力は LATENCY サンプル遅れ
+    assert e.max() / np.ptp(yr) < 2e-6  # 実測 4.9e-7 (6.8e-7 V。クランプを止めると 3.5e-3 V 違う)
+
+
+def test_ref3_chain_matches_host_source(ref3_setup, tmp_path):
+    """Ref-3 の鎖 (生成側 → 受像機) の表示が、同じ生成側の出力をホストから渡した鎖とビット単位で同じ。画素は毎フレーム渡す
+    (DAC のコード u16 と RGBA8 のどちらでもよい)。"""
+    from compositesim.receiver import ReceiverConfig
+    from compositesim.runtime.export import export_chain
+
+    model, codes, sp = ref3_setup[:3]
+    fsc = 1.0 / (8 * model.T)
+    vt = model.gen.video_timing(fsc)
+    rcfg = ReceiverConfig.for_timing(vt, width=640, picture=model.gen.picture_window(fsc), yc="comb")
+    n, fs = sp.n, 1.0 / model.T
+    d = export_chain(tmp_path / "gen", fs, n, receiver=rcfg, ref1=sp)
+    assert d["source"] == "ref3"
+    export_chain(tmp_path / "host", fs, n, receiver=rcfg)
+    bits = model.gen.cfg.dac_bits
+    top = (1 << bits) - 1
+    frames = [_moving_box(codes, f) for f in range(3)]
+    rgba = np.full((3, *codes.shape[:2], 4), 255, np.uint8)
+    rgba[..., :3] = np.round(np.stack(frames) * 255 / top)
+    y, _ = native_rt.ref1_run(tmp_path / "gen", 3, n, pixels=rgba)
+    a, b = native_rt.NativeChain(tmp_path / "gen"), native_rt.NativeChain(tmp_path / "host")
+    assert a.pixel_size() == (codes.shape[1], vt.height, bits) and not a.host_source
+    for f in range(3):
+        a.set_pixels(rgba[f] if f % 2 else _code16(frames[f], bits))
+        a.step()
+        b.step(y[f])
+    ya, yb = a.yuv(), b.yuv()
+    assert np.abs(ya).max() > 50 and np.array_equal(ya, yb)
+    inf = a.info()
+    assert inf["oor_mod_total"] == 0 and inf["oor_out_total"] == 0
+    a.close()
+    b.close()
+
+
+def test_ref3_480i_frame_phase(tmp_path):
+    """480i の Ref-3: U と V の別の表でも、処理の先頭の相 (`FramePhase`) で、1 フレームずつ回すと 2 フレームずつ回すのと同じ出力
+    (float32 の範囲)。"""
+    from compositesim.circuit.ref1_sim import oscillator_grid
+    from compositesim.circuit.ref3_sim import Ref3Model
+    from compositesim.runtime.export import export_ref3
+    from compositesim.runtime.ref1_gpu import LATENCY
+    from compositesim.runtime.ref3_rt import Ref3Split
+    from compositesim.timing import ntsc_480i
+
+    T, _ = oscillator_grid()
+    model = Ref3Model(ntsc_480i(), T)
+    codes = _ref3_picture(model)
+    vt = model.gen.video_timing(1.0 / (8 * T))
+    n = vt.samples_per_frame
+    assert n % 8 == 4
+    start = vt.frame_offset(0) + LATENCY
+    for m in (1, 2):
+        export_ref3(Ref3Split(model, m * n, codes, start=start), tmp_path / f"f{m}")
+    frames = 4
+    y1, _ = native_rt.ref1_run(tmp_path / "f1", frames, n)
+    y2, _ = native_rt.ref1_run(tmp_path / "f2", frames // 2, 2 * n)
+    assert np.abs(y1 - y2.reshape(frames, n)).max() < 1e-5
+
+
 # ---- G1 を 1 ブロック先に送るパイプライン ----
 
 

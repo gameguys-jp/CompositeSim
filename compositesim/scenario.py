@@ -150,6 +150,30 @@ def ref2_run(model, pix: np.ndarray, frames: int, cache: bool = True, log=None) 
     return x
 
 
+def ref3_run(model, codes: np.ndarray, frames: int, start: int = 0, cache: bool = True, log=None) -> np.ndarray:
+    """Ref-3 (`Ref3Model`、表で計算) を、絶対サンプル start の直流の定常状態から frames フレーム ((frames, n) [V])。
+
+    本番のランタイム (`export.export_ref3`) の最初のフレームと同じ始め方 (検証用)。結果は `out/cache` に保存する
+    (キーは回路のブロックの SPICE の文と、画素・格子・デジタル部の設定)。
+    """
+    from .circuit.ref3_sim import CACHE_DIR, _hash
+
+    codes = np.asarray(codes, dtype=np.int64)
+    n = model.gen.video_timing(1.0 / (8 * model.T)).samples_per_frame
+    r = model.ref
+    key = _hash("ref3-run-v1", repr(r.p), r.l1().to_spice(), r.out().to_spice(), r.mod_u().to_spice(), r.mod_v().to_spice(),
+                r.t_bf_delay, r.t_bf_width, model.T, model.gen.cfg, codes.tobytes(), frames, start)  # fmt: skip
+    path = CACHE_DIR / f"ref3run_{key}.npy"
+    if cache and path.exists():
+        return np.load(path)
+    (log or (lambda *_: None))(f"Ref-3 の {frames} フレームを計算中…")
+    x = model.simulate(start, frames * n, codes, method="table").y.reshape(frames, n)
+    if cache:
+        CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        np.save(path, x)
+    return x
+
+
 def ref2_frames(model, pix: np.ndarray, n_frames: int, log=None) -> Iterator[np.ndarray]:
     """Ref-2 の 1 フレームを n_frames 回繰り返す (240p だけ。`ref1_frames` と同じ)。"""
     if model.gen.timing.lines_per_frame % 2:

@@ -81,6 +81,8 @@ pub(crate) struct Consts {
     pub(crate) n1: u32,
     pub(crate) dac_bits: u32,
     pub(crate) pix_shift: u32,
+    /// 変調器の表の組の数: 1 (Ref-1。V は U の表を位相 +2 で引く) か 2 (Ref-3。表の位相の並び 2P の後ろ半分が V)
+    pub(crate) uv: u32,
 }
 
 /// 画素の形式 (`set_pixels`)。
@@ -130,6 +132,8 @@ pub struct Ref1 {
     pub fused: bool,
     /// 処理の先頭の副搬送波の相 (n が P の倍数でない 480i で、処理ごとに n mod P 進む。変調器のカーネルが FP[0] を足す)
     fp: crate::ref2::FramePhase,
+    /// Ref-3 の RGB の入力のクランプと線形ブロック x (`ref3.rs`)
+    clamp: Option<crate::ref3::Clamp>,
 }
 
 impl Ref1 {
@@ -163,7 +167,11 @@ impl Ref1 {
             n1: u("n1")?,
             dac_bits: u("dac_bits")?,
             pix_shift: u("pix_shift")?,
+            uv: u("uv").unwrap_or(1),
         };
+        if !(1..=2).contains(&k.uv) {
+            return Err("ref1: 変調器の表の組の数は 1 か 2".into());
+        }
         if 3 * k.dac_bits > 16 || k.pix_shift + 3 * k.dac_bits > 32 {
             return Err("ref1: 画素のビットの位置が想定外".into());
         }
@@ -177,7 +185,7 @@ impl Ref1 {
             return Err("ref1: 線形ブロックの次元が合いません".into());
         }
         let pk = bd.shape("ref1.mod_pk")?;
-        if pk != [k.p as usize, k.ns as usize, k.ns as usize, 4 * k.nv as usize] {
+        if pk != [(k.uv * k.p) as usize, k.ns as usize, k.ns as usize, 4 * k.nv as usize] {
             return Err("ref1: 変調器の表の大きさが合いません".into());
         }
         mod_slots(&k, bd)?;
@@ -192,12 +200,14 @@ impl Ref1 {
         let src_mod = mod_src(&k, bd, mtex, fp.moves())?;
         let pkv = bd.u32("ref1.mod_pk")?;
         let (coef, coef_tex) = if mtex {
-            (None, Some(gpu.table_tex_u32("mod_pk", k.ns * k.nv, k.p * k.ns, &pkv)?))
+            (None, Some(gpu.table_tex_u32("mod_pk", k.ns * k.nv, k.uv * k.p * k.ns, &pkv)?))
         } else {
             (Some(gpu.upload("mod_pk", &pkv)), None)
         };
         let (src_out, out_wg, fused) = out_kernels(&k, bd, "ref1", OutIn::Ref1, &nb, gpu.tex_tables, gpu.adreno)?;
         let (tab, tab_tex) = out_table(gpu, &k, &f("tab")?)?;
+        // Ref-3: RGB の入力のクランプと線形ブロック x
+        let clamp = if bd.has("ref3.E") { Some(crate::ref3::Clamp::load(gpu, bd, k.n, k.hb, k.dac_bits, k.pix_shift)?) } else { None };
         Ok(Ref1 {
             n: k.n,
             passes: k.passes,
@@ -229,6 +239,7 @@ impl Ref1 {
             out_wg,
             fused,
             fp,
+            clamp,
             a,
             b,
             nb,
@@ -241,11 +252,22 @@ impl Ref1 {
         let k = &self.k;
         let n = k.n;
         let mut prog = Program::default();
-        // 1. ビット
-        let p = pipes.get(gpu, "ref1.bits", &bits_src(k))?;
-        prog.dispatch(gpu, "ref1.bits", &p, &[&self.tbits, &self.pix, &self.pix_in.raw, &self.pix_in.pal, &self.pix_in.fmt, &self.bits], [n.div_ceil(256), 1, 1]);
-        // 2. 線形ブロック a
+        // 1. ビット (Ref-3 はクランプの写像のワークグループの合成も)
+        let mut bufs: Vec<&wgpu::Buffer> = vec![&self.tbits, &self.pix, &self.pix_in.raw, &self.pix_in.pal, &self.pix_in.fmt, &self.bits];
+        let src = match &self.clamp {
+            Some(cl) => {
+                bufs.push(&cl.ca);
+                crate::ref3::bits_clamp_src(n, k.hb, k.dac_bits, k.pix_shift, &code_src(k.dac_bits), cl.map_src())
+            }
+            None => bits_src(k),
+        };
+        let p = pipes.get(gpu, "ref1.bits", &src)?;
+        prog.dispatch(gpu, "ref1.bits", &p, &bufs, [n.div_ceil(256), 1, 1]);
+        // 2. 線形ブロック a (Ref-3 はクランプの V_x → 線形ブロック x を足す)
         prog.append(self.a.program(gpu, pipes, &self.bits, k.hb, &self.ya, k.hy, Some(&self.offa))?);
+        if let Some(cl) = &self.clamp {
+            prog.append(cl.program(gpu, pipes, &self.bits, &self.ya, k.hy)?);
+        }
         // 3. 変調器
         let p = pipes.get(gpu, "ref1.mod", &self.src_mod)?;
         let mut bufs: Vec<&wgpu::Buffer> = vec![&self.ya, &self.bits];
@@ -290,6 +312,9 @@ impl Ref1 {
         copy_within(&mut prog, &self.bits, n, 0, k.hb)?;
         copy_within(&mut prog, &self.ya, 5 * n, 0, 5 * k.hy)?;
         copy_within(&mut prog, &self.kw, 4 * n, 0, 4 * k.warm)?;
+        if let Some(cl) = &self.clamp {
+            cl.history(&mut prog)?;
+        }
         prog.defer(&self.qt, 0, &self.qh, 0, 3 * k.warm);
         let nl_off = if self.fused { nseg * self.nb.c } else { 4 * (n - 1) };
         prog.defer(&self.nout, nl_off, &self.nl, 0, 4);
@@ -586,7 +611,7 @@ fn main(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) wid
             r#"      let s0 = sp{j};
       let s1 = sp{jm};
       let fac = vec4<f32>({f});
-      let ph = (u32(k + 1) + {ph0}u{fpa} + {w2}u + P - 1u) % P;
+      let ph = {ph};
       let u0 = (s0 - LO) * INV;
       oor = oor || u0 < 1.0 || u0 > f32(NS - 2);
       let i0 = clamp(i32(floor(u0)), 1, NS - 3);
@@ -600,9 +625,13 @@ fn main(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) wid
           {base}"#,
             jm = j - 1,
             f = fac.join(", "),
-            ph0 = k.ph0,
-            fpa = if fp { " + FP[0]" } else { "" },
-            w2 = 2 * w,
+            ph = if k.uv == 2 {
+                // U と V で別の表 (後ろの P 相が V)
+                format!("(u32(k + 1) + {}u{} + P - 1u) % P + {}u", k.ph0, if fp { " + FP[0]" } else { "" }, w * k.p)
+            } else {
+                // V は U の表を位相 +2 で引く
+                format!("(u32(k + 1) + {}u{} + {}u + P - 1u) % P", k.ph0, if fp { " + FP[0]" } else { "" }, 2 * w)
+            },
             base = if tex {
                 format!("let tr = i32(ph) * NS + i0 - 1 + ia;\n          let tc = (i1 - 1 + ib) * {};", k.nv)
             } else {

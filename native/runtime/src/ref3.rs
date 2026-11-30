@@ -1,0 +1,277 @@
+//! Ref-3 (エンコーダ IC 型) の生成側の追加分 (`compositesim/runtime/ref3_rt.py` の `Ref3Split`、`export.export_ref3`)。
+//!
+//! Ref-1 の鎖 (`ref1.rs`) に、RGB の入力の結合コンデンサとクランプ (CL) と、その出力 V_x を a の出力に足す線形ブロック x
+//! を足す。変調器の表が U と V の 2 組になるのは `ref1.rs` の側 (`Consts::uv`)。
+//!
+//! クランプ: チャンネルごとに V_{k+1} = (1 − E_p) V_k + R_k。パターン p (0 外、1 中、2 入り、3 出) は語の bf・bfr・bff、
+//! R_k は遅れ 0..2 の語の DAC のコードのビットの線形結合 (係数はパターンごと、3 チャンネルで同じ)。写像 (E, R) の合成
+//! (先に a、後に b) は E = E_a + E_b − E_a E_b、R = R_a (1 − E_b) + R_b。
+//! 1. ビットのカーネル (`ref1.bits` に融合): 256 サンプルのワークグループの中の合成 → CA[チャンク]
+//! 2. `ref3.cl2` (1 ワークグループ): CA を処理の先頭の V_x (VC) から走査し、チャンクの先頭の V_x (VS) と次の処理の VC を書く
+//! 3. `ref3.cl3` (チャンクごと): 写像を作り直してワークグループの中で走査し、V_x[K + i + 1] を VXB の行 HV + i に書く
+//!    (チャンクの終わりの値は 2 の次のチャンクの先頭とビット単位で同じ式)。
+
+use std::fmt::Write as _;
+
+use crate::bundle::Bundle;
+use crate::gpu::{Gpu, Pipelines, Program, Res};
+use crate::linear::{copy_within, LinearBlock};
+use crate::ref1::lit;
+
+/// クランプの走査のワークグループの大きさ (ビットのカーネルと同じ)
+pub const CL_WG: u32 = 256;
+
+pub struct Clamp {
+    /// V_x の列の履歴の行数
+    pub hv: u32,
+    n: u32,
+    nc: u32,
+    hb: u32,
+    src_map: String,
+    /// 線形ブロック x (V_x → a の出力に足す)
+    pub x: LinearBlock,
+    /// チャンクの写像の合成 (vec4: E, R0, R1, R2)
+    pub ca: wgpu::Buffer,
+    /// チャンクの先頭の V_x (vec4)
+    vs: wgpu::Buffer,
+    /// 処理の先頭の V_x (vec4)。cl2 が次の処理の分に書き換える
+    vc: wgpu::Buffer,
+    /// V_x の列 ((HV + n) × 3、行 HV + i が V_x[K + i + 1])
+    pub vxb: wgpu::Buffer,
+}
+
+impl Clamp {
+    /// hb: ビットの列の履歴の行数、dac_bits・pix_shift: 画素のビット (`ref1.*`)。
+    pub fn load(gpu: &Gpu, bd: &Bundle, n: u32, hb: u32, dac_bits: u32, pix_shift: u32) -> Res<Clamp> {
+        let u = |nm: &str| bd.uint(&format!("ref3.{nm}"));
+        let f = |nm: &str| bd.f32(&format!("ref3.{nm}"));
+        let (hv, lags) = (u("HV")?, u("lags")?);
+        let e = f("E")?;
+        let c = f("C")?;
+        let (bf, bfr, bff) = (u("bf")?, u("bfr")?, u("bff")?);
+        if e.len() != 4 || lags != 3 || c.len() != (4 * lags * dac_bits) as usize || hb < lags || bf.max(bfr).max(bff) >= 32 {
+            return Err("ref3: クランプの係数の大きさが合いません".into());
+        }
+        let x = LinearBlock::load(gpu, bd, "x")?;
+        if x.n() != n || x.p != 5 || x.n_sig != 3 || x.bits || !x.acc || x.h > hv {
+            return Err("ref3: 線形ブロック x の次元が合いません".into());
+        }
+        let nc = n.div_ceil(CL_WG);
+        let vc = gpu.storage("ref3.vc", 16);
+        gpu.write(&vc, 0, &f("vc")?);
+        let vxb = gpu.storage("ref3.vxb", 4 * 3 * (hv + n) as u64);
+        let hist = f("vx_hist")?;
+        if hist.len() != 3 * hv as usize {
+            return Err("ref3: V_x の履歴の大きさ".into());
+        }
+        gpu.write(&vxb, 0, &hist);
+        Ok(Clamp {
+            hv,
+            n,
+            nc,
+            hb,
+            src_map: map_src(&e, &c, dac_bits, pix_shift, (bf, bfr, bff)),
+            x,
+            ca: gpu.storage("ref3.ca", 16 * nc as u64),
+            vs: gpu.storage("ref3.vs", 16 * nc as u64),
+            vc,
+            vxb,
+        })
+    }
+
+    /// WGSL: 写像 cl_map (語の遅れ 0..2 → (E, R))、合成 cl_comb、ワークグループの走査 cl_scan (CLS を使う)。
+    pub fn map_src(&self) -> &str {
+        &self.src_map
+    }
+
+    /// cl2 → cl3 → 線形ブロック x (a の出力 ya の行 hy に足す)。ビットのカーネル (CA を書く) と a の後に置く。
+    pub fn program(&self, gpu: &Gpu, pipes: &mut Pipelines, bits: &wgpu::Buffer, ya: &wgpu::Buffer, hy: u32) -> Res<Program> {
+        let mut prog = Program::default();
+        let p = pipes.get(gpu, "ref3.cl2", &self.cl2_src())?;
+        prog.dispatch(gpu, "ref3.cl2", &p, &[&self.ca, &self.vs, &self.vc], [1, 1, 1]);
+        let p = pipes.get(gpu, "ref3.cl3", &self.cl3_src())?;
+        prog.dispatch(gpu, "ref3.cl3", &p, &[bits, &self.vs, &self.vxb], [self.nc, 1, 1]);
+        prog.append(self.x.program(gpu, pipes, &self.vxb, self.hv, ya, hy, None)?);
+        Ok(prog)
+    }
+
+    /// 処理の終わりの履歴の写し (V_x の列の最後の HV 行 → 先頭)
+    pub fn history(&self, prog: &mut Program) -> Res<()> {
+        copy_within(prog, &self.vxb, 3 * self.n, 0, 3 * self.hv)
+    }
+
+    fn cl2_src(&self) -> String {
+        let per = self.nc.div_ceil(CL_WG);
+        format!(
+            r#"@group(0) @binding(0) var<storage, read> CA: array<vec4<f32>>;
+@group(0) @binding(1) var<storage, read_write> VS: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read_write> VC: array<vec4<f32>>;
+var<workgroup> V0: vec4<f32>;
+{map}
+@compute @workgroup_size({wg})
+fn main(@builtin(local_invocation_id) lid: vec3<u32>) {{
+  let l = lid.x;
+  if (l == 0u) {{ V0 = VC[0]; }}
+  // スレッド l はチャンク l·PER .. の PER 個 (回数はスレッドによらない。範囲の外は恒等写像)
+  var m = vec4<f32>(0.0);
+  for (var j = 0u; j < {per}u; j = j + 1u) {{
+    let c = l * {per}u + j;
+    var a = vec4<f32>(0.0);
+    if (c < {nc}u) {{ a = CA[c]; }}
+    m = cl_comb(m, a);
+  }}
+  _ = cl_scan(l, m);
+  workgroupBarrier();
+  var ex = vec4<f32>(0.0);
+  if (l > 0u) {{ ex = CLS[l - 1u]; }}
+  var v = V0.xyz * (1.0 - ex.x) + ex.yzw;
+  for (var j = 0u; j < {per}u; j = j + 1u) {{
+    let c = l * {per}u + j;
+    if (c < {nc}u) {{
+      VS[c] = vec4<f32>(v, 0.0);
+      let a = CA[c];
+      v = v * (1.0 - a.x) + a.yzw;
+    }}
+  }}
+  if (l == {last}u) {{ VC[0] = vec4<f32>(v, 0.0); }}
+}}
+"#,
+            map = self.src_map,
+            wg = CL_WG,
+            per = per,
+            nc = self.nc,
+            last = CL_WG - 1
+        )
+    }
+
+    fn cl3_src(&self) -> String {
+        format!(
+            r#"@group(0) @binding(0) var<storage, read> BITS: array<u32>;
+@group(0) @binding(1) var<storage, read> VS: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read_write> VXB: array<f32>;
+{map}
+@compute @workgroup_size({wg})
+fn main(@builtin(global_invocation_id) g: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) wid: vec3<u32>) {{
+  let i = g.x;
+  let valid = i < {n}u;
+  var m = vec4<f32>(0.0);
+  if (valid) {{ m = cl_map(BITS[{hb}u + i], BITS[{hb}u + i - 1u], BITS[{hb}u + i - 2u]); }}
+  let a = cl_scan(lid.x, m);
+  if (valid) {{
+    let v = VS[wid.x].xyz * (1.0 - a.x) + a.yzw;
+    let o = ({hv}u + i) * 3u;
+    VXB[o] = v.x;
+    VXB[o + 1u] = v.y;
+    VXB[o + 2u] = v.z;
+  }}
+}}
+"#,
+            map = self.src_map,
+            wg = CL_WG,
+            n = self.n,
+            hb = self.hb,
+            hv = self.hv
+        )
+    }
+}
+
+/// e: パターンごとの E (4)、c: (パターン 4、遅れ 3、ビット B) の R の係数 (論理の電圧を掛けたもの)。
+fn map_src(e: &[f32], c: &[f32], bb: u32, sh: u32, (bf, bfr, bff): (u32, u32, u32)) -> String {
+    let mut s = String::new();
+    let _ = write!(
+        s,
+        r#"var<workgroup> CLS: array<vec4<f32>, {wg}>;
+// 写像の合成: 先に a、後に b
+fn cl_comb(a: vec4<f32>, b: vec4<f32>) -> vec4<f32> {{
+  return vec4<f32>(a.x + b.x - a.x * b.x, a.yzw * (1.0 - b.x) + b.yzw);
+}}
+// ワークグループの包含的な走査 (l までの写像の合成)。全スレッドが呼ぶ
+fn cl_scan(l: u32, m: vec4<f32>) -> vec4<f32> {{
+  var v = m;
+  CLS[l] = v;
+  for (var o = 1u; o < {wg}u; o = o * 2u) {{
+    workgroupBarrier();
+    var u = v;
+    if (l >= o) {{ u = cl_comb(CLS[l - o], v); }}
+    workgroupBarrier();
+    CLS[l] = u;
+    v = u;
+  }}
+  return v;
+}}
+// サンプル k の写像 (E, R): w0・w1・w2 は語の遅れ 0・1・2
+fn cl_map(w0: u32, w1: u32, w2: u32) -> vec4<f32> {{
+  let p = select(select(select(0u, 1u, ((w0 >> {bf}u) & 1u) != 0u), 3u, ((w0 >> {bff}u) & 1u) != 0u), 2u, ((w0 >> {bfr}u) & 1u) != 0u);
+  let ph = vec4<f32>(f32(p == 0u), f32(p == 1u), f32(p == 2u), f32(p == 3u));
+  let e = dot(ph, vec4<f32>({e0}, {e1}, {e2}, {e3}));
+"#,
+        wg = CL_WG,
+        e0 = lit(e[0]),
+        e1 = lit(e[1]),
+        e2 = lit(e[2]),
+        e3 = lit(e[3])
+    );
+    let mask = (1u32 << bb) - 1;
+    for ch in 0..3 {
+        let _ = writeln!(s, "  var a{ch} = vec4<f32>(0.0);");
+        for lag in 0..3u32 {
+            let _ = writeln!(s, "  {{\n    let c = (w{lag} >> {}u) & {mask}u;", sh + ch * bb);
+            for b in 0..bb {
+                let v: Vec<String> = (0..4u32).map(|p| lit(c[((p * 3 + lag) * bb + b) as usize])).collect();
+                let _ = writeln!(s, "    a{ch} = a{ch} + f32((c >> {b}u) & 1u) * vec4<f32>({});", v.join(", "));
+            }
+            let _ = writeln!(s, "  }}");
+        }
+    }
+    let _ = writeln!(s, "  return vec4<f32>(e, dot(ph, a0), dot(ph, a1), dot(ph, a2));\n}}");
+    s
+}
+
+/// ビットのカーネル (クランプあり): 語を書き、ワークグループの 256 サンプルの写像の合成を CA に書く。
+/// 束縛は Ref-1 のビットのカーネルの後ろに CA。code: 画素のコードの関数 (`ref1::code_src`)。
+pub fn bits_clamp_src(n: u32, hb: u32, bb: u32, sh: u32, code: &str, map: &str) -> String {
+    format!(
+        r#"@group(0) @binding(0) var<storage, read> TB: array<u32>;
+@group(0) @binding(1) var<storage, read> PIX: array<i32>;
+@group(0) @binding(2) var<storage, read> RAW: array<u32>;
+@group(0) @binding(3) var<storage, read> PAL: array<u32>;
+@group(0) @binding(4) var<storage, read> PF: array<u32>;
+@group(0) @binding(5) var<storage, read_write> BITS: array<u32>;
+@group(0) @binding(6) var<storage, read_write> CA: array<vec4<f32>>;
+var<workgroup> WS: array<u32, {ws}>;
+{code}
+{map}
+// サンプル i の語 (負なら前の処理の履歴)
+fn word(i: i32) -> u32 {{
+  if (i < 0) {{ return BITS[u32({hb} + i)]; }}
+  let ii = u32(i);
+  var b = TB[ii];
+  let p = PIX[ii];
+  if (p >= 0) {{ b = b | ((code(u32(p)) & {mask}u) << {sh}u); }}
+  return b;
+}}
+@compute @workgroup_size({wg})
+fn main(@builtin(global_invocation_id) g: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) wid: vec3<u32>) {{
+  let i = g.x;
+  let l = lid.x;
+  let valid = i < {n}u;
+  var b = 0u;
+  if (valid) {{
+    b = word(i32(i));
+    BITS[{hb}u + i] = b;
+  }}
+  WS[l + 2u] = b;
+  if (l < 2u) {{ WS[l] = word(i32(i) - 2); }}
+  workgroupBarrier();
+  var m = vec4<f32>(0.0);
+  if (valid) {{ m = cl_map(WS[l + 2u], WS[l + 1u], WS[l]); }}
+  let a = cl_scan(l, m);
+  if (l == {last}u) {{ CA[wid.x] = a; }}
+}}
+"#,
+        ws = CL_WG + 2,
+        wg = CL_WG,
+        last = CL_WG - 1,
+        mask = (1u32 << (3 * bb)) - 1
+    )
+}
