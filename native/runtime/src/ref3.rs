@@ -10,6 +10,8 @@
 //! 2. `ref3.cl2` (1 ワークグループ): CA を処理の先頭の V_x (VC) から走査し、チャンクの先頭の V_x (VS) と次の処理の VC を書く
 //! 3. `ref3.cl3` (チャンクごと): 写像を作り直してワークグループの中で走査し、V_x[K + i + 1] を VXB の行 HV + i に書く
 //!    (チャンクの終わりの値は 2 の次のチャンクの先頭とビット単位で同じ式)。
+//!    モード C (x の信号が 6) は行 HV + i に [ΔV = V_x[K + i + 1] − V_x[K + i], V_x[K + i]] を書く (`Ref3Split.x_reduced`。
+//!    前の値は 1 つ前のスレッドと同じ式、ワークグループの先頭は VS)。
 
 use std::fmt::Write as _;
 
@@ -36,8 +38,10 @@ pub struct Clamp {
     vs: wgpu::Buffer,
     /// 処理の先頭の V_x (vec4)。cl2 が次の処理の分に書き換える
     vc: wgpu::Buffer,
-    /// V_x の列 ((HV + n) × 3、行 HV + i が V_x[K + i + 1])
+    /// V_x の列 ((HV + n) × NS、行 HV + i が V_x[K + i + 1]、モード C は [ΔV, V_x[K + i]])
     pub vxb: wgpu::Buffer,
+    /// x の信号の数 (3: V_x、6: モード C の [ΔV, V])
+    ns: u32,
 }
 
 impl Clamp {
@@ -53,18 +57,21 @@ impl Clamp {
             return Err("ref3: クランプの係数の大きさが合いません".into());
         }
         let x = LinearBlock::load(gpu, bd, "x")?;
-        if x.n() != n || x.p != 5 || x.n_sig != 3 || x.bits || !x.acc || x.h > hv {
+        let ns = x.n_sig;
+        if x.n() != n || x.p != 5 || !(ns == 3 || (ns == 6 && x.h == 0)) || x.bits || !x.acc || x.h > hv {
             return Err("ref3: 線形ブロック x の次元が合いません".into());
         }
         let nc = n.div_ceil(CL_WG);
         let vc = gpu.storage("ref3.vc", 16);
         gpu.write(&vc, 0, &f("vc")?);
-        let vxb = gpu.storage("ref3.vxb", 4 * 3 * (hv + n) as u64);
-        let hist = f("vx_hist")?;
-        if hist.len() != 3 * hv as usize {
-            return Err("ref3: V_x の履歴の大きさ".into());
+        let vxb = gpu.storage("ref3.vxb", 4 * ns as u64 * (hv + n) as u64);
+        if ns == 3 {
+            let hist = f("vx_hist")?;
+            if hist.len() != 3 * hv as usize {
+                return Err("ref3: V_x の履歴の大きさ".into());
+            }
+            gpu.write(&vxb, 0, &hist);
         }
-        gpu.write(&vxb, 0, &hist);
         Ok(Clamp {
             hv,
             n,
@@ -76,6 +83,7 @@ impl Clamp {
             vs: gpu.storage("ref3.vs", 16 * nc as u64),
             vc,
             vxb,
+            ns,
         })
     }
 
@@ -85,6 +93,7 @@ impl Clamp {
     }
 
     /// cl2 → cl3 → 線形ブロック x (a の出力 ya の行 hy に足す)。ビットのカーネル (CA を書く) と a の後に置く。
+    /// (cl2・cl3 を a の起動の間に入れてバリアを減らしても、3090 Ti の全体の時間は変わらなかった。PLAN §9)
     pub fn program(&self, gpu: &Gpu, pipes: &mut Pipelines, bits: &wgpu::Buffer, ya: &wgpu::Buffer, hy: u32) -> Res<Program> {
         let mut prog = Program::default();
         let p = pipes.get(gpu, "ref3.cl2", &self.cl2_src())?;
@@ -95,8 +104,11 @@ impl Clamp {
         Ok(prog)
     }
 
-    /// 処理の終わりの履歴の写し (V_x の列の最後の HV 行 → 先頭)
+    /// 処理の終わりの履歴の写し (V_x の列の最後の HV 行 → 先頭。モード C は履歴を読まない)
     pub fn history(&self, prog: &mut Program) -> Res<()> {
+        if self.x.h == 0 {
+            return Ok(());
+        }
         copy_within(prog, &self.vxb, 3 * self.n, 0, 3 * self.hv)
     }
 
@@ -157,20 +169,45 @@ fn main(@builtin(global_invocation_id) g: vec3<u32>, @builtin(local_invocation_i
   var m = vec4<f32>(0.0);
   if (valid) {{ m = cl_map(BITS[{hb}u + i], BITS[{hb}u + i - 1u], BITS[{hb}u + i - 2u]); }}
   let a = cl_scan(lid.x, m);
-  if (valid) {{
+{prev}  if (valid) {{
     let v = VS[wid.x].xyz * (1.0 - a.x) + a.yzw;
-    let o = ({hv}u + i) * 3u;
-    VXB[o] = v.x;
-    VXB[o + 1u] = v.y;
-    VXB[o + 2u] = v.z;
-  }}
+    let o = ({hv}u + i) * {ns}u;
+{store}  }}
 }}
 "#,
             map = self.src_map,
             wg = CL_WG,
             n = self.n,
             hb = self.hb,
-            hv = self.hv
+            hv = self.hv,
+            ns = self.ns,
+            prev = if self.ns == 6 {
+                // 前のサンプルの V_x: 1 つ前のスレッドの包含的な走査と同じ式 (先頭のスレッドは VS)
+                "  workgroupBarrier();
+  var vp = VS[wid.x].xyz;
+  if (lid.x > 0u) {
+    let b = CLS[lid.x - 1u];
+    vp = VS[wid.x].xyz * (1.0 - b.x) + b.yzw;
+  }
+"
+            } else {
+                ""
+            },
+            store = if self.ns == 6 {
+                "    let d = v - vp;
+    VXB[o] = d.x;
+    VXB[o + 1u] = d.y;
+    VXB[o + 2u] = d.z;
+    VXB[o + 3u] = vp.x;
+    VXB[o + 4u] = vp.y;
+    VXB[o + 5u] = vp.z;
+"
+            } else {
+                "    VXB[o] = v.x;
+    VXB[o + 1u] = v.y;
+    VXB[o + 2u] = v.z;
+"
+            }
         )
     }
 }

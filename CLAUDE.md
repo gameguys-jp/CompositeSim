@@ -45,7 +45,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   参照回路 Ref-3 (エンコーダ IC 型: RGB の結合コンデンサとクランプ、同期からのワンショット、fsc の方形波と RC の移相器) の
   Python 側を作り、ngspice・受像機と比べた (PLAN §6.2)。Ref-3 を本番のランタイムに移した (クランプは写像の合成の 2 段の走査、
   V_x の下流は a の出力に足す線形ブロック x、変調器の表は U・V の 2 組。モード A で GPU 1.20 ms、Ref3Model と p-p の 4.9e-7。
-  PLAN §6.2・§9)。次は Ref-3 のモード C と Phase 7 の残り。
+  PLAN §6.2・§9)。Ref-3 のモード C (x は直流の利得 + 差分 ΔV_x で駆動される系を縮める) で GPU 0.91 ms (`--reduce 3e-6` で 0.84 ms)。
+  次は Ref-3 のモード L・実機での計測と Phase 7 の残り。
 - 決定事項、根拠、ロードマップ、進捗は `docs/PLAN.md` にある。設計判断を変えたときは `docs/PLAN.md` も更新する。
 
 ## コマンド
@@ -103,7 +104,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
     パイプライン (`--emu-ms`、既定 8 ms のエミュレータの時間をはさむ) で CPU が止まる時間を表示する。`--backend vulkan|dx12`。
   - `--anim`: Ref-1 の鎖で、動く四角の画素を毎フレーム渡し (`set_pixels`)、表示を読み (`read_rgba`)、`anim.gif` を出す。
   - `--source ref2`: Ref-2 の鎖 (`--native` だけ)。`--pattern palette` でパレットの全色、ほかの絵はパレットの最も近い色にする。
-  - `--source ref3`: Ref-3 の鎖 (`--native` だけ、モード A だけ)。
+  - `--source ref3`: Ref-3 の鎖 (`--native` だけ、モード A と C)。
   - `--reduce [TOL]`: モード C。Ref-1 の線形ブロックを平衡化で縮め、変調器の表の弱い項を 16 ビットにするか落としたバンドルにする
     (誤差の上限 TOL [V]、既定 1e-7)。
   - `--light [DS]`: モード L。生成側を灰色の絵のまわりで線形化したバンドルにする (遅いモードの数 DS、既定 10)。
@@ -254,6 +255,11 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   - 線形ブロック x (V_x → a の出力 [s_u, s_v, q0, q1, r] に足す、`x.acc` = 1、行列積だけ)。a の出力の最初の履歴 (ya_hist) には
     x の分 (`ya_extra`) を足す。V_x が OUT の F 群や直達に効く回路にしたら、分け方を直す (`Ref3Split` が止める)。
   - 変調器の表は 2 組 (`ref1.uv` = 2、表の位相の並び 2P の後ろが V)。U と V の表の格子 (lo・step・NS・J) は同じにする。
+  - モード C (`export_ref3(reduce=…)`): a・b・n・変調器の表は Ref-1 と同じ関数 (`ref1_reduced` の b の範囲は U・V の両方、
+    `_fac_bound` は bf・bfr・bff を 1 サンプルで変わる信号とし、`Ref3Split.fac_extra` (V_x の分) を足す)。x は
+    `Ref3Split.x_reduced` (y = G(1) V_k + ΔV で駆動される系、ΔV の上限は `vx_bounds` = 全面白の絵の周期定常) で、入力は
+    [ΔV_{k+1}, V_k] の 6 本 (遅れ 0)。cl3 が ΔV を書く (`Clamp::ns` = 6)。V_{k+1} と V_k を別のタップのまま縮めると float32 の
+    丸めが遅いモードに溜まる (7e-6 V)。クランプの R の係数が負になる回路にしたら、`vx_bounds` の単調性の議論が崩れる (止める)。
 
 ## 受像機・伝送路の規約 (`receiver/`、`channel.py`、`scenario.py`)
 
@@ -362,6 +368,9 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   - gemm_y は行を種類ごとに並べる。行・種類・模様の表は 1 本の u32 のバッファ (TQ) にまとめる。
   - 組めなければ、2 サンプルの組のスロット (`hold=(P, φ)`、`{blk}.hold_p`・`hold_c0`、`GemmSpec::hold`) を使う。
     チャンク長は偶数 (`export.NATIVE_CHUNK_A` = 20)。
+- 起動の並び全体の時間: 環境変数 `CSRT_PROFILE_SPAN=1` で、Vulkan の `profile` が本番と同じバリアで記録し、全体の時間を 1 つ
+  (`(span)`) だけ返す。CLI の GPU の計 (起動ごとに測った和) は、起動の間の待ちと読み戻し用のバッファへのコピーを含まない
+  (3090 Ti の Ref-3 モード C で G1 0.78 → 0.95 ms、G2 0.13 → 0.21 ms。PLAN §9)。並びを変える (バリアを減らす) 効果はこちらで見る。
 - GPU の時間はバッファの配置で揺れる (出力段の F 群が ±10 %)。カーネルの変更の効果は、使わないバッファを足して配置を変えた
   何通りかで比べる (環境変数 `CSRT_PAD=ラベル=バイト数,…` で、そのラベルのバッファの前に足す。PLAN §9)。
 - 線形ブロックは 2 通り (`export.linear_block` が選ぶ。`linear.rs`):

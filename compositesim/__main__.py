@@ -523,8 +523,8 @@ def cmd_runtime(args: argparse.Namespace) -> None:
     elif args.source == "ref3":
         if not args.native:
             raise SystemExit("Ref-3 は本番のランタイム (--native) だけ")
-        if args.light is not None or args.reduce:
-            raise SystemExit("Ref-3 はモード A だけ (--light・--reduce はまだ)")
+        if args.light is not None:
+            raise SystemExit("Ref-3 はモード L に対応していません (--reduce は使える)")
         from .circuit.ref1_sim import oscillator_grid
         from .circuit.ref3_sim import Ref3Model
         from .runtime.ref1_gpu import LATENCY

@@ -376,6 +376,73 @@ class Ref3Split:
         self.V0, self.xX0, self.xA0 = V0, xXr, xA
         self.init_vals = {"v0": v0, "zN": z0, "N0": N0, "xF": x_all[self.F], "b0": b0}
 
+    # ---- モード C (縮約) ----
+    def vx_bounds(self, frames: int = 2) -> tuple[float, float]:
+        """V_x の上限 Vmax と 1 サンプルの変化 ΔV の上限 [V] (どの絵でも成り立つ)。
+
+        R は DAC のコードのビットの非負の結合 (C ≥ 0) なので V_x ≥ 0 で、漸化式 V' = (1 − E) V + R は V と R について単調。
+        画素のビットは全面が白 (画素の位置のコードが最大) の絵で最大なので、どの絵の V_x も白の絵の V_x 以下 (先頭の直流の
+        定常状態も白の方が大きい)。白の V_x は周期定常に向かって増えるので、フレームの最大が変わらなくなったところの最大が上限。
+        ΔV = R − E V ∈ [−E V_白, R_白] から |ΔV| ≤ max(E V_白, R_白)。
+        """
+        from ..circuit.ref3_sim import affine_scan
+
+        if getattr(self, "_vxb", None) is not None and self._vxb[0] == frames:
+            return self._vxb[1]
+        if (self.clamp_C < 0).any():
+            raise NotImplementedError("クランプの R の係数に負の値があります (単調性で押さえられない)")
+        tm = self.gen.timing
+        white = np.full((tm.height, self.gen.cfg.width_px, 3), (1 << self.B) - 1)
+        w = self.words(white, self.start, frames * self.n)
+        cm = self.model.clamp
+        c0 = self._codes(w[:1], 0)[0]
+        V0 = cm.steady(V_LOGIC * ((c0 >> np.arange(self.B)) & 1).astype(float))[cm.nx]
+        E, R = self.clamp_maps(np.concatenate([np.full(2, w[0], dtype=np.int64), w]), 2)
+        V = affine_scan(1.0 - E, R[:, 0], V0)  # 白は 3 チャンネルとも同じ
+        n = self.n
+        m_last, m_prev = V[(frames - 1) * n : frames * n].max(), V[(frames - 2) * n : (frames - 1) * n].max()
+        if m_last - m_prev > 1e-9 * m_last:
+            raise ValueError("白の絵の V_x が周期定常になっていません (frames を増やす)")
+        out = float(V.max()), float(max((E * V[:-1]).max(), R[:, 0].max()))
+        self._vxb = (frames, out)
+        return out
+
+    def x_reduced(self, tol: float) -> tuple[TapSystem, float]:
+        """モード C の線形ブロック x: y = G(1) V_k + (差分 ΔV_{k+1} = V_{k+1} − V_k で駆動される系)。
+
+        状態 ξ = x − (I − A)^{-1}(B0 + B1) V_k は ξ' = A ξ + (B0 − (I − A)^{-1}(B0 + B1)) ΔV で、出力は C ξ + D0 ΔV + G(1) V_k
+        (厳密)。差分の系を ΔV の上限 (`vx_bounds`) の重みで平衡化して縮める (誤差の上限 tol [V]、直流の利得 G(1) はそのまま)。
+        入力は信号 0..2 = ΔV_{k+1}、3..5 = V_k (どちらも遅れ 0。クランプのカーネルが ΔV を f32 の V どうしの引き算で書く)。
+        V_{k+1} と V_k を別々のタップにして B·V_{k+1} − B·V_k を float32 で求めると、遅いモード (|λ| = 0.999999、ΔV の重みが大きい)
+        が丸めの差を積み上げて 7e-6 V ずれた。先頭 (直流の定常状態、ΔV = 0) の状態は 0。返り値 (系, 上限)。
+        """
+        sx = self.sys_x
+        A, B, C, D = (np.asarray(m, dtype=float) for m in (sx.A, sx.B, sx.C, sx.D))
+        i0 = [sx.taps.index((c, 0)) for c in range(3)]
+        i1 = [sx.taps.index((c, 1)) for c in range(3)]
+        B0, B1, D0, D1 = B[:, i0], B[:, i1], D[:, i0], D[:, i1]
+        Bt = np.linalg.solve(np.eye(sx.d) - A, B0 + B1)
+        G1 = D0 + D1 + C @ Bt
+        _, dv = self.vx_bounds()
+        r = reduce_balanced(TapSystem(A, B0 - Bt, C, D0, [(c, 0) for c in range(3)]), dv, tol)
+        rs = r.sys
+        B2 = np.hstack([rs.B, np.zeros((rs.d, 3))])
+        D2 = np.hstack([rs.D, G1])
+        return TapSystem(rs.A, B2, rs.C, D2, [(s, 0) for s in range(6)]), r.bound
+
+    def fac_extra(self, J: int) -> np.ndarray:
+        """V_x の分の、変調器の記憶の差 s'[k − 1 − jj] − s'[k − 1] (jj = 1..J−1) の上限 [V] (`export._fac_bound` に足す)。
+
+        s の V_x の分は h * V (h は x の s_u・s_v への応答) なので、jj サンプルの差は jj 個の h * ΔV の和: |差| ≤ jj · ‖h'‖₁ · max|ΔV|
+        (h' は前置の補正 s − Δ²s/12 をかけたもの、‖h'‖₁ ≤ (1 + 4/12) ‖h‖₁。2 つのタップは別々に数える)。
+        """
+        from .export import l1_gain
+
+        sx = self.sys_x
+        sub = TapSystem(sx.A, sx.B, np.asarray(sx.C)[:2], np.asarray(sx.D)[:2], sx.taps)
+        _, dv = self.vx_bounds()
+        return np.arange(1, J) * (1 + 4 / 12) * l1_gain(sub).sum(axis=1).max() * dv
+
     def _v_op_taps(self) -> np.ndarray:
         """タップの並び (taps_a) での OUT の動作点の入力 (F 群の駆動を偏差にするため)。"""
         names, u_op = self._names_out, self.model.out_dk.model.op.u

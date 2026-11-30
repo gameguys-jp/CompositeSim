@@ -1200,6 +1200,28 @@ def test_ref3_native_matches_model(ref3_setup):
     assert e.max() / np.ptp(yr) < 2e-6  # 実測 4.9e-7 (6.8e-7 V。クランプを止めると 3.5e-3 V 違う)
 
 
+@pytest.mark.parametrize("tol", [1e-7, 3e-6])
+def test_ref3_reduced_matches_model(ref3_setup, tmp_path, tol):
+    """モード C の Ref-3 (a・b・n の縮約、変調器の表の弱い項、x は直流の利得 + 差分 ΔV で駆動される系を縮めたもの) の
+    最初の 2 フレームが Ref3Model と、縮約の上限 (各ブロック tol) と float32 の分の中で一致する。"""
+    from compositesim.runtime.export import export_ref3
+    from compositesim.runtime.ref1_gpu import LATENCY
+    from compositesim.scenario import ref3_run
+
+    model, codes, sp = ref3_setup[:3]
+    vmax, dv = sp.vx_bounds()
+    assert 0 < vmax < 0.02 and 0 < dv < 1e-4  # 実測 5.3e-3 V、1.8e-5 V (白の絵)
+    dims = export_ref3(sp, tmp_path, reduce=tol)["dims"]
+    assert dims["a"]["d"] < 0.6 * dims["a"]["d_full"] and dims["n"]["d"] <= 8
+    assert dims["x"]["d"] < 0.75 * dims["x"]["d_full"] and dims["x"]["bound"] <= tol  # 実測 30 → 21 (1e-7)、19 (3e-6)
+    assert dims["mod"]["bound"] <= tol
+    yr = ref3_run(model, codes, 2, start=sp.start).reshape(-1)
+    y, info = native_rt.ref1_run(tmp_path, 2, sp.n, checked=True)
+    assert info["oor"] == [[0, 0], [0, 0]]
+    e = np.abs(y.reshape(-1)[LATENCY:] - yr[:-LATENCY])
+    assert e.max() < 4 * tol + 2e-6  # 実測 8.9e-7 V、8.7e-7 V (V_x の差分の形にする前は 7.2e-6 V。float32 の丸めが遅いモードに溜まった)
+
+
 def test_ref3_chain_matches_host_source(ref3_setup, tmp_path):
     """Ref-3 の鎖 (生成側 → 受像機) の表示が、同じ生成側の出力をホストから渡した鎖とビット単位で同じ。画素は毎フレーム渡す
     (DAC のコード u16 と RGBA8 のどちらでもよい)。"""

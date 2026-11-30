@@ -150,14 +150,20 @@ impl Drop for Baked {
 }
 
 /// steps をコマンドバッファに書く。ts があれば起動ごとに前後のタイムスタンプ (起動の前には必ずバリア)。
-fn record(sh: &Shared, cb: vk::CommandBuffer, steps: &[Step], ts: Option<vk::QueryPool>) -> Res<()> {
+/// ts: タイムスタンプ。serial なら起動ごとにバリアを入れて 1 つずつ測る (2 つずつ)。serial でなければ本番と同じバリアで、
+/// 最初の起動の前と最後の起動の後の 2 つだけ (どちらも BOTTOM_OF_PIPE: 前の仕事がすべて終わった時刻)。
+fn record(sh: &Shared, cb: vk::CommandBuffer, steps: &[Step], ts: Option<vk::QueryPool>, serial: bool) -> Res<()> {
     let dev = &sh.dev;
     unsafe { dev.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default()) }.map_err(vkerr("begin"))?;
     sh.barrier(cb, LEAD.0, LEAD.1);
     let nd = steps.iter().filter(|s| matches!(s, Step::Dispatch { .. })).count() as u32;
     if let Some(q) = ts {
         unsafe { dev.cmd_reset_query_pool(cb, q, 0, 2 * nd.max(1)) };
+        if !serial {
+            unsafe { dev.cmd_write_timestamp(cb, vk::PipelineStageFlags::BOTTOM_OF_PIPE, q, 0) };
+        }
     }
+    let ts_each = if serial { ts } else { None };
     let (mut written, mut read) = (HashSet::new(), HashSet::new());
     let mut cur = vk::Pipeline::null();
     let mut qi = 0u32;
@@ -167,7 +173,7 @@ fn record(sh: &Shared, cb: vk::CommandBuffer, steps: &[Step], ts: Option<vk::Que
             Step::Copy { src, dst, .. } => (std::slice::from_ref(src), std::slice::from_ref(dst)),
         };
         let hazard = r.iter().chain(w).any(|b| written.contains(b)) || w.iter().any(|b| read.contains(b));
-        if hazard || (ts.is_some() && matches!(s, Step::Dispatch { .. })) {
+        if hazard || (serial && ts.is_some() && matches!(s, Step::Dispatch { .. })) {
             sh.barrier(cb, (CT, CT_W), (CT, CT_RW));
             written.clear();
             read.clear();
@@ -181,17 +187,20 @@ fn record(sh: &Shared, cb: vk::CommandBuffer, steps: &[Step], ts: Option<vk::Que
                     cur = pipe.pipeline;
                 }
                 dev.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::COMPUTE, pipe.layout, 0, &[*set], &[]);
-                if let Some(q) = ts {
+                if let Some(q) = ts_each {
                     dev.cmd_write_timestamp(cb, vk::PipelineStageFlags::TOP_OF_PIPE, q, 2 * qi);
                 }
                 dev.cmd_dispatch(cb, groups[0], groups[1], groups[2]);
-                if let Some(q) = ts {
+                if let Some(q) = ts_each {
                     dev.cmd_write_timestamp(cb, vk::PipelineStageFlags::BOTTOM_OF_PIPE, q, 2 * qi + 1);
                     qi += 1;
                 }
             },
             Step::Copy { src, dst, region } => unsafe { dev.cmd_copy_buffer(cb, *src, *dst, std::slice::from_ref(region)) },
         }
+    }
+    if let (Some(q), false) = (ts, serial) {
+        unsafe { dev.cmd_write_timestamp(cb, vk::PipelineStageFlags::BOTTOM_OF_PIPE, q, 1) };
     }
     sh.barrier(cb, TRAIL.0, TRAIL.1);
     unsafe { dev.end_command_buffer(cb) }.map_err(vkerr("end"))
@@ -638,7 +647,7 @@ impl Direct {
             )
         }
         .map_err(vkerr("allocate_command_buffers"))?[0];
-        record(&self.sh, baked.cb, &baked.steps, None)?;
+        record(&self.sh, baked.cb, &baked.steps, None, false)?;
         Ok(baked)
     }
 
@@ -820,10 +829,13 @@ impl Direct {
     }
 
     /// プログラムを起動ごとのタイムスタンプつきで 1 回流し、(ラベル, µs) を返す (完了を待つ)。
+    /// 起動ごとの時間 [µs]。環境変数 `CSRT_PROFILE_SPAN=1` なら、本番と同じバリアで記録し、前の仕事が終わってから最後の起動が
+    /// 終わるまで (起動の間のバリアの待ちと、起動が重なる分を含む全体の時間) を 1 つ ("(span)") だけ返す。
     pub fn profile(&self, b: &Baked) -> Res<Vec<(String, f64)>> {
         if self.ts_bits == 0 {
             return Err("このアダプタはタイムスタンプに対応していません".into());
         }
+        let span = std::env::var("CSRT_PROFILE_SPAN").is_ok_and(|v| v == "1");
         let dev = &self.sh.dev;
         let labels: Vec<String> =
             b.steps.iter().filter_map(|s| if let Step::Dispatch { label, .. } = s { Some(label.clone()) } else { None }).collect();
@@ -840,16 +852,21 @@ impl Direct {
             }
             .map_err(vkerr("allocate_command_buffers"))?[0];
             let r = (|| {
-                record(&self.sh, cb, &b.steps, Some(qp))?;
+                record(&self.sh, cb, &b.steps, Some(qp), !span)?;
                 let v = self.submit_locked(&mut st, Some(cb))?;
                 self.sh.wait(v)
             })();
             unsafe { dev.free_command_buffers(pool, &[cb]) };
             r?;
-            let mut ts = vec![0u64; nq as usize];
+            // span は 2 つだけ書く (書いていない番号を WAIT で読むと止まる)
+            let mut ts = vec![0u64; if span { 2 } else { nq as usize }];
             unsafe { dev.get_query_pool_results(qp, 0, &mut ts, vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT) }
                 .map_err(vkerr("get_query_pool_results"))?;
             let mask = if self.ts_bits >= 64 { u64::MAX } else { (1u64 << self.ts_bits) - 1 };
+            if span {
+                let t = (ts[1].wrapping_sub(ts[0]) & mask) as f64 * self.ts_period * 1e-3;
+                return Ok(vec![("(span)".to_string(), t)]);
+            }
             Ok(labels
                 .into_iter()
                 .enumerate()

@@ -440,7 +440,8 @@ def ref1_reduced(g, tol: float = 1e-7) -> dict[str, tuple[TapSystem, np.ndarray]
 
     入力の振れ幅は実行時に取りうる範囲の上限で重みをかける (誤差の上限 2 Σσ ≤ tol [V] は入力の全範囲で成り立つ):
     - a: 論理出力のビット (0 か V_LOGIC)。
-    - b: 変調器 (U と V) の細かい点の値を表の係数の範囲 (B スプラインは係数の凸結合) で押さえ、縮めたタップ QE で写す。
+    - b: 変調器 (U と V) の細かい点の値を表の係数の範囲 (B スプラインは係数の凸結合) で押さえ、縮めたタップ QE で写す
+      (Ref-3 は U と V で表が別なので、両方の範囲の大きい方)。
     - n: 出力段の表の係数の範囲 (N は表の係数の凸結合) と動作点の差。
     返り値: 名前 → (縮めた系、先頭の状態)。a は定常 (直流は特異摂動で元と同じ)、n は元の状態を写す。
     """
@@ -450,8 +451,9 @@ def ref1_reduced(g, tol: float = 1e-7) -> dict[str, tuple[TapSystem, np.ndarray]
     out = {}
     ra = reduce_balanced(g.sys_a, V_LOGIC, tol)
     out["a"] = (ra.sys, ra.sys.steady_state(np.asarray(iv["v0"], dtype=float)))
-    u_op = g.model.fd_u.u_op
-    rng = max(np.abs(tb.coef_f - u_op).max() for tb in g.model.mod.fine)
+    md = g.model
+    tabs = [(md.fd_u.u_op, md.mod.fine)] if hasattr(md, "mod") else [(md.fd_u.u_op, md.mod_u.fine), (md.fd_v.u_op, md.mod_v.fine)]
+    rng = max(np.abs(tb.coef_f - u_op).max() for u_op, fine in tabs for tb in fine)
     rb = reduce_balanced(g.lti_b.sys, 2.0 * np.abs(g.QE).sum(axis=0) * rng, tol)
     out["b"] = (rb.sys, np.zeros(rb.sys.d))
     NN = g.model.out_dk.BN0.shape[1]
@@ -498,7 +500,8 @@ def _fac_bound(g, K: int = 2048) -> np.ndarray:
 
     s' は線形ブロック a の出力 (s_u、s_v) に前置の補正 s − Δ²s/12 をかけたもの。ビット列の全体で厳密に押さえる:
     画素のビットは 1 画素 (2·dot_div サンプル) の間一定、sync・bgate はカウント (2 サンプル) の間一定、電源 cc は一定。
-    区切りの位置は全通りで最大をとる (信号ごとに別々にとるので、さらに大きめ)。
+    Ref-3 のワンショット (bf、bfr、bff) は 1 サンプルごとに変わりうるとする。区切りの位置は全通りで最大をとる
+    (信号ごとに別々にとるので、さらに大きめ)。Ref-3 はクランプの V_x の分 (`Ref3Split.fac_extra`) を足す。
     """
     from ..circuit.ref1 import V_LOGIC
 
@@ -508,7 +511,8 @@ def _fac_bound(g, K: int = 2048) -> np.ndarray:
     tail = _tail_l1(sub, K)
     names = g.sig_names
     spc = g.model.gen.timing.samples_per_cycle // 4  # 主クロック (4fsc) の 1 カウントのサンプル数
-    run = {nm: 0 if nm == "cc" else (spc if nm in ("sync", "bgate") else 2 * spc * int(g.digital.cfg.dot_div)) for nm in names}
+    run = {nm: 0 if nm == "cc" else (spc if nm in ("sync", "bgate") else 1 if nm in ("bf", "bfr", "bff") else 2 * spc * int(g.digital.cfg.dot_div))
+           for nm in names}  # fmt: skip
     nsig = len(names)
     G = np.zeros((K + 4, 2, nsig))  # 前置の補正 (1 サンプルの非因果) のため前後に余白
     for j, (sg, lag) in enumerate(sa.taps):
@@ -536,6 +540,8 @@ def _fac_bound(g, K: int = 2048) -> np.ndarray:
         # 尾 (K 以降) は区切りを使わずに: 差の尾 ≤ 2 × 応答の尾 (前置の補正の係数の和 1 + 4/12 も掛ける)
         tot += 2 * (1 + 4 / 12) * tail.sum(axis=1)
         out[jj - 1] = V_LOGIC * tot.max()
+    if hasattr(g, "fac_extra"):
+        out = out + g.fac_extra(J)
     return out
 
 
@@ -797,23 +803,33 @@ def export_ref1(g, path: str | Path | None, seg: int | None = None, bw: BundleWr
 
 
 def export_ref3(sp, path: str | Path | None, seg: int | None = None, bw: BundleWriter | None = None,
-                chunks: dict[str, int] | None = None) -> dict:  # fmt: skip
+                chunks: dict[str, int] | None = None, reduce: float | None = None) -> dict:  # fmt: skip
     """Ref-3 の生成側 (`ref3_rt.Ref3Split`) を書く。Ref-1 の分 (`export_ref1`。変調器の表は U と V の 2 組) に、
-    クランプ (`ref3.*`) と線形ブロック x (V_x → a の出力に足す) を足す。モード A だけ。
+    クランプ (`ref3.*`) と線形ブロック x (V_x → a の出力に足す) を足す。
+
+    reduce: モード C (誤差の上限 [V])。a・b・n と変調器の表は Ref-1 と同じ。x は直流の利得 + 差分 ΔV で駆動される系にして、
+    差分の系を ΔV の上限 (`Ref3Split.vx_bounds`) の重みで縮める (`Ref3Split.x_reduced`)。
 
     クランプ: E (パターン 4)、C (パターン、遅れ 0..2、DAC のビット。論理の電圧を掛けたもの)、フレームの先頭の V_x (vc)、
     V_x の列 (行 HV + j が V_x[K + j + 1]) の最初の履歴 (vx_hist)、bf・bfr・bff のビットの位置。
     """
     own = bw is None
     bw = BundleWriter() if own else bw
-    dims = export_ref1(sp, None, seg=seg, bw=bw, chunks=chunks)
+    dims = export_ref1(sp, None, seg=seg, bw=bw, chunks=chunks, reduce=reduce)
     n = sp.n
     Lx = int((chunks or {}).get("x", divisor_near(n, NATIVE_CHUNK_A)))
     HV = 4
     H = max(lag for _, lag in sp.sys_x.taps)
     if H > HV:
         raise ValueError("線形ブロック x の遅れが V_x の履歴より長い")
-    xd = linear_block(bw, "x", sp.sys_x, n, Lx, sp.xX0, np.tile(sp.V0, (H, 1)), max_terms=_terms(Lx), rec=False)
+    # モード A: V_x の列 (行 j が V_{K+j+1}、タップ (ch, 0)・(ch, 1))。モード C: 行 j が [ΔV_{K+j+1}, V_{K+j}] (遅れ 0、`x_reduced`)
+    if reduce:
+        sx, xbound = sp.x_reduced(reduce)
+        x0, hist = np.zeros(sx.d), np.zeros((0, 6))
+    else:
+        sx, xbound = sp.sys_x, 0.0
+        x0, hist = sx.steady_state(np.concatenate([sp.V0, sp.V0])), np.tile(sp.V0, (H, 1))
+    xd = linear_block(bw, "x", sx, n, Lx, x0, hist, max_terms=_terms(Lx), rec=False)
     bw.scalar("x.acc", 1)
     k = lambda s: f"ref3.{s}"
     bw.array(k("E"), sp.clamp_E)
@@ -823,7 +839,8 @@ def export_ref3(sp, path: str | Path | None, seg: int | None = None, bw: BundleW
     S = sp.S
     for nm, v in {"HV": HV, "bf": S["bf"], "bfr": S["bfr"], "bff": S["bff"], "lags": sp.clamp_C.shape[1]}.items():
         bw.scalar(k(nm), v)
-    dims["dims"]["x"] = {a: b for a, b in xd.items() if not isinstance(b, np.ndarray)} | {"d": sp.sys_x.d, "d_full": sp.sys_x_full.d}
+    dims["dims"]["x"] = {a: b for a, b in xd.items() if not isinstance(b, np.ndarray)} | {"d": sx.d, "d_full": sp.sys_x.d,
+                                                                                         "bound": float(xbound)}  # fmt: skip
     dims["clamp_tail"] = float(sp.clamp_tail)
     if own:
         bw.save(path)
@@ -1124,10 +1141,8 @@ def export_chain(path: str | Path, fs: float, n: int, channel=None, receiver=Non
             out["source"] = "ref2"
             out["ref2"] = export_ref2(ref1, None, bw=bw, pix=ref1_codes)
         elif isinstance(ref1, Ref3Split):
-            if reduce:
-                raise NotImplementedError("Ref-3 の縮約 (モード C) はまだ")
             out["source"] = "ref3"
-            out["ref1"] = export_ref3(ref1, None, bw=bw, chunks=ref1_chunks)
+            out["ref1"] = export_ref3(ref1, None, bw=bw, chunks=ref1_chunks, reduce=reduce)
         else:
             out["ref1"] = export_ref1(ref1, None, bw=bw, reduce=reduce, chunks=ref1_chunks)
     out["ch"] = export_channel(None, fs, channel, n, bw=bw)
