@@ -211,7 +211,7 @@ def window_plan(pix: np.ndarray, tbits: np.ndarray, L: int, H: int, sh: int, nw:
 def linear_block(bw: BundleWriter, name: str, sys: TapSystem, n: int, L: int, x0: np.ndarray, hist: np.ndarray,
                  bits: bool = False, scale: float = 1.0, R: int = 64, max_cond: float = 100.0, max_terms: int = 3,
                  rec: bool | None = None, hold: tuple[int, int] | None = None,
-                 typed: tuple[np.ndarray, np.ndarray, int, int] | None = None) -> dict:  # fmt: skip
+                 typed: tuple[np.ndarray, np.ndarray, int, int] | None = None, cum: np.ndarray | None = None) -> dict:  # fmt: skip
     """線形ブロックを書く。x0: 先頭の状態 (実数形)、hist: 前の H サンプルの信号 (H, n_sig) (bits なら u32 の語 (H,))。
 
     bits: 入力は u32 のビット (信号 i = ビット i) で、値は scale 倍 (論理の電圧) として係数に掛けておく。
@@ -223,6 +223,9 @@ def linear_block(bw: BundleWriter, name: str, sys: TapSystem, n: int, L: int, x0
     組めれば hold より優先し、繰り上がりのタイルは TYPED_R チャンク。行列積のブロック (rec でない) だけ。
     rec: チャンクの中の応答を、テプリッツの行列積の代わりに漸化式 (ゼロ状態から、係数はシェーダに焼き込む) で求める。
     チャンクの先頭の状態による分 (自由応答) は w · Pc で足す (`native/runtime/src/linear.rs` の rec)。
+    cum: (p, n_sig) なら、チャンクの中の出力 k に、同じチャンクの入力 jj < k の cum · u[jj] を足す (テプリッツの遅れ 1 以上。
+    チャンクの先頭からの入力の和に比例する出力。Ref-3 のモード C の x の G(1) V_k、`Ref3Split.x_reduced`)。チャンクの先頭までの
+    分は呼び出し側が別に足す (`{name}.dirc`)。窓の履歴がなく (H = 0)、行列積のブロックだけ。
     None なら状態が REC_MAX_D 以下のとき。返り値は書いた次元 (L, S, n_sig, H, p, c, terms, rec)。
     """
     if n % L:
@@ -232,6 +235,14 @@ def linear_block(bw: BundleWriter, name: str, sys: TapSystem, n: int, L: int, x0
     d, p = A.shape[0], sys.C.shape[0]
     n_sig, H = cm["n_sig"], cm["H"]
     Tw, K, P = cm["Tw"] * scale, cm["K"] * scale, cm["P"]
+    if cum is not None:
+        cum = np.asarray(cum, dtype=float)
+        if H or bits or hold is not None or typed is not None or rec is not False or cum.shape != (p, n_sig):
+            raise ValueError(f"{name}: cum は履歴のない f32 の入力の行列積のブロック (rec=False) で (p, n_sig)")
+        Tw4 = Tw.reshape(L, n_sig, L, p).copy()
+        for k_ in range(1, L):
+            Tw4[:k_, :, k_, :] += cum.T
+        Tw = Tw4.reshape(L * n_sig, L * p)
     S = n // L
     plan = None
     if typed is not None and bits and not (rec if rec is not None else 0 < d <= REC_MAX_D):
@@ -824,19 +835,19 @@ def export_ref3(sp, path: str | Path | None, seg: int | None = None, bw: BundleW
     H = max(lag for _, lag in sp.sys_x.taps)
     if H > HV:
         raise ValueError("線形ブロック x の遅れが V_x の履歴より長い")
-    # モード A: V_x の列 (行 j が V_{K+j+1}、タップ (ch, 0)・(ch, 1))。モード C: 行 j が ΔV_{K+j+1} (遅れ 0、`x_reduced`) で、
-    # 直達だけの V_{K+j} (係数 `x.dir` = G(1)) は同じ行の並びの面を後ろに置く (gemm_y の後処理で足す。`linear.rs` の `DirEpi`)
-    gdir = None
+    # モード A: V_x の列 (行 j が V_{K+j+1}、タップ (ch, 0)・(ch, 1))。
+    # モード C (`x_reduced`): 行 j が ΔV_{K+j+1} (遅れ 0)。V_k の分はチャンクの先頭の V から gemm_y で足し (`x.dirc` = G(1)、
+    # `linear.rs` の `DirEpi`。VXB の ΔV の面の後ろにチャンクごとの V_{K+s·L} の面、`ref3.rs`)、チャンクの中の変化は
+    # テプリッツに畳む (`linear_block(cum=G(1))`)
     if reduce:
         sx, gdir, xbound = sp.x_reduced(reduce)
-        x0, hist = np.zeros(sx.d), np.zeros((0, 3))
+        xd = linear_block(bw, "x", sx, n, Lx, np.zeros(sx.d), np.zeros((0, 3)), max_terms=_terms(Lx), rec=False, cum=gdir)
+        bw.array("x.dirc", gdir)  # (p, 3)
     else:
         sx, xbound = sp.sys_x, 0.0
         x0, hist = sx.steady_state(np.concatenate([sp.V0, sp.V0])), np.tile(sp.V0, (H, 1))
-    xd = linear_block(bw, "x", sx, n, Lx, x0, hist, max_terms=_terms(Lx), rec=False)
+        xd = linear_block(bw, "x", sx, n, Lx, x0, hist, max_terms=_terms(Lx), rec=False)
     bw.scalar("x.acc", 1)
-    if gdir is not None:
-        bw.array("x.dir", gdir)  # (p, 3)
     k = lambda s: f"ref3.{s}"
     bw.array(k("E"), sp.clamp_E)
     bw.array(k("C"), sp.clamp_C)  # (4, 3, B)

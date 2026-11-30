@@ -47,8 +47,9 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   V_x の下流は a の出力に足す線形ブロック x、変調器の表は U・V の 2 組。モード A で GPU 1.20 ms、Ref3Model と p-p の 4.9e-7。
   PLAN §6.2・§9)。Ref-3 のモード C (x は直流の利得 + 差分 ΔV_x で駆動される系を縮める) で GPU 0.84 ms (`--reduce 3e-6` も 0.84 ms)。
   x の直達だけの入力 V_k を行列積の窓から外し (gemm_y の累積の初期値で足す)、gemm_k の局所のスキャンをワークグループのメモリで
-  回して、実機の 1 GHz で G1 + G2 13.5 ms (600 フレームすべて間に合う)。調速器が 860 MHz を選ぶと 14.9 ms で 19〜28 が落ちる
-  (PLAN §9)。次は Ref-3 を 860 MHz でも収めることとモード L、Phase 7 の残り。
+  回して、実機の 1 GHz で G1 + G2 13.5 ms (600 フレームすべて間に合う)。V_k はチャンクの先頭だけを書いて中の変化をテプリッツに
+  畳み、13.35 ms。調速器が 860 MHz を選ぶと 14.8 ms で 11〜34 が落ちる (x を出力の組で 2 つに分ける形は重くなった。PLAN §9)。
+  次は Ref-3 のモード L (§4.3 の設計 B1)、860 MHz で収めること、Phase 7 の残り。
 - 決定事項、根拠、ロードマップ、進捗は `docs/PLAN.md` にある。設計判断を変えたときは `docs/PLAN.md` も更新する。
 
 ## コマンド
@@ -260,10 +261,12 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   - モード C (`export_ref3(reduce=…)`): a・b・n・変調器の表は Ref-1 と同じ関数 (`ref1_reduced` の b の範囲は U・V の両方、
     `_fac_bound` は bf・bfr・bff を 1 サンプルで変わる信号とし、`Ref3Split.fac_extra` (V_x の分) を足す)。x は
     `Ref3Split.x_reduced` (y = G(1) V_k + ΔV で駆動される系、ΔV の上限は `vx_bounds` = 全面白の絵の周期定常) で、系の入力は
-    ΔV_{k+1} の 3 本 (遅れ 0)。V_k の分は直達だけなので行列積の窓に入れず、`x.dir` = G(1) を gemm_y の累積の初期値として足す
-    (`linear::DirEpi`)。cl3 が ΔV を、VXB の後ろの面 (`LinearBlock::dir_base`) に V_k を書く (`Clamp::nd` = 3)。V_{k+1} と V_k を
-    別のタップのまま縮めると float32 の丸めが遅いモードに溜まる (7e-6 V)。クランプの R の係数が負になる回路にしたら、
-    `vx_bounds` の単調性の議論が崩れる (止める)。
+    ΔV_{k+1} の 3 本 (遅れ 0)。V_k の分は直達だけなので行列積の窓に入れない: チャンクの先頭の V から `x.dirc` = G(1) を
+    gemm_y の累積の初期値として足し (`linear::DirEpi`)、チャンクの中の変化はテプリッツの遅れ 1 以上に G(1) として畳む
+    (`linear_block(cum=…)`)。cl3 が ΔV と、VXB の ΔV の面の後ろ (`LinearBlock::dir_off`) に x のチャンクの先頭の V_x を書く。
+    V_{k+1} と V_k を別のタップのまま縮めると float32 の丸めが遅いモードに溜まる (7e-6 V)。クランプの R の係数が負になる
+    回路にしたら、`vx_bounds` の単調性の議論が崩れる (止める)。x を出力の組 (q0・q1・r は輝度の向きの 1 本だけで駆動される) で
+    2 つのブロックに分ける形は、実機で重くなった (PLAN §9)。
 
 ## 受像機・伝送路の規約 (`receiver/`、`channel.py`、`scenario.py`)
 
@@ -384,9 +387,10 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
     4 行の組を vec4 で、ビットの窓は 4 行の語を vec4<u32> で置いて内側のループでビットを取り出す。ビット単位で同じ
     (`CSRT_GEMM_BV=0` で前の形)。
   - 出力に足す形 (`{name}.acc`、`GemmSpec::acc`): gemm_y が C + 積を書く (Ref-3 の x を a の出力に足す。行列積のブロックだけ)。
-  - 直達だけの入力 (`{name}.dir` = G (p × nd)、`GemmSpec::dir`・`DirEpi`): 状態を駆動しない遅れ 0 の入力は窓に入れず、gemm_y が
-    累積のレジスタの初期値を G · 入力にしてから K のループを回す (後処理で足すとレジスタが増えて、実機で 0.34 ms 重かった)。
-    入力は列 (in_row0 + n 行 × n_sig) の後ろの面に、同じ行の並びで nd 本。f32 の入力の行列積のブロックだけ。
+  - チャンクの先頭の直達の入力 (`{name}.dirc` = G (p × nd)、`GemmSpec::dir`・`DirEpi`): 出力に G · (チャンク s の入力) を足す。
+    gemm_y が累積のレジスタの初期値にしてから K のループを回す (後処理で足すとレジスタが増えて、実機で 0.34 ms 重かった)。
+    入力は入力のバッファの要素 `dir_off` (持ち主が決める) からチャンクごとに nd 本。履歴のない f32 の入力の行列積のブロックだけ。
+    チャンクの中の変化は書き出しでテプリッツに畳む (`linear_block(cum=…)`)。前の版のサンプルごとの `{name}.dir` は読まない。
   - gemm_k の後処理の局所のスキャンは、1 ワークグループ = 1 タイル (BM 64) ならワークグループのメモリで回す (`scan_sm`。DRAM の
     w の上で 64 行を逐次に読み書きするより速い。実機の Ref-3 の x.gemm_k 0.71 → 0.55 ms、ビット単位で同じ。`CSRT_SCAN_SM=0` で前の形)。
   - 漸化式 (rec_k → scan_fix → rec_free): 状態 ≤ `REC_MAX_D` (9) のとき。係数 (rA・rB・rC・rD・rX0) をシェーダに焼き込み、
