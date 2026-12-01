@@ -213,7 +213,7 @@ impl Ref1Light {
         let nm = if first { "ref1l.ends0" } else { "ref1l.ends" };
         let pe = pipes.get(gpu, nm, &ends_src(k, px, !first))?;
         prog.dispatch(gpu, "ref1l.ends", &pe, &[&px.raw, &px.pal, &px.fmt, &self.etv, &self.bs, &self.lt.w, self.lt.mm(), &self.lt.z0],
-                      [k.s.div_ceil(WG_E), 1, 1]);
+                      [(k.s * if k.lay.general { k.c.div_ceil(4) } else { 1 }).div_ceil(WG_E), 1, 1]);
         prog.append(self.lt.program_scan(gpu, pipes, &self.bs, false)?);
         let (yb, off) = dst.unwrap_or((&self.y, 0));
         let po = pipes.get(gpu, &format!("ref1l.out@{off}"), &out_src(k, px, off))?;
@@ -261,19 +261,21 @@ fn ends_src(k: &LConsts, px: &Pixels, commit: bool) -> String {
         "  _ = &WST;\n  _ = &MM;\n  _ = &Z0;\n".into()
     };
     let lay = &k.lay;
-    // 組の画素の注入 (Ref-1 の形は前と同じ式)
-    let (pdv, inner) = if lay.general {
+    // 組の画素の注入 (Ref-1 の形は前と同じ式)。組の並びでは 1 スレッド = チャンク s の列 c4..c4 + 3 (和は vec4):
+    // 1 スレッドで全部の列を回すと、Adreno で Ref-1 の形 (画素の数あたり) の 10 倍あまり遅かった (組の中の画素の
+    // ループを展開しても同じ)。Ref-1 の形は 1 スレッド 1 チャンクのほうが速い (4 列ずつにすると 1〜2 割遅い。PLAN §9)
+    let (pdv, inner, head, tail) = if lay.general {
         (
-            lay.pdv_src(&format!("vec3<f32>(ETV[TVO], ETV[TVO + {tvn}u], ETV[TVO + {tvn2}u])", tvn = k.tvn, tvn2 = 2 * k.tvn)),
+            lay.pdv_src(&format!("vec3<f32>(ETV[TVO], ETV[TVO + {tvn}u], ETV[TVO + {tvn2}u])", tvn = k.tvn, tvn2 = 2 * k.tvn))
+                // 列 b..b + 3 (最後の組の C 以降は次の行か δv の表を読むが、書かない)
+                + "fn et4(b: u32) -> vec4<f32> { return vec4<f32>(ETV[b], ETV[b + 1u], ETV[b + 2u], ETV[b + 3u]); }\n",
             format!(
                 "      let t = {a0}i + {spl}i * r + {dot}i * j;
       let ph = {ph};
       for (var g = 0; g < {grp}; g = g + 1) {{
         let d = pdv(r, j, g);
-        let base = ((u32(ph * {grp} + g) * {l}u + u32(t - lo)) * 3u) * C;
-        for (var col = 0u; col < C; col = col + 1u) {{
-          acc[col] = acc[col] + ETV[base + col] * d.x + ETV[base + C + col] * d.y + ETV[base + 2u * C + col] * d.z;
-        }}
+        let b = ((u32(ph * {grp} + g) * {l}u + u32(t - lo)) * 3u) * C + c4;
+        acc = acc + et4(b) * d.x + et4(b + C) * d.y + et4(b + 2u * C) * d.z;
       }}
 ",
                 a0 = k.a0,
@@ -283,6 +285,22 @@ fn ends_src(k: &LConsts, px: &Pixels, commit: bool) -> String {
                 grp = lay.grp,
                 l = k.l
             ),
+            format!(
+                "  let gi = wid.x * {wge}u + lid.x;
+  let s = gi / {ng}u;
+  let c4 = (gi - s * {ng}u) * 4u;
+  if (s >= {ns}u) {{ return; }}
+  var acc = vec4<f32>(0.0);
+",
+                wge = WG_E,
+                ng = k.c.div_ceil(4),
+                ns = k.s
+            ),
+            "  for (var e = 0u; e < 4u; e = e + 1u) {
+    if (c4 + e < C) { BS[s * C + c4 + e] = acc[e]; }
+  }
+"
+            .to_string(),
         )
     } else {
         (
@@ -303,6 +321,16 @@ fn ends_src(k: &LConsts, px: &Pixels, commit: bool) -> String {
                 a8 = k.a8,
                 l = k.l
             ),
+            format!(
+                "  let s = wid.x * {wge}u + lid.x;
+  if (s >= {ns}u) {{ return; }}
+  var acc: array<f32, {c}>;
+",
+                wge = WG_E,
+                ns = k.s,
+                c = k.c
+            ),
+            "  for (var col = 0u; col < C; col = col + 1u) { BS[s * C + col] = acc[col]; }\n".to_string(),
         )
     };
     format!(
@@ -324,10 +352,7 @@ fn dv(p: u32) -> vec3<f32> {{
 }}
 {pdv}@compute @workgroup_size({wge})
 fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {{
-{commit_s}  let s = wid.x * {wge}u + lid.x;
-  if (s >= {ns}u) {{ return; }}
-  var acc: array<f32, {c}>;
-  let lo = i32(s * {l}u) - {lf}i + 1;
+{commit_s}{head}  let lo = i32(s * {l}u) - {lf}i + 1;
   let hi = lo + {l}i - 1;
   var r = row0(lo);
   for (var q = 0; q < 2; q = q + 1) {{
@@ -336,8 +361,7 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
 {inner}    }}
     r = r + 1;
   }}
-  for (var col = 0u; col < C; col = col + 1u) {{ BS[s * C + col] = acc[col]; }}
-}}
+{tail}}}
 "#,
         code = code_src(bb),
         rows = rows_src(k),
@@ -348,7 +372,6 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
         mk = k.tvn - 1,
         bb2 = 2 * bb,
         wge = WG_E,
-        ns = k.s,
         l = k.l,
         lf = k.lf,
     )

@@ -700,8 +700,9 @@ def _runtime_native(args, source, fs: float, n: int, channel, cfg, interlaced: b
     w = dict(zip(info["wall_labels"], info["wall_us"]))
     print(f"同期 (step) の 1 フレーム: 計 {w['total'] / 1e3:.2f} ms (CPU: 記録 {(w['encode1'] + w['encode2']) / 1e3:.2f} ms、"
           f"遅いパス {w['slowpath'] / 1e3:.2f} ms、表 {w['tables'] / 1e3:.2f} ms)")  # fmt: skip
-    # パイプライン (エミュレータの使い方): [エミュレータの 1 フレーム] → 表示を読む (前のフレーム) → 画素を渡す → submit。
-    # CPU が止まる時間を測る (1 フレームの GPU の仕事は鎖の中の作業のスレッドが回す。出力の配列は使い回す)
+    # パイプライン (エミュレータの使い方): [エミュレータの 1 フレーム] → 画素を渡す → submit → 表示を読む (前のフレーム)。
+    # 深さ 2 は表示を submit の前に読む (compositesim_rt.h)。CPU が止まる時間を測る (1 フレームの GPU の仕事は鎖の中の
+    # 作業のスレッドが回す。出力の配列は使い回す)
     nc = native_rt.NativeChain(bundle, backend=args.backend)
     nc.set_depth(args.depth)
     rows = (0, 1) if interlaced else (0, 2)  # 240p はフィールドの行だけ読む
@@ -720,14 +721,18 @@ def _runtime_native(args, source, fs: float, n: int, channel, cfg, interlaced: b
     for i in range(args.frames):
         time.sleep(args.emu_ms / 1e3)
         ta = time.perf_counter()
-        img = nc.rgba(*rows, out=out)
+        if args.depth >= 2:
+            img = nc.rgba(*rows, out=out)
         tb = time.perf_counter()
         if pix is not None:
             nc.set_pixels(pix[i])
         tc = time.perf_counter()
         nc.submit(source[i] if host else None)
         td = time.perf_counter()
-        tm.append([tb - ta, tc - tb, td - tc, td - ta])
+        if args.depth < 2:
+            img = nc.rgba(*rows, out=out)
+        te = time.perf_counter()
+        tm.append([tb - ta + te - td, tc - tb, td - tc, te - ta])
         if args.anim:
             gif.append(img[..., :3].copy())
         inf = nc.info()

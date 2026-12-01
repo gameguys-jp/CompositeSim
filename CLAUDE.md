@@ -60,7 +60,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   エッジの位置がサンプルの相 mod 16 で変わる分を、線形ブロック a の相ごとの入力の行列・クランプの相の表・F 群への相ごとの重みに。
   RTX 3090 Ti の GPU の計 1.17・0.87 ms)。受像機の表示の振幅を設定のライン周波数で決める形に直した。段階 3 のモード L も
   作った (画素の並びを 3 ドットの組に、基準の絵を「表示の中が灰色・外は黒」に、クランプの偏差を相の表に。表示はモード A と
-  PSNR 48〜56 dB)。次は Phase 7 の残り。
+  PSNR 48〜56 dB)。fc85 の実機の測定を受けて、深さ 1 で表示を読む順を submit の後にし (いつも遅れ 1 フレーム)、fc85 のモード L の
+  ends を直して実機の 1 GHz 換算 4.14 → 3.57 ms。次は Phase 7 の残り。
 - 決定事項、根拠、ロードマップ、進捗は `docs/PLAN.md` にある。設計判断を変えたときは `docs/PLAN.md` も更新する。
 
 ## コマンド
@@ -335,7 +336,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   `light_start` (VSYNC の中)。クランプの偏差は相 × 種類の 64 パターン (`ref3l.ph`、表 CLC の 4 つ目の vec4 に rref、
   `map_src_phased(…, Some(3))`)。並びの式は `light_sample_pixels` (デジタル部) と突き合わせる (`build_light3` が止める)。
   - ランタイムは並びが Ref-1 の形でないときだけ (`ref1.GRP`・`OFFS` など、`light::Layout`) 組を回すシェーダを作る。Ref-1・
-    Ref-3 のモード L のシェーダの文字列は変えない (`Layout::general` が偽の経路)。
+    Ref-3 のモード L のシェーダの文字列は変えない (`Layout::general` が偽の経路)。組の並びの `ref1l.ends` は 1 スレッド = 1 チャンクの
+    4 列 (和は vec4。1 スレッドで全部の列を回すと実機で 8 倍遅い。Ref-1 の形は 1 スレッド 1 チャンクのほうが速い。PLAN §6.3)。
   - クランプの期間 (ドット 29〜42) に黒でない画素があると、V_x が大きく動き (縁の色 4 で 0.27 V)、線形化の誤差が最大 6 IRE・
     実効値 1 IRE、行の中で δV を直線とみなす誤差が 0.3〜0.6 IRE 出る (表示の中だけなら 1.5 IRE・0.28 IRE と 1e-6 V。
     `test_fc85.py` の `test_light_close_to_full`・`test_light_row_linear_error`)。保証の外 (モード A でも表の範囲を外れうる)。
@@ -436,6 +438,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
     済ませていなければ読むときに待つ (`Disp::target`、作業のスレッドがブロックごとに `finished` を進めて `Condvar` で知らせる)。
     D = 1 は待たずに済ませた最新 (前と同じ)。作業のスレッドを使わないときは 1。重い機械 (実機の Ref-3 のモード C) 向けで、
     表示が 1 フレーム遅れる。情報の `depth`・`shown`、`csrt_bench --depth`、`runtime --native --depth`。
+    表示を読む順は D = 1 は submit の後、D = 2 は submit の前 (`compositesim_rt.h`。D = 1 で先に読むと、作業のスレッドが
+    遅れたとき 2 つ前のフレームになる)。例 (`emu_demo.c`)・`csrt_bench`・CLI もこの順。
   - 表示の読み戻し用のバッファは 3 枚 (ブロックの番号 mod 3 = `NB`、深さの上限 + 1)。作業のスレッドが G2 の完了を待って map し、
     次にそこへ写す G2 の前に unmap する (`Back::release`。G2 を流す経路 (`second_half`、`profile`) は必ず通す)。`read_rgba` は
     map 済みなら写すだけ、`map_rgba` は先頭のポインタを返す (次の submit・step まで有効)。状態 (`Disp`: バッファごとのブロックの

@@ -12,8 +12,9 @@
 //!   ほかの GPU (PC) の結果と比べられる。
 //! - GPU: 同期で 8 フレーム回した後、カーネルごとの時間を R 回 (既定 10) 測り、カーネルごとの中央値の和を G1・G2 とする。
 //! - 同期 (step) の 1 フレーム: その 8 フレームのうち 2 フレーム目からの中央値。
-//! - パイプライン (エミュレータの使い方): [エミュレータの 1 フレーム (MS ミリ秒眠る)] → 表示を読む → 画素を渡す → submit を
-//!   N フレーム (既定 600) 回し、呼び出し側が止まる時間の中央値と 95 % 点を出す。
+//! - パイプライン (エミュレータの使い方): [エミュレータの 1 フレーム (MS ミリ秒眠る)] → 画素を渡す → submit → 表示を読む
+//!   (深さ 2 は表示を読む → 画素 → submit) を N フレーム (既定 600) 回し、呼び出し側が止まる時間の中央値と 95 % 点、
+//!   表示の遅れ (最後に渡したフレームの何フレーム前を見せたか) を出す。
 //! - FILE は 1 フレームの画素 (生のバイト列)。大きさで形式を決める (幅 × 高さ × 1: パレット番号 u8、× 2: DAC のコード u16、
 //!   × 4: RGBA8)。`random` なら乱数の画素 (表を引くカーネルが最も遅い絵)。なければ画素を渡さない (バンドルの最初の画素のまま)。
 //!
@@ -232,8 +233,9 @@ fn run() -> Res<()> {
     let period = Duration::from_secs_f64(1.0 / 59.94);
     let mut next = Instant::now() + period;
     c.set_depth(depth)?;
-    // 表示が 1 フレームずつ進まなかった回数 (同じフレームを 2 回、飛ばした)
+    // 表示が 1 フレームずつ進まなかった回数 (同じフレームを 2 回、飛ばした)、表示の遅れ (最後に渡したフレーム − 表示のフレーム)
     let (mut repeat, mut skip, mut prev_shown) = (0usize, 0usize, None::<u64>);
+    let mut lag = [0usize; 4];
     for f in 0..frames {
         // エミュレータの 1 フレーム (眠る) の後、表示の周期 (59.94 Hz) にそろえる (--unpaced ならそろえない)
         std::thread::sleep(emu);
@@ -246,25 +248,36 @@ fn run() -> Res<()> {
             }
             next = next.max(Instant::now()) + period;
         }
+        // 深さ 2 は表示を submit の前に、深さ 1 は後に読む (compositesim_rt.h の使い方。遅れが depth フレームでそろう)
         let ta = Instant::now();
-        c.read_rgba(&mut out, row0, step)?;
-        let tb_ = Instant::now();
+        if depth >= 2 {
+            c.read_rgba(&mut out, row0, step)?;
+        }
+        let tr = Instant::now();
+        set_pix(&mut c)?;
+        let tc = Instant::now();
+        c.submit(None)?;
+        let td = Instant::now();
+        if depth < 2 {
+            c.read_rgba(&mut out, row0, step)?;
+        }
+        let te = Instant::now();
         let sh = c.shown();
         if let (Some(a), Some(b), true) = (prev_shown, sh, f > 2) {
             repeat += (b == a) as usize;
             skip += (b > a + 1) as usize;
         }
         prev_shown = sh;
-        set_pix(&mut c)?;
-        let tc = Instant::now();
-        c.submit(None)?;
-        let td = Instant::now();
+        // 遅れ: このフレームの表示に出るのは、最後に渡した (このフレームの) 画素の何フレーム前か
+        if let (Some(b), true) = (sh, f > 2) {
+            lag[(c.frames - 1 - b).min(3) as usize] += 1;
+        }
         if f >= 2 {
             let ms = |a: Instant, b: Instant| (b - a).as_secs_f64() * 1e3;
-            rd.push(ms(ta, tb_));
-            sp.push(ms(tb_, tc));
+            rd.push(ms(ta, tr) + ms(td, te));
+            sp.push(ms(tr, tc));
             sb.push(ms(tc, td));
-            stall.push(ms(ta, td));
+            stall.push(ms(ta, te));
             let t = c.timing;
             ww.push(t.wait_worker / 1e3);
             pe1.push(t.encode1 / 1e3);
@@ -287,8 +300,9 @@ fn run() -> Res<()> {
              median(&mut pe1), median(&mut pw1.clone()), quantile(&mut pw1.clone(), 0.95), median(&mut psl), median(&mut ptb), median(&mut pe2));
     println!("  59.94 Hz に間に合わなかったフレーム: {late_frames}、段 1 を先に送ったフレーム {}、late {}、表の範囲外 (変調器 {}, 出力段 {})", c.ahead, c.late, c.oor.total[0], c.oor.total[1]);
     println!("  パイプラインの深さ {depth}: 表示が 1 フレームずつ進まなかった回数: 同じフレーム {repeat}、飛ばした {skip}");
+    println!("  表示の遅れ (フレーム): 0: {}、1: {}、2: {}、3 以上: {}", lag[0], lag[1], lag[2], lag[3]);
     println!(
-        "RESULT {{\"gpu\": \"{}\", \"n\": {}, \"g1_us\": {g1:.1}, \"g2_us\": {g2:.1}, \"g1_run_us\": [{g1min:.1}, {g1med:.1}, {g1max:.1}], \"g2_run_us\": [{g2min:.1}, {g2med:.1}, {g2max:.1}], \"g1\": {}, \"g2\": {}, \"step_ms\": {:.3}, \"step_cpu_ms\": [{:.3}, {:.3}, {:.3}, {:.3}, {:.3}], \"stall_ms\": [{st_med:.3}, {st_p95:.3}, {st_max:.3}], \"wait1_ms\": [{:.3}, {:.3}], \"wait_worker_ms\": {:.3}, \"late_frames\": {late_frames}, \"depth\": {depth}, \"repeat\": {repeat}, \"skip\": {skip}, \"ahead\": {}, \"late\": {}, \"oor\": [{}, {}]}}",
+        "RESULT {{\"gpu\": \"{}\", \"n\": {}, \"g1_us\": {g1:.1}, \"g2_us\": {g2:.1}, \"g1_run_us\": [{g1min:.1}, {g1med:.1}, {g1max:.1}], \"g2_run_us\": [{g2min:.1}, {g2med:.1}, {g2max:.1}], \"g1\": {}, \"g2\": {}, \"step_ms\": {:.3}, \"step_cpu_ms\": [{:.3}, {:.3}, {:.3}, {:.3}, {:.3}], \"stall_ms\": [{st_med:.3}, {st_p95:.3}, {st_max:.3}], \"wait1_ms\": [{:.3}, {:.3}], \"wait_worker_ms\": {:.3}, \"late_frames\": {late_frames}, \"depth\": {depth}, \"repeat\": {repeat}, \"skip\": {skip}, \"lag\": [{}, {}, {}, {}], \"ahead\": {}, \"late\": {}, \"oor\": [{}, {}]}}",
         c.gpu.info.replace('"', "'"),
         c.n(),
         json_kernels(&k1),
@@ -302,6 +316,10 @@ fn run() -> Res<()> {
         median(&mut pw1.clone()),
         quantile(&mut pw1.clone(), 0.95),
         median(&mut ww),
+        lag[0],
+        lag[1],
+        lag[2],
+        lag[3],
         c.ahead,
         c.late,
         c.oor.total[0],

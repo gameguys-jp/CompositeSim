@@ -77,7 +77,8 @@ int main(int argc, char **argv) {
     uint32_t *disp = malloc((size_t)rows * dw * 4);
     int frames = atoi(argv[2]);
     double emu_ms = argc > 4 ? atof(argv[4]) : 0.0;
-    if (argc > 5) CHECK(csrt_chain_set_depth(c, (uint32_t)atoi(argv[5]), err, sizeof err));
+    uint32_t depth = argc > 5 ? (uint32_t)atoi(argv[5]) : 1;
+    CHECK(csrt_chain_set_depth(c, depth, err, sizeof err));
     double sum = 0.0, worst = 0.0;
     int counted = 0;
     for (int f = 0; f < frames; f++) {
@@ -86,9 +87,11 @@ int main(int argc, char **argv) {
         while (now_ms() - te < emu_ms) {
         }
         double t0 = now_ms();
-        CHECK(csrt_chain_read_rgba(c, disp, (size_t)rows * dw, 0, 2, err, sizeof err)); /* 前のフレームの表示 (待たない) */
+        /* 深さ 2 は表示を submit の前に、深さ 1 は後に読む (どちらも遅れが depth フレームでそろう) */
+        if (depth >= 2) CHECK(csrt_chain_read_rgba(c, disp, (size_t)rows * dw, 0, 2, err, sizeof err));
         CHECK(csrt_chain_set_pixels(c, pix, (size_t)w * h * 4, CSRT_PIX_RGBA8, w, h, (size_t)w * 4, err, sizeof err));
         CHECK(csrt_chain_submit(c, NULL, 0, err, sizeof err));
+        if (depth < 2) CHECK(csrt_chain_read_rgba(c, disp, (size_t)rows * dw, 0, 2, err, sizeof err)); /* 前のフレームの表示 */
         double dt = now_ms() - t0;
         if (f >= 2) {
             sum += dt;
