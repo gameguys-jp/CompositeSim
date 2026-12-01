@@ -569,8 +569,6 @@ def cmd_runtime(args: argparse.Namespace) -> None:
     elif args.source == "fc85":
         if not args.native:
             raise SystemExit("fc85 は本番のランタイム (--native) だけ")
-        if args.light is not None:
-            raise SystemExit("fc85 のモード L はまだありません")
         from .circuit.fc85 import Fc85Config, Fc85Model
         from .circuit.ref1_sim import oscillator_grid
         from .runtime.fc85_rt import fc85_split
@@ -587,6 +585,14 @@ def cmd_runtime(args: argparse.Namespace) -> None:
         if rx_kw["yc"] == "comb":
             raise SystemExit("fc85 は 1 ラインが 228 fsc で、くし形は使えない (--yc trap)")
         cfg = gen.receiver_config(fsc, width=args.out_width, **rx_kw)
+        if args.light is not None:
+            from .circuit.ref3_light import build_light3
+
+            lm = build_light3(model, ds=args.light or 11, log=print)
+            print(f"信号源: fc85 のタイミングの Ref-3 の軽い版 (モード L、dot_phase {cfg85.dot_phase}: 遅いモード {lm.base.ds} 個、"
+                  f"FIR {lm.base.lf} サンプル、切った誤差の上限 {lm.base.bound:.1e} V、δV の FIR {lm.lv} サンプル・上限 {lm.bound:.1e} V)")  # fmt: skip
+            _runtime_native(args, lm, fs, n, ChannelConfig(**ch_kw), cfg, False, t0, codes=codes)
+            return
         sp = fc85_split(model, codes, passes=args.passes or 2)
         print(f"信号源: fc85 のタイミングの Ref-3 (dot_phase {cfg85.dot_phase}、格子 {args.grid}、固定点 {sp.passes} 回、"
               f"線形ブロック a・x の状態 {sp.sys_a.d}・{sp.sys_x.d}、エッジの相 {sp.edge_P}、F 群 {len(sp.F)}、"

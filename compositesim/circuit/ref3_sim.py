@@ -115,6 +115,24 @@ def _nearest(x: np.ndarray, options: list[float]) -> np.ndarray:
     return i
 
 
+def bf_edge_phases(sig, P: int) -> tuple[np.ndarray, np.ndarray]:
+    """bf の入り・出の区間内の位置を、信号の先頭からのサンプルの相 (mod P) ごとに (P,) (なければ 0)。
+    同じ相・同じ向きで位置が違えば止める (`ClampModel.taps_phased` の引数)。"""
+    v, t = sig.values[sig.index("bf")], sig.tau[sig.index("bf")]
+    out = []
+    for want in (1, 0):
+        e = np.nonzero((t > 0) & (v == want))[0]
+        ph = np.zeros(P)
+        for q in range(P):
+            ts = np.unique(t[e[e % P == q]])
+            if len(ts) > 1:
+                raise ValueError("bf のエッジの位置が相と向きで決まりません")
+            if len(ts):
+                ph[q] = ts[0]
+        out.append(ph)
+    return out[0], out[1]
+
+
 class ClampModel:
     """RGB 入力の結合コンデンサとクランプ (CL)。チャンネルごとに状態 [ロジックの RC (DAC の状態)、V_x]。
 

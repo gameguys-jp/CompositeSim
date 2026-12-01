@@ -11,13 +11,17 @@
 //!   一定の δV の分 G δV[8k] はチャンクの先頭の δV から gemm_y で足し (`linear::DirEpi`)、チャンクの中の変化は
 //!   テプリッツに畳んである (`export.linear_block(cum=…)`)。出力は生成側の出力 (`ref1l.out` が書いた後) に足す。
 //!
-//! 語 (サンプル i): ビット 0 bf、1 bfr (立ち上がり)、2 bff (立ち下がり)、3 画素あり、4.. 画素のコード (3B ビット)。
+//! 語 (サンプル i): ビット 0 bf、1 bfr (立ち上がり)、2 bff (立ち下がり)、3 画素あり (基準が灰色の画素。基準が黒の画素
+//! (fc85 の既定の表示の外) は 0 で、基準の分を引かない)、4.. 画素のコード (3B ビット)。
+//! 区間内のエッジの位置が相で変わる回路 (fc85) は、写像の係数をパターン = 4 · (i mod ph) + 種類 の表 CLC から引く
+//! (`ref3::map_src_phased`、i はフレームの中のサンプル)。
 
 use crate::bundle::Bundle;
 use crate::gpu::{Gpu, Pipelines, Program, Res};
+use crate::light::Layout;
 use crate::linear::LinearBlock;
 use crate::ref1::{code_src, Pixels};
-use crate::ref3::{cl2_src, map_src, CL_WG};
+use crate::ref3::{cl2_src, comb_src, map_src, map_src_phased, CL_WG};
 
 /// 語の中の画素のコードの位置
 const SH: u32 = 4;
@@ -34,7 +38,10 @@ pub struct ClampL {
     s0: u32,
     spl: u32,
     dot: u32,
+    lay: Layout,
     src_map: String,
+    /// 相で変わるクランプの係数の表 (パターンごとに vec4 が 4 つ。`ref3::map_src_phased`)
+    clc: Option<wgpu::Buffer>,
     /// 線形ブロック xl (行 = 8 サンプル)
     pub xl: LinearBlock,
     bfw: wgpu::Buffer,
@@ -48,7 +55,7 @@ pub struct ClampL {
 }
 
 impl ClampL {
-    pub fn load(gpu: &Gpu, bd: &Bundle, n: u32, px: &Pixels) -> Res<ClampL> {
+    pub fn load(gpu: &Gpu, bd: &Bundle, n: u32, px: &Pixels, lay: &Layout) -> Res<ClampL> {
         let u = |nm: &str| bd.uint(&format!("ref3l.{nm}"));
         let f = |nm: &str| bd.f32(&format!("ref3l.{nm}"));
         let bb = px.dac_bits;
@@ -57,11 +64,23 @@ impl ClampL {
         let rref = f("rref")?;
         let bfw = bd.u32("ref3l.bfw")?;
         let (s0, spl, dot) = (u("S0")?, u("SPL")?, u("DOT")?);
-        if e.len() != 4 || c.len() != (12 * bb) as usize || rref.len() != 12 || bfw.len() != n.div_ceil(32) as usize
-            || SH + 3 * bb > 32 || dot == 0 || spl < dot * px.pw  // fmt: skip
+        let ph = if bd.has_scalar("ref3l.ph") { u("ph")? } else { 1 };
+        let np = 4 * ph as usize;
+        if ph == 0 || !n.is_multiple_of(ph) || (ph > 1 && bb != 4) || e.len() != np || c.len() != np * (3 * bb) as usize || rref.len() != 3 * np
+            || bfw.len() != n.div_ceil(32) as usize || SH + 3 * bb > 32 || dot == 0 || spl < dot * lay.lw  // fmt: skip
         {
             return Err("ref3 (軽い版): クランプの係数の大きさが合いません".into());
         }
+        // 相の表: パターンごとに [遅れ 0・1・2 の C (ビット 0..3)、(E, 遅れ 0・1・2 の rref)]
+        let clc = (ph > 1).then(|| {
+            let mut v = vec![0.0f32; np * 16];
+            for p in 0..np {
+                v[p * 16..p * 16 + 12].copy_from_slice(&c[p * 12..p * 12 + 12]);
+                v[p * 16 + 12] = e[p];
+                v[p * 16 + 13..p * 16 + 16].copy_from_slice(&rref[p * 3..p * 3 + 3]);
+            }
+            gpu.upload("ref3l.clc", &v)
+        });
         let mut xl = LinearBlock::load(gpu, bd, "xl")?;
         if !n.is_multiple_of(8) || xl.n() * 8 != n || xl.p != 8 || xl.n_sig != 3 || xl.h != 0 || xl.n_dir() != 3 || xl.bits || !xl.acc {
             return Err("ref3 (軽い版): 線形ブロック xl の次元が合いません".into());
@@ -78,7 +97,9 @@ impl ClampL {
             s0,
             spl,
             dot,
-            src_map: map_src(&e, &c, bb, SH, (0, 1, 2), Some((3, &rref))),
+            lay: lay.clone(),
+            src_map: if ph > 1 { map_src_phased(ph, SH, (0, 1, 2), Some(3)) } else { map_src(&e, &c, bb, SH, (0, 1, 2), Some((3, &rref))) },
+            clc,
             bfw: gpu.upload("ref3l.bfw", &bfw),
             ca: gpu.storage("ref3l.ca", 16 * nc as u64),
             vs: gpu.storage("ref3l.vs", 16 * nc as u64),
@@ -93,8 +114,12 @@ impl ClampL {
     pub fn program(&self, gpu: &Gpu, pipes: &mut Pipelines, px: &Pixels, dst: &wgpu::Buffer, off: u32) -> Res<Program> {
         let mut prog = Program::default();
         let p = pipes.get(gpu, "ref3l.cl1", &self.cl1_src(px))?;
-        prog.dispatch(gpu, "ref3l.cl1", &p, &[&px.raw, &px.pal, &px.fmt, &self.bfw, &self.ca, &self.rp], [self.nc, 1, 1]);
-        let p = pipes.get(gpu, "ref3l.cl2", &cl2_src(self.nc, &self.src_map))?;
+        let mut bufs = vec![&px.raw, &px.pal, &px.fmt, &self.bfw, &self.ca, &self.rp];
+        bufs.extend(self.clc.as_ref());
+        prog.dispatch(gpu, "ref3l.cl1", &p, &bufs, [self.nc, 1, 1]);
+        // (相の表を使うときは、cl2 は cl_map を使わないので合成と走査だけ)
+        let map = if self.clc.is_some() { comb_src() } else { self.src_map.clone() };
+        let p = pipes.get(gpu, "ref3l.cl2", &cl2_src(self.nc, &map))?;
         prog.dispatch(gpu, "ref3l.cl2", &p, &[&self.ca, &self.vs, &self.vc], [1, 1, 1]);
         let p = pipes.get(gpu, "ref3l.cl3", &self.cl3_src())?;
         prog.dispatch(gpu, "ref3l.cl3", &p, &[&self.rp, &self.vs, &self.xe], [(self.n / 8).div_ceil(CL3_WG), 1, 1]);
@@ -147,7 +172,36 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
     /// 行の終わりまでの合成 (包含的な走査) を RP に、最後のスレッドがワークグループの合成を CA に書く。
     fn cl1_src(&self, px: &Pixels) -> String {
         let bb = px.dac_bits;
-        let (n, w, h) = (self.n, px.pw, px.ph);
+        let (n, w, h) = (self.n, self.lay.lw, self.lay.lh);
+        let mask = (1u32 << (3 * bb)) - 1;
+        let lay = &self.lay;
+        // 組 (r, j) のサンプルの画素 (Ref-1 の形は前と同じ式)
+        let pix = if lay.general {
+            let mut g = String::from("      var g = 0;\n");
+            for (q, o) in lay.offs.iter().enumerate().take(lay.grp as usize).skip(1) {
+                g += &format!("      if (q >= {o}i) {{ g = {q}; }}\n");
+            }
+            let [r0, r1, x0, x1] = lay.rect;
+            format!(
+                "      let j = o / {dot}i;
+      let q = o - j * {dot}i;
+{g}      let x = {grp}i * j + g;
+      if (x >= {xm}i) {{
+        w = w | ((code(u32({pb}i + {ps}i * r + x)) & {mask}u) << {sh}u);
+        if (r >= {r0}i && r < {r1}i && x >= {x0}i && x < {x1}i) {{ w = w | 8u; }}
+      }}
+",
+                dot = self.dot,
+                grp = lay.grp,
+                xm = lay.xm,
+                pb = lay.pb,
+                ps = lay.ps,
+                sh = SH
+            )
+        } else {
+            format!("      w = w | 8u | ((code(u32(r * {w}i + o / {dot}i)) & {mask}u) << {sh}u);\n", dot = self.dot, sh = SH)
+        };
+        let clc = if self.clc.is_some() { "@group(0) @binding(6) var<storage, read> CLC: array<vec4<f32>>;\n" } else { "" };
         let body = format!(
             "  if (l % 2u == 1u) {{
     let r = wid.x * {rw}u + l / 2u;
@@ -166,7 +220,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
 @group(0) @binding(3) var<storage, read> BFW: array<u32>;
 @group(0) @binding(4) var<storage, read_write> CA: array<vec4<f32>>;
 @group(0) @binding(5) var<storage, read_write> RP: array<vec4<f32>>;
-var<workgroup> WS: array<u32, {ws}>;
+{clc}var<workgroup> WS: array<u32, {ws}>;
 {code}
 {map}
 fn bfv(k: u32) -> u32 {{ return (BFW[k >> 5u] >> (k & 31u)) & 1u; }}
@@ -182,8 +236,7 @@ fn word(i: i32) -> u32 {{
     let r = t / {spl}i;
     let o = t - r * {spl}i;
     if (r < {h}i && o < {dw}i) {{
-      w = w | 8u | ((code(u32(r * {w}i + o / {dot}i)) & {mask}u) << {sh}u);
-    }}
+{pix}    }}
   }}
   return w;
 }}
@@ -219,10 +272,7 @@ fn main(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) wid
             nm1 = n - 1,
             s0 = self.s0,
             spl = self.spl,
-            dot = self.dot,
             dw = self.dot * w,
-            mask = (1u32 << (3 * bb)) - 1,
-            sh = SH,
             wg = CL_WG,
         )
     }

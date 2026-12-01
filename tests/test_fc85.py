@@ -275,3 +275,116 @@ def test_fc85_through_receiver(model, grid):
     row = np.nanmean(Y[:, 100:500], axis=1)
     lit = np.nonzero(row > 30)[0]
     assert abs(lit[0] - 24) <= 2 and abs(lit[-1] - 215) <= 2
+
+
+# ---- モード L (`ref3_light.build_light3`、PLAN §4.3・§6.3) ----
+
+
+def test_light_layout_matches_digital(grid):
+    """モード L の画素の並び (3 ドット = 16 サンプルの組、`PixelLayout`) の式が、デジタル部の答え (サンプルで出ている画素と、
+    その基準が灰色か) とすべての dot_phase で一致する。基準の絵は既定の表示が灰色で外が黒。フレームの先頭は VSYNC の中で、
+    画素はフレームの境目から離れている (画素の応答 100 サンプルほどがまたがない)。"""
+    for K in range(6):
+        gen = Fc85Generator(Fc85Config(dot_phase=K))
+        n, a0 = gen.samples_per_frame, gen.light_start
+        lay = gen.light_layout(grid, a0, n)
+        assert (lay.grp, lay.nph, lay.dot, lay.raster) == (3, 1, 16, (262, 342))
+        pix, pin = gen.light_sample_pixels(grid, a0, n)
+        fp, fi = lay.sample_pixels(n)
+        assert np.array_equal(fp, pix) and np.array_equal(fi, pin)
+        assert np.array_equal(lay.ref_codes(4), gen.light_reference())
+        on = np.nonzero(pix >= 0)[0]
+        assert on[0] > 2000 and n - on[-1] > 2000  # 実測 2877〜2883、2728〜2735
+
+
+@pytest.fixture(scope="module")
+def light(grid):
+    """dot_phase 3 のモード L (`test_native_rt.py` の fc85 と同じ。係数は out/cache、なければ 2 分ほど)。"""
+    from compositesim.circuit.ref3_light import build_light3
+
+    model = Fc85Model(grid, Fc85Config(dot_phase=3))
+    return model, build_light3(model)
+
+
+def _light_codes(gen):
+    """カラーバー (表示の中) と、ラスタ全体の行の乱数の帯 (表示の外、クランプの期間 (ドット 29〜42)、DAC が 0 の所を含む)。"""
+    c = gen.cfg
+    codes = gen.quantize(color_bars(c.width_px, c.height, 0.75))
+    codes[100:110] = np.random.default_rng(3).integers(0, 16, codes[100:110].shape)
+    return codes
+
+
+def test_light_clamp_dev_exact(light):
+    """δV (パターンは 4 · (サンプル mod 16) + bf の種類、基準が黒の画素は基準の分 rref を戻す) が、クランプ (ClampModel) の V_x と
+    基準の絵の V_x の差と一致する (フレームの先頭は直流の定常状態)。差は DAC の RC をタップに畳んで落とした分。"""
+    from compositesim.circuit.ref3_light import clamp_dev, clamp_periodic
+
+    model, lm = light
+    assert lm.E.shape == (64,) and lm.pin is not None and lm.base.kinds == 3
+    assert lm.info["clamp_tail"] < 1e-13  # 実測 1.9e-14
+    vxg, _ = clamp_periodic(model, lm.a0, lm.n, model.gen.light_reference())
+    codes = _light_codes(model.gen)
+    dv = clamp_dev(lm, codes, lm.dv0)
+    vx = model.clamp_run(model.signals(lm.a0, lm.n + 1, codes))
+    assert np.abs(dv).max() > 0.1  # 縁の帯でクランプが画素を拾う
+    assert np.abs(dv[: lm.n].T - (vx[:, : lm.n] - vxg)).max() < 1e-12
+
+
+def test_light_row_linear_error(light):
+    """行の中で δV を直線とみなす誤差 (本番の xl)。絵が既定の表示の中だけなら小さい (クランプの期間は基準と同じ黒で、δV は
+    滑らかに動く)。縁の色がクランプの期間 (ドット 29〜42) に出ると、δV が画素のエッジで折れて大きくなる (0.6 IRE ほど)。"""
+    from compositesim.circuit.ref3_light import clamp_dev, dv_response, row_linear
+
+    model, lm = light
+    gen = model.gen
+    c = gen.cfg
+    uh = np.tile(lm.dv0, (lm.lv - 1, 1))
+    inner = np.zeros((c.lines, c.dots_per_line, 3), dtype=np.int64)
+    inner[c.pic_y[0] : c.pic_y[1], c.pic_x[0] : c.pic_x[1]] = np.random.default_rng(1).integers(0, 16, (c.height, c.width_px, 3))
+    border = np.full_like(inner, 15)
+    border[c.pic_y[0] : c.pic_y[1], c.pic_x[0] : c.pic_x[1]] = 0
+    err = {}
+    for nm, codes in (("inner", inner), ("border", border)):
+        dv = clamp_dev(lm, codes, lm.dv0)
+        y, _, _ = dv_response(lm, dv[1:], uh, lm.z0)
+        yl, _, _ = dv_response(lm, row_linear(dv)[1:], uh, lm.z0)
+        err[nm] = np.abs(yl - y).max()
+    assert err["inner"] < 1e-5  # 実測 8.3e-7 V
+    assert 1e-3 < err["border"] < 1e-2  # 実測 4.1e-3 V (0.57 IRE)
+
+
+def test_light_close_to_full(light):
+    """基準の絵の周期定常から始めた非線形の鎖 (表の参照、V_x はクランプの厳密な値) と、軽い版 (状態 0 から) を比べる。
+    絵が表示の中だけ (カラーバーと乱数の帯) なら線形化の誤差の分だけ違う (Ref-3 の軽い版と同じ程度)。縁の色 (コード 4) が
+    クランプの期間に出ると、V_x が 0.27 V 動いて動作点が基準から離れ、誤差が大きくなる (鎖の表示ではモード A と PSNR 47.6 dB)。"""
+    from compositesim.circuit.ref3_light import _Lin3, _reference3, clamp_dev, clamp_periodic, simulate_light3
+    from compositesim.timing import VOLTS_PER_IRE
+
+    model, lm = light
+    gen, c = model.gen, model.gen.cfg
+    n, a0 = lm.n, lm.a0
+    gray = gen.light_reference()
+    vxg, vdc = clamp_periodic(model, a0, n, gray)
+    lin = _Lin3(model, vxg, a0, vdc)
+    rf = _reference3(model, lin, a0, n, lin.gray_segment(a0, n), gray, 2, True, None)
+    zero = {"x": np.zeros(lm.base.ds), "dv": np.zeros(3), "uh": np.zeros((lm.lv - 1, 3)), "z": np.zeros(lm.A.shape[0])}
+    inner = gen.quantize(color_bars(c.width_px, c.height, 0.75))
+    inner[100:110, c.pic_x[0] : c.pic_x[1]] = np.random.default_rng(3).integers(0, 16, (10, c.width_px, 3))
+    border = np.full_like(inner, 4)
+    border[c.pic_y[0] : c.pic_y[1], c.pic_x[0] : c.pic_x[1]] = inner[c.pic_y[0] : c.pic_y[1], c.pic_x[0] : c.pic_x[1]]
+    m0 = 512
+    for codes, emax, erms in ((inner, 2.0, 0.5), (border, 8.0, 1.5)):  # 実測 1.53・0.28 IRE、5.95・0.99 IRE
+        u1, t1, u2, t2 = lin.inputs(a0 - m0, m0 + n, codes)
+        dv = clamp_dev(lm, codes, np.zeros(3))
+        dvx = np.zeros((3, m0 + n + 2))
+        dvx[:, m0 : m0 + n + 1] = dv.T
+        dvx[:, m0 + n + 1] = dv[-1]
+        u1[lin.foh1] += dvx
+        u2[lin.foh2] += dvx[:, : m0 + n]
+        su, sv = lin.front(u1, t1)
+        w, pu, yu = lin.drives(u2, t2, lin.mod_ext(a0 - m0, m0 + n, su, sv))
+        yn, _, _ = lin.out_nl(w[m0:], pu[m0:], yu[m0:], rf["X0"])
+        yl, _ = simulate_light3(lm, [codes], state=zero)
+        e = (yl[0] - yn) / VOLTS_PER_IRE
+        assert np.abs(e).max() < emax
+        assert np.sqrt(np.mean(e**2)) < erms

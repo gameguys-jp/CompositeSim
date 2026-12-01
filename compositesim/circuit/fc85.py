@@ -159,6 +159,54 @@ class Fc85Generator:
             raise AssertionError("16 サンプルにドットのエッジが 3 つではありません")
         return out
 
+    # ---- モード L (`ref1_light.PixelLayout`) ----
+    @property
+    def light_start(self) -> int:
+        """モード L のフレームの先頭 (絶対サンプル番号)。VSYNC の中 (ライン 1 の中ほど) に置き、画素の応答 (100 サンプルほど) が
+        フレームの境目をまたがないようにする (最後の画素から 1.5 ライン、最初の画素まで 1.5 ライン)。"""
+        return self.block_start
+
+    def light_reference(self) -> np.ndarray:
+        """モード L の線形化の基準の絵 (ラスタ): 既定の表示 (`pic_x`・`pic_y`) は灰色 (コード 2^{B−1})、外は黒。
+        表示の外は fc85 が 0 にして渡すので、そのままなら基準と同じで誤差が出ない。クランプの期間 (ドット 29〜42) も黒にして、
+        基準の周期定常を出力段の表の範囲に収める。"""
+        c = self.cfg
+        codes = np.zeros((c.lines, c.dots_per_line, 3), dtype=np.int64)
+        codes[c.pic_y[0] : c.pic_y[1], c.pic_x[0] : c.pic_x[1]] = 1 << (c.dac_bits - 1)
+        return codes
+
+    def light_layout(self, T: float, a0: int, n: int):
+        """モード L の画素の並び (`PixelLayout`): 3 ドット (16 サンプル) の組。行はライン 3〜261、組はドット 24 から
+        (ドット 24・25 は HSYNC で DAC が 0。組の先頭がラインの先頭から 3 の倍数のドットなので、組の中の位置 g のエッジの
+        区間内の位置と、組の先頭の副搬送波の位相がどの組も同じ)。サンプルはフレームの中 (絶対 a0 + i)。"""
+        from .ref1_light import PixelLayout
+
+        c = self.cfg
+        if c.dots_per_line % 3 or n != self.samples_per_frame:
+            raise NotImplementedError("1 ラインのドット数が 3 の倍数、1 フレームの処理だけ")
+        x0 = c.hsync - c.hsync % 3
+        d0 = c.vsync * c.dots_per_line + x0  # 組 (0, 0) の最初のドット (ライン 3、ドット 24)
+        ke, _ = self._edge(d0 + np.arange(3), T)
+        lay = PixelLayout(
+            s0=int(ke[0]) - int(a0), spl=self.samples_per_line, dot=DOT3, width=(c.dots_per_line - x0) // 3,
+            height=c.lines - c.vsync, raster=(c.lines, c.dots_per_line), ps=c.dots_per_line, grp=3,
+            offs=tuple(int(v) for v in ke - ke[0]), nph=1, pb=d0, xm=c.hsync - x0,
+            rect=(c.pic_y[0] - c.vsync, c.pic_y[1] - c.vsync, c.pic_x[0] - x0, c.pic_x[1] - x0),
+        )  # fmt: skip
+        if lay.s0 < 0 or (int(a0) + lay.s0) % 8 != (int(a0) + lay.s0 + lay.spl + lay.dot) % 8:
+            raise NotImplementedError("組の先頭がフレームの前にあるか、組の位相がそろわない")
+        return lay
+
+    def light_sample_pixels(self, T: float, a0: int, n: int) -> tuple[np.ndarray, np.ndarray]:
+        """フレームの中のサンプル (区間の終わり) で出ている画素の入力の番号 (ラスタのドットの番号、DAC が 0 なら −1) と、
+        その画素の基準が灰色 (既定の表示の中) か。"""
+        c = self.cfg
+        fd = np.mod(self._dot_at(np.arange(a0, a0 + n), T), self.dots_per_frame)
+        line, x = np.divmod(fd, c.dots_per_line)
+        on = self.dac_on[fd]
+        pin = on & (line >= c.pic_y[0]) & (line < c.pic_y[1]) & (x >= c.pic_x[0]) & (x < c.pic_x[1])
+        return np.where(on, fd, -1).astype(np.int64), pin
+
     def pixel_taus(self, T: float) -> list[float]:
         """ドットのエッジの区間内の位置 (類 (K + d) mod 3 = 0, 1, 2 の順ではなく、e3 mod 3 = 0, 1, 2 の順)。"""
         f = np.arange(3) / 3 + self.cfg.t_pd / T

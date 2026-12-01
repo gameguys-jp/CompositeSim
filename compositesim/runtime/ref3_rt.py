@@ -26,7 +26,7 @@ import torch
 
 from ..backend.dk_runtime import _pow2
 from ..circuit.ref1 import V_LOGIC
-from ..circuit.ref3_sim import CLAMP_INPUTS
+from ..circuit.ref3_sim import CLAMP_INPUTS, bf_edge_phases
 from .lti import TapSystem, _real, phased, reduce_balanced, stack
 from .ref1_gpu import DigitalGpu, Ref1Gpu, compress_taps
 
@@ -99,7 +99,7 @@ class Ref3Split:
             if n % P:
                 raise ValueError("n はエッジの相の周期の倍数")
             tau_ph = gen.edge_taus(self.k, T)
-            ta_ph, tb_ph = self._bf_phases(sig, P)
+            ta_ph, tb_ph = bf_edge_phases(sig, P)
         self.tau_ph, self.ta_ph, self.tb_ph = tau_ph, ta_ph, tb_ph
 
         # ---- OUT の状態の分け方 (`Ref1Gpu` と同じ) ----
@@ -325,23 +325,6 @@ class Ref3Split:
         self.pix = px
         self.cbits = self.digital.pack(codes if codes is not None else np.zeros(tuple(self.digital.codes.shape), int))
         self._init_state()
-
-    @staticmethod
-    def _bf_phases(sig, P: int) -> tuple[np.ndarray, np.ndarray]:
-        """bf の入り・出の区間内の位置を相ごとに (P,) (なければ 0)。同じ相・同じ向きで位置が違えば止める。"""
-        v, t = sig.values[sig.index("bf")], sig.tau[sig.index("bf")]
-        out = []
-        for want in (1, 0):
-            e = np.nonzero((t > 0) & (v == want))[0]
-            ph = np.zeros(P)
-            for q in range(P):
-                ts = np.unique(t[e[e % P == q]])
-                if len(ts) > 1:
-                    raise ValueError("bf のエッジの位置が相と向きで決まりません")
-                if len(ts):
-                    ph[q] = ts[0]
-            out.append(ph)
-        return out[0], out[1]
 
     # ---- 語と初期状態 ----
     def words(self, codes: np.ndarray | None, k0: int, n: int) -> np.ndarray:

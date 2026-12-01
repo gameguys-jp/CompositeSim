@@ -1369,6 +1369,72 @@ def test_fc85_chain_display(fc85_setup, tmp_path):
 
 
 @pytest.fixture(scope="module")
+def fc85_light(fc85_setup):
+    """fc85 (dot_phase 3) のモード L (係数は out/cache。`test_fc85.py` と同じ)。"""
+    from compositesim.circuit.ref3_light import build_light3
+
+    return build_light3(fc85_setup[0])
+
+
+def test_fc85_light_native_matches_float64(fc85_light, tmp_path):
+    """fc85 のモード L の本番のランタイム (3 ドットの組の画素の注入、基準が黒の画素 (既定の表示の外)、相の表を引くクランプの
+    偏差) を、同じ式の float64 (`simulate_light3(row=True)`) と比べる。RGBA8 で渡すフレームごとに変わる画素はラスタ全体
+    (表示の中と外、クランプの期間、DAC が 0 の所)。差は float32 の丸め (δV の分が 0.56 V と大きい) と xl の縮約の上限。"""
+    from compositesim.circuit.ref3_light import simulate_light3
+    from compositesim.runtime.export import export_ref3_light
+
+    lm = fc85_light
+    Hr, Wr = lm.base.layout.raster
+    top = (1 << lm.base.dac_bits) - 1
+    rng = np.random.default_rng(1)
+    frames = [rng.integers(0, top + 1, (Hr, Wr, 3)), np.full((Hr, Wr, 3), top), rng.integers(0, top + 1, (Hr, Wr, 3))]
+    d = export_ref3_light(lm, tmp_path, codes=frames[0])
+    xl = d["dims"]["xl"]
+    assert xl["bound"] < 2e-6  # 実測 7.8e-7 V
+    pix = np.stack([np.concatenate([np.rint(f * 255.0 / top), np.full((Hr, Wr, 1), 255)], axis=-1) for f in frames]).astype(np.uint8)
+    y, _ = native_rt.ref1_run(tmp_path, len(frames), lm.n, checked=True, pixels=pix)
+    yr, _ = simulate_light3(lm, frames, row=True)
+    assert np.abs(y - yr).max() < 4e-6 + xl["bound"]  # 実測 3.3e-6 V
+
+
+def test_fc85_light_chain_close_to_full(fc85_setup, fc85_light, tmp_path):
+    """fc85 のモード L の鎖 (受像機の表示まで) を、本番の fc85 の鎖 (モード A) と比べる。基準の絵 (表示の中が灰色、外は黒) は
+    ほぼ同じ。ほかの絵は線形化の誤差の分だけ違う (Ref-3 の軽い版と同じ程度)。縁の色がクランプの期間に出る絵 (行の中で δV を
+    直線とみなす誤差が 0.6 IRE ほど出る) も同じ程度。"""
+    from compositesim.patterns import color_bars
+    from compositesim.runtime.export import export_chain
+
+    model, codes, sp = fc85_setup
+    gen, c = model.gen, model.gen.cfg
+    rcfg = gen.receiver_config(1.0 / (8 * model.T), width=640)
+    fs = 1.0 / model.T
+    export_chain(tmp_path / "full", fs, sp.n, receiver=rcfg, ref1=sp)
+    assert export_chain(tmp_path / "light", fs, sp.n, receiver=rcfg, ref1=fc85_light, ref1_codes=codes)["source"] == "light3"
+    bars = gen.quantize(color_bars(c.width_px, c.height, 0.75))
+    noise = np.zeros_like(bars)
+    noise[c.pic_y[0] : c.pic_y[1], c.pic_x[0] : c.pic_x[1]] = np.random.default_rng(3).integers(0, 16, (c.height, c.width_px, 3))
+    border = np.full_like(bars, 4)
+    border[c.pic_y[0] : c.pic_y[1], c.pic_x[0] : c.pic_x[1]] = bars[c.pic_y[0] : c.pic_y[1], c.pic_x[0] : c.pic_x[1]]
+    res = {}
+    for nm, cc in (("bars", bars), ("gray", gen.light_reference()), ("noise", noise), ("border", border)):
+        out = {}
+        for mode in ("full", "light"):
+            nc = native_rt.NativeChain(tmp_path / mode)
+            nc.set_pixels(_code16(cc, 4))
+            for _ in range(40):  # 結合コンデンサと受像機の AGC・ACC が落ち着くまで
+                nc.step()
+            assert nc.info()["late"] == 0
+            out[mode] = nc.rgba(0, 2)[..., :3].astype(np.float64)
+            nc.close()
+        h, w = out["full"].shape[:2]
+        d = (out["light"] - out["full"])[h // 20 : h - h // 20, w // 20 : w - w // 20]
+        res[nm] = (10 * np.log10(255.0**2 / max(float(np.mean(d**2)), 1e-30)), np.abs(d).max())
+    assert res["gray"][1] <= 2, res
+    for nm in ("bars", "noise", "border"):  # 実測 48.4・56.2・47.6 dB、最大 4・4・6
+        assert res[nm][0] > 44 and res[nm][1] <= 10, res
+
+
+@pytest.fixture(scope="module")
 def light3_model(ref3_setup):
     from compositesim.circuit.ref3_light import build_light3
 

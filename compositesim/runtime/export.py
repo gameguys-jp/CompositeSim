@@ -988,10 +988,13 @@ def export_ref1_light(lm, path: str | Path | None, codes: np.ndarray | None = No
     - ET[φ, q, ch, 列]: チャンクの行 q の注入 (チャンネル ch の δv = 1) がチャンクの終端の値 b = x_end X0 に足す分 (A^{L−1−q} G_φ,ch) X0。
     - HT[φ, k] (k < LE = LF + L − 1): k < LF は速い部分 h_φ[k]、k ≥ LF は同じチャンクの中で注入した画素の遅いモードの出力
       C A^{k−LF} G_φ (チャンクの先頭より前の注入はチャンクの先頭の状態 w に入っていて、w · Pc で足す)。
+    φ は応答の種類 (組の先頭の位相 · GRP + 組の中の位置)。画素の並びが Ref-1 の形でなければ (fc85: 3 ドットの組、基準が
+    灰色の範囲)、並び (`PixelLayout`) を GRP・NPH・LW・LH・PB・PS・XM・RECT (行 r0・r1、位置 x0・x1)・OFFS で書く。
     """
     own = bw is None
     bw = BundleWriter() if own else bw
     n, ds, lf = lm.n, lm.ds, lm.lf
+    lay = lm.layout
     if lm.k0 > lm.s0:
         raise ValueError("最初の画素の応答の起点がフレームの前にあります")
     sys = TapSystem(lm.As, np.hstack([np.zeros((ds, 1)), np.eye(ds)]), lm.Cs[None, :],
@@ -1007,25 +1010,32 @@ def export_ref1_light(lm, path: str | Path | None, codes: np.ndarray | None = No
     for _ in range(L - 1):
         Am.append(A @ Am[-1])
     le = lf + L - 1
-    ht = np.zeros((4, le, 4))
+    ht = np.zeros((lm.kinds, le, 4))
     ht[:, :lf, :3] = lm.h.transpose(0, 2, 1)
     for m in range(L - 1):
         ht[:, lf + m, :3] = np.einsum("d,pcd->pc", lm.Cs @ Am[m], lm.G)
-    et = np.stack([np.einsum("de,pce,dk->pck", Am[L - 1 - q], lm.G, X0) for q in range(L)], axis=1)  # (4, L, 3, c)
+    et = np.stack([np.einsum("de,pce,dk->pck", Am[L - 1 - q], lm.G, X0) for q in range(L)], axis=1)  # (種類, L, 3, c)
     # シェーダの束縛を 8 つまでにするため、δv の表 TV を後ろにつなぐ (HTV は vec4 の列、TV は 4 語ずつ)
     tv = lm.tv.reshape(-1)
     bw.array(k("HTV"), np.concatenate([ht.reshape(-1), tv, np.zeros(-len(tv) % 4)]))
     bw.array(k("ETV"), np.concatenate([et.reshape(-1), tv]))
     bw.array(k("w0"), lm.w0)
     B = lm.dac_bits
-    codes = np.full((lm.height, lm.width, 3), lm.ref, dtype=np.int64) if codes is None else np.asarray(codes, dtype=np.int64)
-    if codes.shape != (lm.height, lm.width, 3):
+    codes = lm.ref_codes() if codes is None else np.asarray(codes, dtype=np.int64)
+    if codes.shape != lay.raster + (3,):
         raise ValueError("画素のコードの大きさが違います")
     packed = (codes[..., 0] | (codes[..., 1] << B) | (codes[..., 2] << 2 * B)).reshape(-1)
     p16 = np.append(packed, [0] * (len(packed) % 2)).astype(np.uint16)
     bw.array(k("pix_raw"), p16.view(np.uint32).astype(np.int64), "u32")
     sc = {"light": 2, "n": n, "LF": lf, "LE": le, "DS": ds, "A0": lm.s0 - lm.k0, "SPL": lm.spl, "DOT": lm.dot, "A8": (lm.a0 + lm.k0) % 8,
-          "pw": lm.width, "ph": lm.height, "dac_bits": B}  # fmt: skip
+          "pw": lay.raster[1], "ph": lay.raster[0], "dac_bits": B}  # fmt: skip
+    if not lay.simple:
+        if lay.nph not in (1, 4) or len(lay.offs) != lay.grp or lay.grp > 4:
+            raise NotImplementedError("画素の並びの位相は 1 か 4 種類、組は 4 画素まで")
+        rect = lay.rect or (0, lay.height, 0, lay.grp * lay.width)
+        sc.update(GRP=lay.grp, NPH=lay.nph, LW=lay.width, LH=lay.height, PB=lay.pb, PS=lay.ps, XM=lay.xm,
+                  R0=rect[0], R1=rect[1], X0=rect[2], X1=rect[3])  # fmt: skip
+        bw.array(k("OFFS"), np.asarray(lay.offs + (0,) * (4 - lay.grp), dtype=np.int64), "u32")
     for nm, v in sc.items():
         bw.scalar(k(nm), v)
     if own:
@@ -1044,8 +1054,9 @@ def export_ref3_light(lm, path: str | Path | None, codes: np.ndarray | None = No
     """Ref-3 の軽い版 (モード L、`circuit.ref3_light.build_light3`) を書く (`light.rs` + `ref3l.rs`)。
 
     画素の部分は Ref-1 の軽い版 (`export_ref1_light`)。結合コンデンサの電圧の偏差 δV の分:
-    - クランプ (`ref3l.*`): E (4)、C (パターン、遅れ、ビット)、rref (パターン、遅れ: 基準のコードの分)、bfw (bf の表、
-      1 サンプル 1 ビット)、vc (フレーム 0 の先頭の δV)、画素の幾何 S0・SPL・DOT。
+    - クランプ (`ref3l.*`): E (パターン)、C (パターン、遅れ、ビット)、rref (パターン、遅れ: 基準のコードの分)、bfw (bf の表、
+      1 サンプル 1 ビット)、vc (フレーム 0 の先頭の δV)、画素の幾何 S0・SPL・DOT (組の並びは `ref1.*`)。相で変わる回路
+      (fc85) はパターン = 4 · 相 + 種類 (ph = パターン数 / 4)。基準が黒の画素 (fc85 の既定の表示の外) は rref を引かない。
     - 線形ブロック xl: `dv_rowsystem` (8 サンプル 1 行、行の中で δV を直線とみなした入力 Δ = 行の δV の差 3、出力 8) を
       Δ の上限 8 eb の重みで縮めた系。G δV[8k] はチャンクの先頭の δV から足し (`xl.dirc` = G)、チャンクの中の変化は
       テプリッツに畳む (cum)。出力は生成側の出力に足す。
@@ -1072,10 +1083,11 @@ def export_ref3_light(lm, path: str | Path | None, codes: np.ndarray | None = No
     bw.array("xl.dirc", rs["G"])  # (8, 3)
     bw.scalar("xl.acc", 1)
     k = lambda s: f"ref3l.{s}"  # noqa: E731
-    B = lm.base.dac_bits
     bw.array(k("E"), lm.E)
-    bw.array(k("C"), lm.Cc)  # (4, 3, B)
-    bw.array(k("rref"), lm.Cc @ ((lm.base.ref >> np.arange(B)) & 1))  # (4, 3)
+    bw.array(k("C"), lm.Cc)  # (パターン, 3, B)
+    bw.array(k("rref"), lm.rref)  # (パターン, 3)
+    if len(lm.E) > 4:  # 相で変わるクランプ (fc85): パターン = 4 · 相 + 種類 (相はフレームの中のサンプル mod ph)
+        bw.scalar(k("ph"), len(lm.E) // 4)
     bits = np.zeros(-(-n // 32) * 32, dtype=np.int64)
     bits[:n] = lm.bf
     bw.array(k("bfw"), (bits.reshape(-1, 32) << np.arange(32)).sum(axis=1), "u32")

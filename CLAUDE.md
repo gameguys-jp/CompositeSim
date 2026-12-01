@@ -58,8 +58,9 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   fc85 (別のプロジェクトの仮想のゲーム機) のセッションの依頼で、fc85 のタイミング (6fsc の主クロック、228 fsc / ライン、XOR の
   複合同期) の Ref-3 の Python 側を作った (PLAN §6.3。段階 1)。段階 2 として本番のランタイムのモード A・C も作った (区間内の
   エッジの位置がサンプルの相 mod 16 で変わる分を、線形ブロック a の相ごとの入力の行列・クランプの相の表・F 群への相ごとの重みに。
-  RTX 3090 Ti の GPU の計 1.17・0.87 ms)。受像機の表示の振幅を設定のライン周波数で決める形に直した。モード L はこれから。
-  次は Phase 7 の残り。
+  RTX 3090 Ti の GPU の計 1.17・0.87 ms)。受像機の表示の振幅を設定のライン周波数で決める形に直した。段階 3 のモード L も
+  作った (画素の並びを 3 ドットの組に、基準の絵を「表示の中が灰色・外は黒」に、クランプの偏差を相の表に。表示はモード A と
+  PSNR 48〜56 dB)。次は Phase 7 の残り。
 - 決定事項、根拠、ロードマップ、進捗は `docs/PLAN.md` にある。設計判断を変えたときは `docs/PLAN.md` も更新する。
 
 ## コマンド
@@ -80,7 +81,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   - Ref-3 (`test_ref3.py`) は変調器の表 2 組・出力段の表・1 フレームを `out/cache` に保存して使い回す (なければ 10 分ほど)。
   - Ref-3 のモード L (`test_ref3_light.py`) は係数を `out/cache/ref3_light_*.pkl` に保存して使い回す (なければ数分)。
   - fc85 (`test_fc85.py`) は出力段の表と 1 フレームを `out/cache` に保存する (変調器の表は Ref-3 と共用)。ngspice を含めて 2.5 分ほど。
-    fc85 の本番のランタイム (`test_native_rt.py -k fc85`) は 20 秒ほど。
+    fc85 の本番のランタイム (`test_native_rt.py -k fc85`) は 20 秒ほど (モード L の試験を除く)。fc85 のモード L の係数は
+    `out/cache/ref3_light_*.pkl` (dot_phase ごと、なければ 2 分ほど)。
   - ランタイムのテスト (`test_runtime.py`) は 15 秒ほど。受像機のテストは Rust の遅いパスを使う (cargo がなく DLL もなければスキップ)。
     Ref-1 のテストは表の参照の 1 フィールドを `out/cache` に保存して使い回す。
 - 1 件だけ: `python -m pytest -q "tests/test_roundtrip.py::test_bar_vectors"`
@@ -123,8 +125,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   - `--anim`: Ref-1 の鎖で、動く四角の画素を毎フレーム渡し (`set_pixels`)、表示を読み (`read_rgba`)、`anim.gif` を出す。
   - `--source ref2`: Ref-2 の鎖 (`--native` だけ)。`--pattern palette` でパレットの全色、ほかの絵はパレットの最も近い色にする。
   - `--source ref3`: Ref-3 の鎖 (`--native` だけ、モード A・C・L。`--light` の DS の既定は 11、Ref-1 は 10)。
-  - `--source fc85 [--dot-phase K]`: fc85 のタイミングの Ref-3 の鎖 (`--native` だけ、モード A・C。受像機はトラップ)。
-    fc85 に渡すバンドルは `--out`/bundle (モード C は `--reduce`)。
+  - `--source fc85 [--dot-phase K]`: fc85 のタイミングの Ref-3 の鎖 (`--native` だけ、モード A・C・L。受像機はトラップ)。
+    fc85 に渡すバンドルは `--out`/bundle (モード C は `--reduce`、モード L は `--light`)。
   - `--reduce [TOL]`: モード C。Ref-1 の線形ブロックを平衡化で縮め、変調器の表の弱い項を 16 ビットにするか落としたバンドルにする
     (誤差の上限 TOL [V]、既定 1e-7)。
   - `--light [DS]`: モード L。生成側を灰色の絵のまわりで線形化したバンドルにする (遅いモードの数 DS、既定 10)。
@@ -327,6 +329,18 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   - 処理の区切りはライン 1 の中ほど (`block_start`、VSYNC の中で画素がない) + LATENCY。チャンクはフレーム 477,888 サンプルの約数。
   - 分けた形は `test_native_rt.py` の `test_fc85_split_matches_model` (Fc85Model と 1e-9)、本番は `test_fc85_native_matches_split`
     (float64 の逐次と)、表示の位置は `test_fc85_chain_display` で確かめる。
+- モード L (`build_light3(Fc85Model)`。PLAN §6.3): 画素の並びは `Fc85Generator.light_layout` (`ref1_light.PixelLayout`: 3 ドット
+  = 16 サンプルの組、応答は組の中の位置 3 種類、入力はラスタの番号、x < xm は DAC が 0)。基準の絵は `light_reference` (既定の表示が
+  灰色、外は黒。外の画素の δv は tv − tv(0)、クランプの δR は rref を戻す: `Light3Model.pin`、語のビット 3)。フレームの先頭は
+  `light_start` (VSYNC の中)。クランプの偏差は相 × 種類の 64 パターン (`ref3l.ph`、表 CLC の 4 つ目の vec4 に rref、
+  `map_src_phased(…, Some(3))`)。並びの式は `light_sample_pixels` (デジタル部) と突き合わせる (`build_light3` が止める)。
+  - ランタイムは並びが Ref-1 の形でないときだけ (`ref1.GRP`・`OFFS` など、`light::Layout`) 組を回すシェーダを作る。Ref-1・
+    Ref-3 のモード L のシェーダの文字列は変えない (`Layout::general` が偽の経路)。
+  - クランプの期間 (ドット 29〜42) に黒でない画素があると、V_x が大きく動き (縁の色 4 で 0.27 V)、線形化の誤差が最大 6 IRE・
+    実効値 1 IRE、行の中で δV を直線とみなす誤差が 0.3〜0.6 IRE 出る (表示の中だけなら 1.5 IRE・0.28 IRE と 1e-6 V。
+    `test_fc85.py` の `test_light_close_to_full`・`test_light_row_linear_error`)。保証の外 (モード A でも表の範囲を外れうる)。
+  - 確かめる試験: `test_fc85.py` の `test_light_*` (並び、δV の厳密さ、非線形の鎖との差)、`test_native_rt.py` の
+    `test_fc85_light_*` (WGSL と float64、鎖の表示をモード A と)。
 
 ## 受像機・伝送路の規約 (`receiver/`、`channel.py`、`scenario.py`)
 

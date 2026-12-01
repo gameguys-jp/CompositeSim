@@ -98,7 +98,7 @@ impl Clamp {
             n,
             nc,
             hb,
-            src_map: if ph > 1 { map_src_phased(ph, pix_shift, (bf, bfr, bff)) } else { map_src(&e, &c, dac_bits, pix_shift, (bf, bfr, bff), None) },
+            src_map: if ph > 1 { map_src_phased(ph, pix_shift, (bf, bfr, bff), None) } else { map_src(&e, &c, dac_bits, pix_shift, (bf, bfr, bff), None) },
             clc,
             x,
             dc,
@@ -288,7 +288,9 @@ fn cl_scan(l: u32, m: vec4<f32>) -> vec4<f32> {{
 /// 相で変わるクランプ (fc85) の写像 cl_map (+ cl_comb・cl_scan)。係数は表 CLC (束縛はカーネルごとに `Clamp::decl`):
 /// パターン p = 4 (i mod ph) + 種類 (0 外、1 中、2 入り、3 出) ごとに vec4 が 4 つ [遅れ 0・1・2 の C (ビット 0..3)、(E, 0, 0, 0)]。
 /// i は処理の先頭からのサンプルの番号 (相 0 が処理の先頭)。DAC は 4 ビット。
-pub fn map_src_phased(ph: u32, sh: u32, (bf, bfr, bff): (u32, u32, u32)) -> String {
+/// dev: Some(pv) なら偏差の写像 (Ref-3 の軽い版、`map_src` の dev): 語のビット pv が立つサンプルの遅れの項から、基準の
+/// コードの分を引く (表の 4 つ目の vec4 が (E, 遅れ 0・1・2 の rref))。
+pub fn map_src_phased(ph: u32, sh: u32, (bf, bfr, bff): (u32, u32, u32), dev: Option<u32>) -> String {
     let mut s = comb_src();
     let _ = write!(
         s,
@@ -310,6 +312,12 @@ fn cl_map(w0: u32, w1: u32, w2: u32, i: u32) -> vec4<f32> {{
     for ch in 0..3u32 {
         let o = sh + 4 * ch;
         let _ = writeln!(s, "  r[{ch}] = dot(c0, cl_bits(w0, {o}u)) + dot(c1, cl_bits(w1, {o}u)) + dot(c2, cl_bits(w2, {o}u));");
+    }
+    if let Some(pv) = dev {
+        let _ = writeln!(
+            s,
+            "  let rr = CLC[b + 3u].yzw;\n  r = r - vec3<f32>(f32((w0 >> {pv}u) & 1u) * rr.x + f32((w1 >> {pv}u) & 1u) * rr.y + f32((w2 >> {pv}u) & 1u) * rr.z);"
+        );
     }
     let _ = writeln!(s, "  return vec4<f32>(e, r);\n}}");
     s

@@ -26,6 +26,90 @@ use crate::ref3l::ClampL;
 /// ends のワークグループのスレッド数
 const WG_E: u32 = 64;
 
+/// 画素の並び (`ref1_light.PixelLayout`)。画素は組 (行 r、列 j、先頭 A0 + SPL·r + DOT·j) にまとめ、組の中の画素 g の
+/// コードは組の先頭から offs[g] サンプルの区間で出る。入力の番号は pb + ps·r + grp·j + g。組の中の位置 x = grp·j + g が
+/// xm より前の画素は DAC が 0。基準は rect (行 [r0, r1)、位置 [x0, x1)) の中が灰色、外は黒 (δv = tv(コード) − tv(0))。
+/// 応答の種類は 位相 · grp + g (位相は nph = 4 なら ((t + A8) mod 8) / 2、nph = 1 なら 0)。
+/// Ref-1 の形 (`general` が偽: 1 組 1 画素、入力は組の並びそのもの、すべて灰色) は前と同じシェーダにする。
+#[derive(Clone)]
+pub struct Layout {
+    pub grp: u32,
+    pub nph: u32,
+    pub lw: u32,
+    pub lh: u32,
+    pub pb: u32,
+    pub ps: u32,
+    pub xm: u32,
+    pub rect: [u32; 4],
+    pub offs: [u32; 4],
+    pub general: bool,
+}
+
+impl Layout {
+    pub fn load(bd: &Bundle, px: &Pixels) -> Res<Layout> {
+        if !bd.has_scalar("ref1.GRP") {
+            return Ok(Layout { grp: 1, nph: 4, lw: px.pw, lh: px.ph, pb: 0, ps: px.pw, xm: 0, rect: [0, px.ph, 0, px.pw], offs: [0; 4], general: false });
+        }
+        let u = |nm: &str| bd.uint(&format!("ref1.{nm}"));
+        let o = bd.u32("ref1.OFFS")?;
+        let lay = Layout {
+            grp: u("GRP")?,
+            nph: u("NPH")?,
+            lw: u("LW")?,
+            lh: u("LH")?,
+            pb: u("PB")?,
+            ps: u("PS")?,
+            xm: u("XM")?,
+            rect: [u("R0")?, u("R1")?, u("X0")?, u("X1")?],
+            offs: if o.len() == 4 { [o[0], o[1], o[2], o[3]] } else { [u32::MAX; 4] },
+            general: true,
+        };
+        let g = lay.grp;
+        let last = lay.pb as u64 + lay.ps as u64 * (lay.lh.max(1) - 1) as u64 + (g * lay.lw.max(1) - 1) as u64;
+        if g == 0 || g > 4 || !(lay.nph == 1 || lay.nph == 4) || lay.lw == 0 || lay.lh == 0 || last >= (px.pw * px.ph) as u64
+            || lay.offs[0] != 0 || (1..g as usize).any(|i| lay.offs[i] <= lay.offs[i - 1]) || lay.rect[0] > lay.rect[1] || lay.rect[2] > lay.rect[3]
+        {
+            return Err("ref1 (軽い版): 画素の並びが想定外".into());
+        }
+        Ok(lay)
+    }
+
+    /// 組の中の位置 x の画素の基準が黒か (WGSL の式。r・x は i32)
+    fn outside(&self) -> String {
+        let [r0, r1, x0, x1] = self.rect;
+        format!("(r < {r0}i || r >= {r1}i || x < {x0}i || x >= {x1}i)")
+    }
+
+    /// WGSL: 組 (r, j) の画素 g の δv (DAC が 0 の画素は 0、基準が黒の画素は tv(コード) − tv(0))。
+    /// dv(p) (画素の番号 p → δv) と tv0 (tv(0) の vec3 の式) を使う。
+    fn pdv_src(&self, tv0: &str) -> String {
+        format!(
+            r#"fn pdv(r: i32, j: i32, g: i32) -> vec3<f32> {{
+  let x = {grp}i * j + g;
+  if (x < {xm}i) {{ return vec3<f32>(0.0); }}
+  var d = dv(u32({pb}i + {ps}i * r + x)).xyz;
+  if {out} {{ d = d - {tv0}; }}
+  return d;
+}}
+"#,
+            grp = self.grp,
+            xm = self.xm,
+            pb = self.pb,
+            ps = self.ps,
+            out = self.outside()
+        )
+    }
+
+    /// WGSL: 組の先頭 t の位相の種類 (i32)
+    fn ph_expr(&self, t: &str, a8: u32) -> String {
+        if self.nph == 4 {
+            format!("i32(u32(({t} + {a8}i) & 7) >> 1u)")
+        } else {
+            "0".into()
+        }
+    }
+}
+
 struct LConsts {
     n: u32,
     lf: u32,
@@ -41,6 +125,7 @@ struct LConsts {
     c: u32,
     /// out のワークグループのサンプル数 (L の倍数)
     wg: u32,
+    lay: Layout,
 }
 
 pub struct Ref1Light {
@@ -64,6 +149,7 @@ impl Ref1Light {
             return Err("ref1 (軽い版): バンドルの版が違います (書き出し直してください)".into());
         }
         let pix_in = Pixels::load(gpu, bd)?;
+        let lay = Layout::load(bd, &pix_in)?;
         let lt = LinearBlock::load(gpu, bd, "lt")?;
         let ds = u("DS")?;
         let k = LConsts {
@@ -79,8 +165,10 @@ impl Ref1Light {
             s: lt.s,
             c: lt.c,
             wg: lt.l * (256 / lt.l.max(1)),
+            lay,
         };
-        let (w, h) = (pix_in.pw, pix_in.ph);
+        let (w, h) = (k.lay.lw, k.lay.lh);
+        let nk = k.lay.nph * k.lay.grp; // 応答の種類
         let last = k.a0 as i64 + (k.spl * (h - 1) + k.dot * (w - 1)) as i64;
         // 1 つのワークグループの窓 (t_p ∈ [i0 − LF + 1, i0 + WG)) にかかる行は 2 つまで。注入はフレームの中
         if k.lf == 0 || k.dot == 0 || k.a8 >= 8 || k.l == 0 || k.l > 256 || k.le != k.lf + k.l - 1 || k.c == 0 || k.c > 64
@@ -95,14 +183,14 @@ impl Ref1Light {
         let htv = bd.f32("ref1.HTV")?;
         let etv = bd.f32("ref1.ETV")?;
         let ntv = (3 * k.tvn) as usize;
-        if htv.len() != (16 * k.le) as usize + ntv.div_ceil(4) * 4 || etv.len() != (12 * k.l * k.c) as usize + ntv {
+        if htv.len() != (4 * nk * k.le) as usize + ntv.div_ceil(4) * 4 || etv.len() != (3 * nk * k.l * k.c) as usize + ntv {
             return Err("ref1 (軽い版): 表の大きさが合いません".into());
         }
         let w0 = bd.f32("ref1.w0")?;
         if w0.len() != k.n as usize {
             return Err("ref1 (軽い版): W0 の長さ".into());
         }
-        let clamp = if bd.has("ref3l.E") { Some(ClampL::load(gpu, bd, k.n, &pix_in)?) } else { None };
+        let clamp = if bd.has("ref3l.E") { Some(ClampL::load(gpu, bd, k.n, &pix_in, &k.lay)?) } else { None };
         Ok(Ref1Light {
             clamp,
             n: k.n,
@@ -138,8 +226,8 @@ impl Ref1Light {
     }
 }
 
-/// 行 r の画素で t_p ∈ [lo, hi] のもの (j の範囲) を探す WGSL の関数 (fdiv は床の除算)。
-fn rows_src(k: &LConsts, px: &Pixels) -> String {
+/// 行 r の組で t_p ∈ [lo, hi] のもの (j の範囲) を探す WGSL の関数 (fdiv は床の除算)。
+fn rows_src(k: &LConsts) -> String {
     format!(
         r#"fn fdiv(a: i32, b: i32) -> i32 {{ return select(a / b, -((-a + b - 1) / b), a < 0); }}
 // 窓 t_p ∈ [lo, hi] にかかる最初の行 (最後の画素 A0 + SPL r + DW ≥ lo)
@@ -154,9 +242,9 @@ fn jrange(r: i32, lo: i32, hi: i32) -> vec2<i32> {{
         a0 = k.a0,
         spl = k.spl,
         dot = k.dot,
-        dw = k.dot * (px.pw - 1),
-        h = px.ph,
-        wm1 = px.pw - 1,
+        dw = k.dot * (k.lay.lw - 1),
+        h = k.lay.lh,
+        wm1 = k.lay.lw - 1,
     )
 }
 
@@ -171,6 +259,51 @@ fn ends_src(k: &LConsts, px: &Pixels, commit: bool) -> String {
         )
     } else {
         "  _ = &WST;\n  _ = &MM;\n  _ = &Z0;\n".into()
+    };
+    let lay = &k.lay;
+    // 組の画素の注入 (Ref-1 の形は前と同じ式)
+    let (pdv, inner) = if lay.general {
+        (
+            lay.pdv_src(&format!("vec3<f32>(ETV[TVO], ETV[TVO + {tvn}u], ETV[TVO + {tvn2}u])", tvn = k.tvn, tvn2 = 2 * k.tvn)),
+            format!(
+                "      let t = {a0}i + {spl}i * r + {dot}i * j;
+      let ph = {ph};
+      for (var g = 0; g < {grp}; g = g + 1) {{
+        let d = pdv(r, j, g);
+        let base = ((u32(ph * {grp} + g) * {l}u + u32(t - lo)) * 3u) * C;
+        for (var col = 0u; col < C; col = col + 1u) {{
+          acc[col] = acc[col] + ETV[base + col] * d.x + ETV[base + C + col] * d.y + ETV[base + 2u * C + col] * d.z;
+        }}
+      }}
+",
+                a0 = k.a0,
+                spl = k.spl,
+                dot = k.dot,
+                ph = lay.ph_expr("t", k.a8),
+                grp = lay.grp,
+                l = k.l
+            ),
+        )
+    } else {
+        (
+            String::new(),
+            format!(
+                "      let t = {a0}i + {spl}i * r + {dot}i * j;
+      let d = dv(u32(r * {w}i + j));
+      let ph = u32((t + {a8}i) & 7) >> 1u;
+      let base = ((ph * {l}u + u32(t - lo)) * 3u) * C;
+      for (var col = 0u; col < C; col = col + 1u) {{
+        acc[col] = acc[col] + ETV[base + col] * d.x + ETV[base + C + col] * d.y + ETV[base + 2u * C + col] * d.z;
+      }}
+",
+                a0 = k.a0,
+                spl = k.spl,
+                dot = k.dot,
+                w = px.pw,
+                a8 = k.a8,
+                l = k.l
+            ),
+        )
     };
     format!(
         r#"@group(0) @binding(0) var<storage, read> RAW: array<u32>;
@@ -189,7 +322,7 @@ fn dv(p: u32) -> vec3<f32> {{
   let c = code(p);
   return vec3<f32>(ETV[TVO + (c & {mk}u)], ETV[TVO + {tvn}u + ((c >> {bb}u) & {mk}u)], ETV[TVO + {tvn2}u + ((c >> {bb2}u) & {mk}u)]);
 }}
-@compute @workgroup_size({wge})
+{pdv}@compute @workgroup_size({wge})
 fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {{
 {commit_s}  let s = wid.x * {wge}u + lid.x;
   if (s >= {ns}u) {{ return; }}
@@ -200,23 +333,16 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
   for (var q = 0; q < 2; q = q + 1) {{
     let jr = jrange(r, lo, hi);
     for (var j = jr.x; j <= jr.y; j = j + 1) {{
-      let t = {a0}i + {spl}i * r + {dot}i * j;
-      let d = dv(u32(r * {w}i + j));
-      let ph = u32((t + {a8}i) & 7) >> 1u;
-      let base = ((ph * {l}u + u32(t - lo)) * 3u) * C;
-      for (var col = 0u; col < C; col = col + 1u) {{
-        acc[col] = acc[col] + ETV[base + col] * d.x + ETV[base + C + col] * d.y + ETV[base + 2u * C + col] * d.z;
-      }}
-    }}
+{inner}    }}
     r = r + 1;
   }}
   for (var col = 0u; col < C; col = col + 1u) {{ BS[s * C + col] = acc[col]; }}
 }}
 "#,
         code = code_src(bb),
-        rows = rows_src(k, px),
+        rows = rows_src(k),
         c = k.c,
-        tvo = 12 * k.l * k.c,
+        tvo = 3 * k.lay.nph * k.lay.grp * k.l * k.c,
         tvn = k.tvn,
         tvn2 = 2 * k.tvn,
         mk = k.tvn - 1,
@@ -225,11 +351,6 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
         ns = k.s,
         l = k.l,
         lf = k.lf,
-        a0 = k.a0,
-        spl = k.spl,
-        dot = k.dot,
-        a8 = k.a8,
-        w = px.pw,
     )
 }
 
@@ -241,6 +362,57 @@ fn out_src(k: &LConsts, px: &Pixels, off: u32) -> String {
     let (lf, le, dot, wg) = (k.lf, k.le, k.dot, k.wg);
     let bb = px.dac_bits;
     let np = (lf + wg - 1) / dot + 2;
+    let lay = &k.lay;
+    // 窓の組の画素を DV に置く (Ref-1 の形は前と同じ式。組の並びでは 1 つの組が DV の grp 個)
+    let (ndv, decl_pp, set_pp, pdv, fill, widen) = if lay.general {
+        let g = lay.grp;
+        (
+            np * g,
+            "var<workgroup> PR: array<i32, 2>;\nvar<workgroup> PJ: array<i32, 2>;".to_string(),
+            "      PR[q] = r;\n      PJ[q] = jr.x;\n".to_string(),
+            lay.pdv_src(&format!("vec3<f32>(tv(0u), tv({}u), tv({}u))", k.tvn, 2 * k.tvn)),
+            // 回数はスレッドによらない (バリアの前のループ)
+            format!(
+                "  for (var q = 0; q < 2; q = q + 1) {{
+    let cnt = PN[q] * {g};
+    for (var it = 0; it < {nit}; it = it + 1) {{
+      let e = ii + it * {wg}i;
+      if (e < cnt) {{
+        let jj = e / {g};
+        let gg = e - jj * {g};
+        let t = PT[q] + {dot}i * jj;
+        let ph = {ph};
+        DV[u32(PO[q] * {g} + e)] = Px(pdv(PR[q], PJ[q] + jj, gg), (ph * {g} + gg) * {le}i - t);
+      }}
+    }}
+  }}
+",
+                nit = (np * g).div_ceil(wg),
+                ph = lay.ph_expr("t", k.a8)
+            ),
+            // (空の窓 (ma = 2^30) は広げない。掛けると i32 があふれる)
+            format!("  if (ma <= mb) {{\n    ma = ma * {g};\n    mb = mb * {g} + {g} - 1;\n  }}\n"),
+        )
+    } else {
+        (
+            np,
+            "var<workgroup> PP: array<u32, 2>;".to_string(),
+            format!("      PP[q] = u32(max(r * {w}i + jr.x, 0));\n", w = px.pw),
+            String::new(),
+            format!(
+                "  for (var q = 0; q < 2; q = q + 1) {{
+    if (ii < PN[q]) {{
+      let t = PT[q] + {dot}i * ii;
+      let ph = i32(u32((t + {a8}i) & 7) >> 1u);
+      DV[u32(PO[q] + ii)] = Px(dv(PP[q] + u32(ii)).xyz, ph * {le}i - t);
+    }}
+  }}
+",
+                a8 = k.a8
+            ),
+            String::new(),
+        )
+    };
     format!(
         r#"@group(0) @binding(0) var<storage, read> RAW: array<u32>;
 @group(0) @binding(1) var<storage, read> PAL: array<u32>;
@@ -254,12 +426,12 @@ fn out_src(k: &LConsts, px: &Pixels, off: u32) -> String {
 {rows}
 // 窓の画素: δv と表の起点 φ·LE − t_p (サンプル i の項は HT[i + 起点])
 struct Px {{ d: vec3<f32>, base: i32 }}
-var<workgroup> DV: array<Px, {np}>;
+var<workgroup> DV: array<Px, {ndv}>;
 // 行の部分 (2 つまで): 最初の画素の t_p、数、DV の位置
 var<workgroup> PT: array<i32, 2>;
 var<workgroup> PN: array<i32, 2>;
 var<workgroup> PO: array<i32, 2>;
-var<workgroup> PP: array<u32, 2>;
+{decl_pp}
 const C: u32 = {c}u;
 const TVO: u32 = {tvo}u;
 fn tv(t: u32) -> f32 {{ return HTV[TVO + (t >> 2u)][t & 3u]; }}
@@ -267,7 +439,7 @@ fn dv(p: u32) -> vec4<f32> {{
   let c = code(p);
   return vec4<f32>(tv(c & {mk}u), tv({tvn}u + ((c >> {bb}u) & {mk}u)), tv({tvn2}u + ((c >> {bb2}u) & {mk}u)), 0.0);
 }}
-@compute @workgroup_size({wg})
+{pdv}@compute @workgroup_size({wg})
 fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) li: u32) {{
   let i0 = i32(wid.x * {wg}u);
   if (li == 0u) {{
@@ -280,21 +452,13 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) 
       PN[q] = max(jr.y - jr.x + 1, 0);
       PT[q] = {a0}i + {spl}i * r + {dot}i * jr.x;
       PO[q] = o;
-      PP[q] = u32(max(r * {w}i + jr.x, 0));
-      o = o + PN[q];
+{set_pp}      o = o + PN[q];
       r = r + 1;
     }}
   }}
   workgroupBarrier();
   let ii = i32(li);
-  for (var q = 0; q < 2; q = q + 1) {{
-    if (ii < PN[q]) {{
-      let t = PT[q] + {dot}i * ii;
-      let ph = i32(u32((t + {a8}i) & 7) >> 1u);
-      DV[u32(PO[q] + ii)] = Px(dv(PP[q] + u32(ii)).xyz, ph * {le}i - t);
-    }}
-  }}
-  workgroupBarrier();
+{fill}  workgroupBarrier();
   let i = i0 + ii;
   if (i >= {n}i) {{ return; }}
   let s = u32(i) / {l}u;
@@ -315,7 +479,7 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) 
       }}
     }}
   }}
-  var acc = W0[i];
+{widen}  var acc = W0[i];
   var acc2 = 0.0;
   var m = ma;
   for (; m + 1 <= mb; m = m + 2) {{
@@ -337,9 +501,9 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) 
 }}
 "#,
         code = code_src(bb),
-        rows = rows_src(k, px),
+        rows = rows_src(k),
         c = k.c,
-        tvo = 4 * k.le,
+        tvo = k.lay.nph * k.lay.grp * k.le,
         tvn = k.tvn,
         tvn2 = 2 * k.tvn,
         mk = k.tvn - 1,
@@ -347,9 +511,7 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) 
         a0 = k.a0,
         spl = k.spl,
         dot = k.dot,
-        a8 = k.a8,
         n = k.n,
         l = k.l,
-        w = px.pw,
     )
 }

@@ -29,9 +29,9 @@ import numpy as np
 import scipy.signal
 
 from .ref1 import V_LOGIC
-from .ref1_light import LightModel, _Lin, _shoot, _slow_split, pixel_geometry, pixel_model, simulate_light
+from .ref1_light import LightModel, _Lin, _shoot, _slow_split, pixel_layout, pixel_model, simulate_light
 from .ref1_sim import CACHE_DIR, _cut, _foh_prefilter, _hash, drive_from_fine
-from .ref3_sim import CLAMP_INPUTS, ClampModel, Ref3Model, affine_scan, simulate_mixed
+from .ref3_sim import CLAMP_INPUTS, ClampModel, Ref3Model, affine_scan, bf_edge_phases, simulate_mixed
 
 PERIOD = 8  # 副搬送波の周期 [サンプル]
 CLAMP_LAGS = 3  # δR に効くコードの遅れ 0..2
@@ -43,12 +43,14 @@ class Light3Model:
 
     base: LightModel  # 画素の部分 (V_x は灰色の絵の値)。w0 は灰色の絵の出力
     # ---- クランプの偏差 δV_{k+1} = (1 − E_p) δV_k + δR_k ----
-    E: np.ndarray  # (4,) パターンの E
-    Cc: np.ndarray  # (4, 3, B) パターン、遅れ、ビット → R の係数 [V] (`ClampModel.taps`)
-    CT: np.ndarray  # (4, 3, 2^B) パターン、遅れ、コード → δR (灰色のコードからの偏差の分) [V]
+    # パターン p は bf の種類 (0 外、1 中、2 入り、3 出)。エッジの位置が相で変わる回路 (fc85) は 4 · 相 + 種類
+    # (相はフレームの中のサンプル mod P)
+    E: np.ndarray  # (パターン,) パターンの E
+    Cc: np.ndarray  # (パターン, 3, B) パターン、遅れ、ビット → R の係数 [V] (`ClampModel.taps`)
+    CT: np.ndarray  # (パターン, 3, 2^B) パターン、遅れ、コード → δR (灰色のコードからの偏差の分) [V]
     pat: np.ndarray  # (n,) サンプルのパターン (bf の値と区間内のエッジ。フレームの周期)
     bf: np.ndarray  # (n,) bf の値 (パターンは bf[k] と bf[k − 1])
-    pix: np.ndarray  # (n,) サンプルの画素の番号 (行 · W + 列、−1 は画素なし)
+    pix: np.ndarray  # (n,) サンプルの画素の入力の番号 (平らにしたラスタ、−1 は画素なし)
     dv0: np.ndarray  # (3,) フレーム 0 の先頭の δV
     vb: float  # |δV| の上限
     eb: float  # |ΔδV| (1 サンプルの変化) の上限
@@ -60,7 +62,7 @@ class Light3Model:
     z0: np.ndarray  # (D,) フレーム 0 の先頭の δV の系の状態 (一定の δV0 の周期定常)
     bound: float  # δV の分の FIR を Lv で切った誤差の上限 [V]
     info: dict
-
+    pin: np.ndarray | None = None  # (n,) サンプルの画素の基準が灰色か (None ならすべて。黒の画素の δR は CT + rref)
     @property
     def n(self) -> int:
         return self.base.n
@@ -76,6 +78,12 @@ class Light3Model:
     def phase(self, k: np.ndarray) -> np.ndarray:
         """フレームの中の格子点 k の副搬送波の位相 (絶対サンプル番号 mod 8)。"""
         return (self.a0 + np.asarray(k)) % PERIOD
+
+    @property
+    def rref(self) -> np.ndarray:
+        """(パターン, 3) 基準のコード (灰色) の R の分 (黒の画素の δR は CT + rref)。"""
+        B = self.Cc.shape[2]
+        return self.Cc @ ((self.base.ref >> np.arange(B)) & 1)
 
 
 class _Lin3(_Lin):
@@ -149,9 +157,12 @@ def clamp_periodic(model: Ref3Model, a0: int, n: int, codes: np.ndarray, frames:
     last = prev = None
     v_dc = np.zeros(3)
     u_prev: list = [None] * 3
+    pix = [f"{ch}{i}" for ch in "rgb" for i in range(B)]
     for f in range(frames):
         sig = model.signals(a0 + f * n, n + 1, codes)
-        pat = ClampModel.patterns(sig.values[sig.index("bf")], sig.tau[sig.index("bf")])
+        # パターン (エッジの位置が何通りでも。Ref-3 は `ClampModel.patterns` と同じ)
+        pat = model.clamp.pattern_ids(sig.values[sig.index("bf")], sig.tau[sig.index("bf")],
+                                      sig.tau[[sig.index(nm) for nm in pix]].max(axis=0))  # fmt: skip
         vx = []
         for c, ch in enumerate("rgb"):
             u = V_LOGIC * np.stack([sig.values[sig.index(f"{ch}{i}")] for i in range(B)]).astype(float)
@@ -167,8 +178,11 @@ def clamp_periodic(model: Ref3Model, a0: int, n: int, codes: np.ndarray, frames:
     return last, v_dc
 
 
-def sample_pixels(gen, T: float, a0: int, n: int) -> np.ndarray:
-    """フレームの中のサンプルの画素の番号 (行 · W + 列、−1 は画素なし。`pixel_geometry` と同じ数え方)。"""
+def sample_pixels(gen, T: float, a0: int, n: int) -> tuple[np.ndarray, np.ndarray]:
+    """フレームの中のサンプルで出ている画素の入力の番号 (平らにしたラスタ、−1 は画素なし) と、その画素の基準が灰色か
+    (デジタル部から求める。`PixelLayout.sample_pixels` の式と突き合わせる)。"""
+    if hasattr(gen, "light_sample_pixels"):
+        return gen.light_sample_pixels(T, a0, n)
     cfg = gen.cfg
     off, _ = gen.edge_offset(T)
     k = np.arange(a0, a0 + n)
@@ -176,14 +190,16 @@ def sample_pixels(gen, T: float, a0: int, n: int) -> np.ndarray:
     line, pos = c // 910, c % 910
     row = gen._row[line]
     ok = (row >= 0) & (pos >= cfg.pic_start) & (pos < cfg.pic_end)
-    return np.where(ok, row * cfg.width_px + (pos - cfg.pic_start) // cfg.dot_div, -1).astype(np.int64)
+    pix = np.where(ok, row * cfg.width_px + (pos - cfg.pic_start) // cfg.dot_div, -1).astype(np.int64)
+    return pix, pix >= 0
 
 
 def clamp_dev(lm: Light3Model, codes: np.ndarray, dv_start: np.ndarray) -> np.ndarray:
-    """1 フレームの δV (n + 1, 3) (格子点 0..n)。codes: 画素のコード (H, W, 3)。dv_start: 先頭の δV。"""
+    """1 フレームの δV (n + 1, 3) (格子点 0..n)。codes: 画素のコード (ラスタ (行, 列, 3))。dv_start: 先頭の δV。"""
     n = lm.n
     p = lm.pat
     c = np.asarray(codes, dtype=np.int64).reshape(-1, 3)
+    rref = lm.rref if lm.pin is not None else None
     R = np.zeros((n, 3))
     for lag in range(CLAMP_LAGS):
         src = np.arange(n) - lag
@@ -192,6 +208,9 @@ def clamp_dev(lm: Light3Model, codes: np.ndarray, dv_start: np.ndarray) -> np.nd
         kk = np.nonzero(ok)[0]
         for ch in range(3):
             R[kk, ch] += lm.CT[p[kk], lag, c[lm.pix[src[kk]], ch]]
+        if rref is not None:  # 基準が黒の画素: CT は灰色からの偏差なので、基準の分を戻す
+            ob = kk[~lm.pin[src[kk]]]
+            R[ob] += rref[p[ob], lag][:, None]
     out = np.empty((n + 1, 3))
     for ch in range(3):
         out[:, ch] = affine_scan(1.0 - lm.E[p], R[:, ch], dv_start[ch])
@@ -366,8 +385,8 @@ def _reference3(model: Ref3Model, lin: _Lin3, a0: int, n: int, seg: slice, gray:
                                            _Lin.closed_loop, _slow_split, _shoot, _reference3, clamp_periodic)]  # fmt: skip
     r = model.ref
     key = _hash(r.out().to_spice(), r.mod_u().to_spice(), r.mod_v().to_spice(), r.l1().to_spice(), model.T, a0, n, seg.start,
-                seg.stop, int(gray.flat[0]), shoot_iters, code, (Path(__file__).parent / "ref3_sim.py").read_bytes(),
-                lin.vxg.tobytes(), "ref3-light-ref-v1")  # fmt: skip
+                seg.stop, gray.tobytes(), shoot_iters, code, (Path(__file__).parent / "ref3_sim.py").read_bytes(),
+                lin.vxg.tobytes(), type(model.gen).__name__, repr(model.gen.cfg), "ref3-light-ref-v2")  # fmt: skip
     path = CACHE_DIR / f"ref3_light_ref_{key}.pkl"
     if cache and path.exists():
         return pickle.loads(path.read_bytes())
@@ -398,34 +417,45 @@ def _reference3(model: Ref3Model, lin: _Lin3, a0: int, n: int, seg: slice, gray:
 
 
 def build_light3(model: Ref3Model, a0: int | None = None, ds: int = 11, tol: float = 1e-5, K: int = 6000, shoot_iters: int = 2,
-                 cache: bool = True, log=None) -> Light3Model:  # fmt: skip
-    """軽い版の係数を作る (float64)。a0: フレーム 0 の先頭の絶対サンプル番号 (既定は `frame_offset(0)`)。
+                 cache: bool = True, log=None, clamp_tol: float | None = None) -> Light3Model:  # fmt: skip
+    """軽い版の係数を作る (float64)。a0: フレーム 0 の先頭の絶対サンプル番号 (既定は `frame_offset(0)`。fc85 は
+    `light_start` (VSYNC の中。画素の応答がフレームの境目をまたがない))。
 
     ds: 画素の遅いモードの数 (出力段の閉ループは実の 1 つの後が複素の組なので奇数)。tol: 画素の速い部分を切る誤差の上限 [V]。
     δV の FIR は、切った誤差の上限が tol / 100 以下になる
     長さ Lv にする。基準の絵の周期定常は非線形の鎖を数フレーム回して求める (数分)。結果は `out/cache` に保存する。
+    clamp_tol: クランプの DAC の RC をタップに畳んで落とす分の上限 [V / サンプル] (既定は 1e-15、相で変わる回路 (fc85) は
+    区間の遅い位置の画素のエッジが減りきらないので 1e-13。`runtime.fc85_rt.fc85_split` と同じ)。
     """
     log = log or (lambda *_: None)
     gen, T = model.gen, model.T
     vt = gen.video_timing(1.0 / (8 * T))
     n = vt.samples_per_frame
-    a0 = vt.frame_offset(0) if a0 is None else int(a0)
+    if a0 is None:
+        a0 = gen.light_start if hasattr(gen, "light_start") else vt.frame_offset(0)
+    a0 = int(a0)
     if n % PERIOD:
         raise NotImplementedError("フレームのサンプル数が副搬送波の周期 (8) の倍数でない (480i はモード L に対応していない)")
+    Pe = int(getattr(gen, "edge_period", 1))  # 区間内のエッジの位置が決まる相の周期 (fc85 は 16)
+    if n % Pe:
+        raise NotImplementedError("フレームのサンプル数がエッジの相の周期の倍数でない")
+    clamp_tol = (1e-15 if Pe == 1 else 1e-13) if clamp_tol is None else clamp_tol
     r = model.ref
     key = _hash(r.out().to_spice(), r.mod_u().to_spice(), r.mod_v().to_spice(), r.l1().to_spice(), T, a0, n, ds, tol, K,
                 shoot_iters, Path(__file__).read_bytes(), (Path(__file__).parent / "ref1_light.py").read_bytes(),
-                (Path(__file__).parent / "ref3_sim.py").read_bytes(), "light3-v1")  # fmt: skip
+                (Path(__file__).parent / "ref3_sim.py").read_bytes(), type(gen).__name__, repr(gen.cfg), clamp_tol,
+                "light3-v2")  # fmt: skip
     path = CACHE_DIR / f"ref3_light_{key}.pkl"
     if cache and path.exists():
         return pickle.loads(path.read_bytes())
     B = int(gen.cfg.dac_bits)
-    W, H = gen.cfg.width_px, gen.timing.height
     ref = 1 << (B - 1)
-    full = lambda v: np.full((H, W, 3), v, dtype=np.int64)  # noqa: E731
-    # ---- V_x: 灰色・白・黒の周期定常 ----
+    lay = pixel_layout(gen, T, a0, n)
+    W, H = lay.width, lay.height
+    full = lambda v: np.full(lay.raster + (3,), v, dtype=np.int64)  # noqa: E731
+    # ---- V_x: 基準の絵 (灰色)・白・黒の周期定常 ----
     log("V_x の周期定常…")
-    vxg, v_dc = clamp_periodic(model, a0, n, full(ref))
+    vxg, v_dc = clamp_periodic(model, a0, n, lay.ref_codes(B))
     vxw, _ = clamp_periodic(model, a0, n, full((1 << B) - 1))
     vxk, _ = clamp_periodic(model, a0, n, full(0))
     lin = _Lin3(model, vxg, a0, v_dc)
@@ -436,29 +466,30 @@ def build_light3(model: Ref3Model, a0: int | None = None, ds: int = 11, tol: flo
     A_cl, C_cl = lin.closed_loop(Jm)
 
     # ---- クランプの偏差 ----
-    E, Cc, tail = model.clamp.taps(B)
-    if tail > 1e-15:
+    sig = model.signals(a0, n)
+    bfv = sig.values[sig.index("bf")].astype(np.int64)
+    if Pe == 1:
+        E, Cc, tail = model.clamp.taps(B)
+    else:  # パターン = 4 · 相 + 種類 (相はフレームの中のサンプル mod Pe)
+        E4, C4, tail = model.clamp.taps_phased(B, gen.edge_taus(a0, T), *bf_edge_phases(sig, Pe))
+        E, Cc = E4.reshape(-1), C4.reshape(4 * Pe, CLAMP_LAGS, B)
+    if tail > clamp_tol:
         raise ValueError(f"クランプの DAC の RC をタップに畳む誤差 {tail:.2e} V / サンプルが大きすぎます")
     if (Cc < 0).any():
         raise NotImplementedError("クランプの R の係数に負の値があります (|δV| の上限を白と黒で押さえられない)")
     codes_all = np.arange(1 << B)
     dbits = ((codes_all[:, None] >> np.arange(B)) & 1) - ((ref >> np.arange(B)) & 1)  # (2^B, B)
     CT = np.einsum("plb,cb->plc", Cc, dbits)
-    sig = model.signals(a0, n)
-    bfv = sig.values[sig.index("bf")].astype(np.int64)
-    pat = ClampModel.patterns(bfv, sig.tau[sig.index("bf")]).astype(np.int64)
+    kind = ClampModel.patterns(bfv, sig.tau[sig.index("bf")]).astype(np.int64)
     edge = bfv != np.roll(bfv, 1)
-    if not np.array_equal(pat, np.where(edge, np.where(bfv == 1, 2, 3), bfv)):
+    if not np.array_equal(kind, np.where(edge, np.where(bfv == 1, 2, 3), bfv)):
         raise NotImplementedError("bf のパターンが値とその前の値で決まりません (エッジが区間の境目にある)")
-    pix = sample_pixels(gen, T, a0, n)
-    s0, spl, dot = pixel_geometry(gen, T, a0, n)
-    k = np.arange(n)
-    t = k - s0
-    rr = np.floor_divide(t, spl)
-    jj = np.floor_divide(t - rr * spl, dot)
-    form = np.where((t >= 0) & (rr < H) & (t - rr * spl < dot * W), rr * W + jj, -1)
-    if not np.array_equal(form, pix) or np.any(pix[n - CLAMP_LAGS + 1 :] >= 0):
-        raise NotImplementedError("サンプルの画素が等間隔の式と合わないか、フレームの終わりに画素があります")
+    pat = kind + 4 * (np.arange(n) % Pe)
+    pix, pin = sample_pixels(gen, T, a0, n)
+    fp, fi = lay.sample_pixels(n)
+    if not (np.array_equal(fp, pix) and np.array_equal(fi, pin)) or np.any(pix[n - CLAMP_LAGS + 1 :] >= 0):
+        raise NotImplementedError("サンプルの画素が画素の並びの式と合わないか、フレームの終わりに画素があります")
+    rref = Cc @ ((ref >> np.arange(B)) & 1)  # (パターン, 3)
     # |δV| の上限: 漸化式は δV と δR について単調で、δR は白 (すべてのビットが 1) で最大・黒で最小 (C ≥ 0) なので、
     # どの絵の並びでも δV は「白の周期定常 + 先頭のずれ」と「黒の …」の間にある
     dw, dk_ = vxw - vxg, vxk - vxg
@@ -468,13 +499,15 @@ def build_light3(model: Ref3Model, a0: int | None = None, ds: int = 11, tol: flo
     rb = np.zeros(n)
     for lag in range(CLAMP_LAGS):
         has = np.roll(pix, lag) >= 0
-        rb += np.where(has, np.abs(CT[pat, lag]).max(axis=-1), 0.0)
+        black = np.where(np.roll(pin, lag), 0.0, rref[pat, lag])  # 基準が黒の画素は CT + rref
+        rb += np.where(has, np.abs(CT[pat, lag] + black[:, None]).max(axis=-1), 0.0)
     eb = float((E[pat] * vb + rb).max())
 
     # ---- δV → y (行 r_mid の真ん中、8 つの位相 × 3 チャンネルの格子点の δV = 1) ----
     log("δV の応答…")
-    r_mid = H // 2
-    first = s0 + spl * r_mid + dot * (W // 2)
+    s0, spl, dot = lay.s0, lay.spl, lay.dot
+    r_mid, j_mid = lay.mid()
+    first = s0 + spl * r_mid + dot * j_mid
     m1 = 64
     Kv = 256
     wa = a0 + first - m1
@@ -518,9 +551,10 @@ def build_light3(model: Ref3Model, a0: int | None = None, ds: int = 11, tol: flo
     dv0 = v_dc - vxg[:, 0]
     lm = Light3Model(base=None, E=E, Cc=Cc, CT=CT, pat=pat, bf=bfv.astype(np.uint8), pix=pix, dv0=dv0, vb=vb, eb=eb, hv=hv, xv=xv,
                      A=A_cl, C=C_cl, z0=np.zeros(A_cl.shape[0]), bound=float(bnd),
-                     info=dict(lv=lv, vb=vb, eb=eb, clamp_tail=tail))  # fmt: skip
+                     info=dict(lv=lv, vb=vb, eb=eb, clamp_tail=tail), pin=None if lay.rect is None else pin)  # fmt: skip
     lm.base = LightModel(n=n, a0=a0, w0=None, ref=ref, tv=None, h=None, k0=0, As=None, Cs=None, G=None, x_init=None, s0=s0,
-                         spl=spl, dot=dot, width=W, height=H, dac_bits=B, bound=0.0, info={})  # fmt: skip
+                         spl=spl, dot=dot, width=W, height=H, dac_bits=B, bound=0.0, info={},
+                         lay=None if lay.simple else lay)  # fmt: skip
     # δV の系の先頭の状態: 一定の δV0 の周期定常 (まとめた系の状態の z の部分)
     Al, Bl, _, _ = dv_lifted(lm)
     one = np.kron(np.ones((PERIOD, 1)), np.eye(3))
