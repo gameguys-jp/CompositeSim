@@ -829,6 +829,43 @@ def test_native_chain_api(tmp_path):
     b.close()
 
 
+def test_versions(tmp_path):
+    """C ABI の版 (DLL と Python・ヘッダ) と、バンドルの版 (manifest.json の format)。違う版のバンドルは鎖を作るときに
+    止める。版のないバンドル (版を付ける前に書いたもの) は 1 として読む。"""
+    import json
+    import shutil
+
+    from compositesim.receiver import ReceiverConfig
+    from compositesim.runtime.export import BUNDLE_FORMAT, export_receiver
+
+    lib = native_rt.load()
+    assert lib.csrt_abi_version() == native_rt.ABI_VERSION
+    hdr = (native_rt.CRATE / "include" / "compositesim_rt.h").read_text(encoding="utf-8")
+    assert f"#define CSRT_ABI_VERSION {native_rt.ABI_VERSION}u" in hdr
+    tm, xs = _bars_l0(1)
+    base = tmp_path / "base"
+    export_receiver(base, tm.fs, ReceiverConfig.for_timing(tm, width=640, yc="comb"), xs.shape[1])
+    m0 = json.loads((base / "manifest.json").read_text(encoding="utf-8"))
+    assert m0["format"] == BUNDLE_FORMAT
+    c = native_rt.NativeChain(base)
+    assert (c.info()["abi"], c.info()["bundle_format"]) == (native_rt.ABI_VERSION, BUNDLE_FORMAT)
+    c.close()
+    for nm, fmt in (("newer", BUNDLE_FORMAT + 1), ("none", None)):
+        d = tmp_path / nm
+        shutil.copytree(base, d)
+        m = dict(m0)
+        if fmt is None:
+            del m["format"]
+        else:
+            m["format"] = fmt
+        (d / "manifest.json").write_text(json.dumps(m), encoding="utf-8")
+        if fmt is None:
+            native_rt.NativeChain(d).close()
+        else:
+            with pytest.raises(RuntimeError, match="バンドルの版"):
+                native_rt.NativeChain(d)
+
+
 def test_native_chain_worker(tmp_path, monkeypatch):
     """パイプラインの作業のスレッド: 作業が済んだ後 (次の submit の前) に読む表示は、渡したブロックの表示 (同期と同じ)。
     写さずに見る表示 (map_rgba) も同じ。スレッドを使わない形 (CSRT_WORKER=0) も、flush の後の表示が同期と同じ。"""

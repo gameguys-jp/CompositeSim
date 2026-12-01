@@ -61,8 +61,10 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   RTX 3090 Ti の GPU の計 1.17・0.87 ms)。受像機の表示の振幅を設定のライン周波数で決める形に直した。段階 3 のモード L も
   作った (画素の並びを 3 ドットの組に、基準の絵を「表示の中が灰色・外は黒」に、クランプの偏差を相の表に。表示はモード A と
   PSNR 48〜56 dB)。fc85 の実機の測定を受けて、深さ 1 で表示を読む順を submit の後にし (いつも遅れ 1 フレーム)、fc85 のモード L の
-  ends を直して実機の 1 GHz 換算 4.14 → 3.57 ms。次は Phase 7 の残り。
+  ends を直して実機の 1 GHz 換算 4.14 → 3.57 ms。C ABI とバンドルに版の番号を付け、使う人向けの既知の制約を PLAN §12 に
+  まとめた (2026-12-01)。次は Phase 7 の残り。
 - 決定事項、根拠、ロードマップ、進捗は `docs/PLAN.md` にある。設計判断を変えたときは `docs/PLAN.md` も更新する。
+  制約が変わったら (新しい環境で測った、モードの対応を広げたなど) §12 と README の「既知の制約」も直す。
 
 ## コマンド
 
@@ -446,6 +448,10 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
     番号と G2 の送信、map 済みか) は共有する。G1 の偶奇 (`slot`) と表示のバッファの番号 (frame mod 3) は別。
   - C ABI を変えたら、`include/compositesim_rt.h`、`native_rt.py` の argtypes、`examples/emu_demo.c` をそろえる
     (`test_c_header_demo` が gcc でビルドして ctypes と突き合わせる)。
+  - 版 (PLAN §4.3): 今ある関数の引数・戻り値・意味・定数を変えたら C ABI の版を上げる (`CSRT_ABI_VERSION`・`lib.rs` の
+    `ABI_VERSION`・`native_rt.ABI_VERSION`。関数を足すだけなら上げない)。前の版のランタイムとバンドルの組が読めなくなる
+    (読み違える) 書き出し・読み込みの変更ではバンドルの版を上げる (`export.BUNDLE_FORMAT`・`bundle.rs` の `FORMAT`。版のない
+    バンドルは 1)。`test_versions` が 3 つの値の一致と、違う版のバンドルを止めることを確かめる。
   - 画素は `set_pixels` (RGBA8 / DAC のコード u16 / パレット番号 u8)。GPU の `ref1.bits` が DAC のコード → 論理出力のビットにする
     (画素のビットは論理信号の並びで連続 (`ref1.pix_shift` から r0..rB−1, g…, b…) を前提とし、`export_ref1` が確かめる)。
   - 表示は描画のカーネル (`rx.render`) が描いた行の YUV と RGBA8 を書き、G2 の最後で RGBA8 を読み戻し用のバッファに写す。

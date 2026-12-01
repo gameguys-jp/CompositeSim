@@ -46,6 +46,12 @@ extern "C" {
 
 typedef struct CsrtChain CsrtChain;
 
+/* C ABI の版。今ある関数の引数・戻り値・意味・定数を、前の呼び出し側がそのままでは動かなくなる形で変えたときに上げる
+   (関数を足すだけなら上げない)。呼び出し側は最初に csrt_abi_version() == CSRT_ABI_VERSION を確かめる (DLL と
+   ヘッダの組み違え)。バンドルにも版があり (manifest.json の format)、ランタイムと違えば csrt_chain_new がエラーを返す。 */
+#define CSRT_ABI_VERSION 1u
+uint32_t csrt_abi_version(void);
+
 #ifndef CSRT_PIX_DEFINED
 #define CSRT_PIX_DEFINED
 /* csrt_chain_set_pixels の画素の形式 (「送信だけ」のモードの native/link/csrt_link.h と共通) */
@@ -110,7 +116,8 @@ int32_t csrt_chain_read_yuv(const CsrtChain *c, float *out, size_t n_out, char *
    ahead (前のフレームの後半の前に、次のフレームの段 1 を送ったフレームの数の合計。GPU の仕事が 1 フレームに収まらないときに増える),
    tex (出力段の表をテクスチャから読むか。Adreno で 1。環境変数 CSRT_TEX = 0 / 1 で変える),
    depth (パイプラインの深さ), shown (最後に read_rgba・map_rgba で読んだ表示のフレームの番号。最初の submit / step が 0、
-   まだ表示できるフレームがなかったら −1。1 ずつ進まなかったら、同じフレームを 2 回見せたか飛ばした) */
+   まだ表示できるフレームがなかったら −1。1 ずつ進まなかったら、同じフレームを 2 回見せたか飛ばした),
+   abi (C ABI の版), bundle_format (読んだバンドルの版) */
 void csrt_chain_info(const CsrtChain *c, char *info, size_t info_len);
 
 #ifdef __cplusplus

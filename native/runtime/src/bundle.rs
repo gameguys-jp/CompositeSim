@@ -1,13 +1,20 @@
 //! オフライン (Python) が書き出した「バンドル」(配列とスカラ) を読む。
 //!
-//! 形式: `manifest.json` = {"arrays": {名前: {"dtype": "f32"|"f64"|"i32"|"u32", "shape": [...], "offset": バイト}},
+//! 形式: `manifest.json` = {"format": 版, "arrays": {名前: {"dtype": "f32"|"f64"|"i32"|"u32", "shape": [...], "offset": バイト}},
 //! "scalars": {名前: 数値}} と、配列を並べた `data.bin` (リトルエンディアン、C の順)。
+//!
+//! 版 (`FORMAT`、Python の `export.BUNDLE_FORMAT` と同じ値) は、書き出しかランタイムを変えて、前の版のランタイムとバンドルの
+//! 組が読めなくなる (読み違える) ときに上げる。ランタイムは同じ版のバンドルだけを読む。版のないバンドル (2026-12-01 より前に
+//! 書いたもの) は 1 として読む (それより古いものは、中の項目の検査で止まることがある)。
 
 use std::path::Path;
 
 use serde_json::Value;
 
 use crate::gpu::Res;
+
+/// このランタイムが読むバンドルの版
+pub const FORMAT: u32 = 1;
 
 pub struct Bundle {
     meta: Value,
@@ -18,6 +25,16 @@ impl Bundle {
     pub fn load(dir: &Path) -> Res<Bundle> {
         let m = std::fs::read_to_string(dir.join("manifest.json")).map_err(|e| format!("{}: {e}", dir.display()))?;
         let meta: Value = serde_json::from_str(&m).map_err(|e| format!("manifest.json: {e}"))?;
+        let f = match meta.get("format") {
+            None => 1,
+            Some(v) => v.as_u64().ok_or("manifest.json: format が整数ではありません")?,
+        };
+        if f != FORMAT as u64 {
+            return Err(format!(
+                "{}: バンドルの版 {f} はこのランタイムの版 {FORMAT} と違います (同じ版のランタイムを使うか、バンドルを書き出し直してください)",
+                dir.display()
+            ));
+        }
         let data = std::fs::read(dir.join("data.bin")).map_err(|e| format!("data.bin: {e}"))?;
         Ok(Bundle { meta, data })
     }

@@ -18,6 +18,7 @@ CRATE = Path(__file__).resolve().parents[2] / "native" / "runtime"
 LIB_NAME = {"win32": "compositesim_rt.dll", "darwin": "libcompositesim_rt.dylib"}.get(sys.platform, "libcompositesim_rt.so")
 INFO_LEN = 1 << 20
 ERR_LEN = 4096  # 毎フレームの呼び出しのエラーの文字列 (大きいと確保と 0 埋めが重い)
+ABI_VERSION = 1  # C ABI の版 (`include/compositesim_rt.h` の CSRT_ABI_VERSION、`lib.rs` の ABI_VERSION と同じ)
 
 _lib = None
 
@@ -74,6 +75,10 @@ def load() -> ctypes.CDLL:
     if not path.exists() or _sources_newer(path):
         path = build()
     lib = ctypes.CDLL(str(path))
+    lib.csrt_abi_version.argtypes = []
+    lib.csrt_abi_version.restype = ctypes.c_uint32
+    if lib.csrt_abi_version() != ABI_VERSION:
+        raise RuntimeError(f"{path}: C ABI の版 {lib.csrt_abi_version()} がこのモジュールの版 {ABI_VERSION} と違います")
     c_size, c_char_p, c_int = ctypes.c_size_t, ctypes.c_char_p, ctypes.c_int
     lib.csrt_linear_run.argtypes = [c_char_p, c_char_p, c_char_p, c_int, c_size, ctypes.c_void_p, c_size, ctypes.c_void_p, c_size,
                                     ctypes.c_char_p, c_size]  # fmt: skip

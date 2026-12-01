@@ -60,6 +60,10 @@ int main(int argc, char **argv) {
         fprintf(stderr, "usage: %s BUNDLE FRAMES OUT.ppm [EMU_MS] [DEPTH]\n", argv[0]);
         return 2;
     }
+    if (csrt_abi_version() != CSRT_ABI_VERSION) {
+        fprintf(stderr, "DLL の C ABI の版 %u がヘッダの版 %u と違います\n", csrt_abi_version(), CSRT_ABI_VERSION);
+        return 1;
+    }
     char err[1024] = {0};
     CsrtChain *c = csrt_chain_new(argv[1], "", err, sizeof err);
     if (!c) {

@@ -1,6 +1,6 @@
 """本番のランタイム (Rust + wgpu、`native/runtime`) に渡す「バンドル」を書き出す (オフライン)。
 
-バンドルは配列とスカラの集まり: `manifest.json` ({"arrays": {名前: {dtype, shape, offset}}, "scalars": {...}}) と
+バンドルは配列とスカラの集まり: `manifest.json` ({"format": 版, "arrays": {名前: {dtype, shape, offset}}, "scalars": {...}}) と
 `data.bin` (リトルエンディアン、C の順)。係数は float64 で作り、配列にするときに 1 回だけ丸める。
 
 線形ブロック (`linear_block`) は `backend/chunked.py` と同じ分け方 (チャンク内のテプリッツ、チャンクが状態に残す分 K、
@@ -26,6 +26,10 @@ from ..backend.chunked import _modal_coords
 from .lti import TapSystem, reduce_balanced
 
 _DT = {"f32": np.float32, "f64": np.float64, "i32": np.int32, "u32": np.uint32}
+
+# バンドルの版 (manifest.json の format。`native/runtime/src/bundle.rs` の FORMAT と同じ値)。書き出しかランタイムを変えて、
+# 前の版のランタイムとバンドルの組が読めなくなる (読み違える) ときに上げる。ランタイムは同じ版のバンドルだけを読む。
+BUNDLE_FORMAT = 1
 
 
 class BundleWriter:
@@ -57,7 +61,7 @@ class BundleWriter:
                 f.write(b"\0" * pad)
                 off += len(b) + pad
         (path / "manifest.json").write_text(
-            json.dumps({"arrays": meta, "scalars": self.scalars}, indent=1),
+            json.dumps({"format": BUNDLE_FORMAT, "arrays": meta, "scalars": self.scalars}, indent=1),
             encoding="utf-8",
         )
         return path

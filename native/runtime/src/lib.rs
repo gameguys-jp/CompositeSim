@@ -32,6 +32,16 @@ use bundle::Bundle;
 use gpu::{Gpu, Pipelines, Profiler, Res};
 use linear::{copy_within, LinearBlock};
 
+/// C ABI の版 (`include/compositesim_rt.h` の `CSRT_ABI_VERSION` と同じ値)。今ある関数の引数・戻り値・意味・定数を、
+/// 前の呼び出し側がそのままでは動かなくなる形で変えたときに上げる (関数や情報の JSON の項目を足すだけなら上げない)。
+pub const ABI_VERSION: u32 = 1;
+
+/// C ABI の版 (呼び出し側は、組み込んだヘッダの `CSRT_ABI_VERSION` と同じかを最初に確かめる)。
+#[no_mangle]
+pub extern "C" fn csrt_abi_version() -> u32 {
+    ABI_VERSION
+}
+
 fn cstr(p: *const c_char) -> String {
     if p.is_null() {
         return String::new();
@@ -496,7 +506,7 @@ pub unsafe extern "C" fn csrt_chain_info(c: *const chain::Chain, info: *mut c_ch
         info,
         info_len,
         &format!(
-            "{{\"gpu\": \"{}\", \"frames\": {}, \"late\": {}, \"lines\": {}, \"worker\": {}, \"vk\": {}, \"oor_mod\": {}, \"oor_out\": {}, \"oor_mod_total\": {}, \"oor_out_total\": {}, \"encode1_us\": {:.1}, \"wait1_us\": {:.1}, \"slow_us\": {:.1}, \"tables_us\": {:.1}, \"encode2_us\": {:.1}, \"total_us\": {:.1}, \"wait_worker_us\": {:.1}, \"ahead\": {}, \"tex\": {}, \"depth\": {}, \"shown\": {}}}",
+            "{{\"gpu\": \"{}\", \"frames\": {}, \"late\": {}, \"lines\": {}, \"worker\": {}, \"vk\": {}, \"oor_mod\": {}, \"oor_out\": {}, \"oor_mod_total\": {}, \"oor_out_total\": {}, \"encode1_us\": {:.1}, \"wait1_us\": {:.1}, \"slow_us\": {:.1}, \"tables_us\": {:.1}, \"encode2_us\": {:.1}, \"total_us\": {:.1}, \"wait_worker_us\": {:.1}, \"ahead\": {}, \"tex\": {}, \"depth\": {}, \"shown\": {}, \"abi\": {}, \"bundle_format\": {}}}",
             c.gpu.info.replace('"', "'"),
             c.frames,
             c.late,
@@ -518,6 +528,8 @@ pub unsafe extern "C" fn csrt_chain_info(c: *const chain::Chain, info: *mut c_ch
             c.gpu.tex_tables as u32,
             c.depth(),
             c.shown().map_or(-1, |f| f as i64),
+            ABI_VERSION,
+            bundle::FORMAT,
         ),
     );
 }
