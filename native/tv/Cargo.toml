@@ -1,6 +1,6 @@
 [package]
 name = "csrt_tv"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2021"
 license = "MIT"
 description = "受像側の PC のアプリ (「送信だけ」のモード): エミュレータの機械から画素を受け、鎖全体を回して窓に表示する"

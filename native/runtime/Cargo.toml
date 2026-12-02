@@ -1,6 +1,6 @@
 [package]
 name = "compositesim_rt"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2021"
 license = "MIT"
 description = "実時間ランタイムの本番実装 (wgpu の計算シェーダ + 遅いパス)"

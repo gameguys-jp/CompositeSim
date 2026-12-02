@@ -111,7 +111,7 @@ dependencies = [
 
 [[package]]
 name = "compositesim_rt"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "ash",
  "bytemuck",
@@ -124,7 +124,7 @@ dependencies = [
 
 [[package]]
 name = "compositesim_slow"
-version = "0.1.0"
+version = "1.0.0"
 
 [[package]]
 name = "crunchy"
