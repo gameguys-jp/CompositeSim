@@ -453,6 +453,8 @@ class Ref3Model:
                  gen=None):  # fmt: skip
         """gen: デジタル部 (None なら `timing` の Ref-1 の `TimingGenerator`)。ほかのデジタル部 (fc85) は `signals`・`quantize`・
         `video_timing`・`cfg.dac_bits` を同じ形で持ち、ワンショットとクランプの位置は `_one_shot`・`_clamp_taus` で差し替える。"""
+        if params is None and digital is not None:  # 回路の DAC のビット数はデジタル部に合わせる (広い DAC、PLAN §13)
+            params = dataclasses.replace(Ref3Params(), dac_bits=digital.dac_bits)
         self.ref = Ref3(params)
         self.T = T
         self.gen = gen if gen is not None else TimingGenerator(timing, digital or DigitalConfig(dac_bits=self.ref.p.dac_bits))

@@ -46,6 +46,7 @@ use std::time::Instant;
 use crate::bundle::Bundle;
 use crate::channel::Channel;
 use crate::gpu::{Gpu, Pipelines, Profiler, Program, Res, Sub};
+use crate::params::{self, Params};
 use crate::receiver::{OutOfRange, Receiver};
 use crate::ref1::{check_palette, Generator, Pixels};
 
@@ -84,6 +85,8 @@ struct Job {
     pix: Option<(Vec<u8>, u32)>,
     pal: Option<Vec<u32>>,
     input: Option<Vec<f32>>,
+    /// 変わった実行中のパラメータ (全体の写し。伝送路は G1 の前、受像機はこのブロックの遅いパスの前に当てる)
+    params: Option<Box<[f64; params::N]>>,
 }
 
 /// G1 を送ったブロック (後半を待つ)
@@ -210,8 +213,14 @@ impl Back {
     }
 
     /// G1 の前の書き込み (入力、パレット、画素、G1 のフレームの定数)。G1 を送るたびに 1 回だけ呼ぶ。
-    fn begin_block(&mut self, job: &Job) {
+    fn begin_block(&mut self, job: &mut Job) {
         let gpu = self.gpu.clone();
+        if let Some(v) = job.params.take() {
+            if let Some(c) = &mut self.ch {
+                c.set_params(&gpu, &v[..]);
+            }
+            self.rx.queue_params(v);
+        }
         if let Some(x) = &job.input {
             self.write_input(x);
         }
@@ -238,9 +247,9 @@ impl Back {
     }
 
     /// 前半: G1 の前の書き込みをして G1 を送る。
-    fn first_half(&mut self, job: Job) -> Res<Started> {
+    fn first_half(&mut self, mut job: Job) -> Res<Started> {
         let t = Instant::now();
-        self.begin_block(&job);
+        self.begin_block(&mut job);
         let sub = self.g1_for(&job).run(&self.gpu)?;
         Ok(Started {
             frame: job.frame,
@@ -485,6 +494,8 @@ pub struct Chain {
     /// パイプラインの深さ (`set_depth`)
     depth: u32,
     pub timing: StepTiming,
+    /// 読んだバンドルの版
+    pub bundle_format: u32,
     /// 後半の前に次のブロックの G1 を送ったブロックの数 (受け取ったブロックまでの合計)
     pub ahead: u64,
     /// G1 を 1 ブロック先に送れる (`Receiver::lookahead`)
@@ -494,6 +505,9 @@ pub struct Chain {
     pub lines: u64,
     /// 生成側の表の範囲外の数 (受け取った最後のブロックと、その合計)
     pub oor: OutOfRange,
+    /// 実行中に変えるパラメータ (PLAN §13) と、前のブロックの後に変わったか
+    params: Params,
+    params_dirty: bool,
 }
 
 impl Drop for Chain {
@@ -550,6 +564,16 @@ impl Chain {
         back.g1 = [back.g1_program(ref1.as_ref(), false, 0)?, back.g1_program(ref1.as_ref(), false, 1)?];
         let lookahead = back.rx.lookahead();
         back.g2 = (0..NB).map(|i| back.g2_program(false, i)).collect::<Res<Vec<_>>>()?;
+        let mut params = Params::new();
+        if let Some((v, avail)) = back.rx.params() {
+            params.v[..params::RX_N].copy_from_slice(&v);
+            params.avail[..params::RX_N].copy_from_slice(&avail);
+        }
+        if let Some((v, lmax)) = back.ch.as_ref().and_then(|c| c.params()) {
+            params.v[params::RX_N..].copy_from_slice(&v);
+            params.avail[params::RX_N..].fill(true);
+            params.hi[params::CH_LENGTH] = lmax;
+        }
         Ok(Chain {
             gpu,
             generator: ref1,
@@ -569,12 +593,35 @@ impl Chain {
             in_flight: VecDeque::new(),
             depth: 1,
             timing: StepTiming::default(),
+            bundle_format: bd.format,
             ahead: 0,
             lookahead,
             late: 0,
             lines: 0,
             oor: OutOfRange::default(),
+            params,
+            params_dirty: false,
         })
+    }
+
+    /// 実行中に変えるパラメータ (名前は `params::DEFS`)。次の submit・step のブロックから効く。範囲の外・このバンドルで
+    /// 使えない項目はエラー。
+    pub fn set_param(&mut self, name: &str, value: f64) -> Res<()> {
+        if self.params.set(name, value)? {
+            self.params_dirty = true;
+        }
+        Ok(())
+    }
+
+    /// パラメータの今の値 (最後に set した値。初期値はバンドルの値)。名前がないか、このバンドルで使えなければ None。
+    pub fn param(&self, name: &str) -> Option<f64> {
+        let i = Params::index(name)?;
+        self.params.avail[i].then(|| self.params.v[i])
+    }
+
+    /// 使えるパラメータの i 番目 (名前、[下限, 上限, 今の値])。
+    pub fn param_info(&self, i: usize) -> Option<(&'static str, [f64; 3])> {
+        self.params.info(i)
     }
 
     /// GPU の側 (作業のスレッドが作業をしていないときだけ呼ぶ)
@@ -665,6 +712,7 @@ impl Chain {
             (None, false) => None,
             _ => return Err("鎖: 入力はホストの信号源のときだけ (n 個)".into()),
         };
+        let params = std::mem::take(&mut self.params_dirty).then(|| Box::new(self.params.v));
         Ok(Job {
             frame: self.frames,
             slot: (self.frames & 1) as usize,
@@ -672,6 +720,7 @@ impl Chain {
             pix: self.pend_pix.take(),
             pal: self.pend_pal.take(),
             input,
+            params,
         })
     }
 
@@ -832,10 +881,10 @@ impl Chain {
         let gpu = self.gpu.clone();
         let prof = Profiler::new(&gpu, 512)?;
         self.flush()?;
-        let job = self.next_job(input)?;
+        let mut job = self.next_job(input)?;
         let back = self.back.clone();
         let mut b = back.lock().map_err(|_| "鎖の GPU の側の状態が壊れています")?;
-        b.begin_block(&job);
+        b.begin_block(&mut job);
         let t1 = prof.run(&gpu, b.g1_for(&job))?;
         b.rx.slow(&gpu, job.slot, None)?;
         let idx = (job.frame % NB as u64) as usize;

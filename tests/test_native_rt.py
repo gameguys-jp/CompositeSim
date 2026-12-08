@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import shutil
 from pathlib import Path
 
@@ -829,12 +830,114 @@ def test_native_chain_api(tmp_path):
     b.close()
 
 
-def test_versions(tmp_path):
-    """C ABI の版 (DLL と Python・ヘッダ) と、バンドルの版 (manifest.json の format)。違う版のバンドルは鎖を作るときに
-    止める。版のないバンドル (版を付ける前に書いたもの) は 1 として読む。"""
-    import json
-    import shutil
+# ---- 実行中に変えるパラメータ (PLAN §13) ----
 
+RX_SET = dict(hue_deg=20.0, saturation=1.3, contrast=0.8, brightness=5.0, h_hold=0.01, v_free=58.0, xtal_ppm=50.0, afc_fn=600.0,
+              afc_zeta=0.9, apc_fn=300.0, apc_zeta=0.6, acc=False, killer=False)  # fmt: skip
+CH_SET = dict(noise_rms=0.01, hum_v=0.02, hum_freq=50.0, crosstalk=0.5, length=30.0, r_source=37.5, r_load=150.0)
+
+
+def _param_chain(path, frames=6, rx=None, ch=None, adjustable=False):
+    """カラーバーの L0 → 伝送路 → 受像機 (くし形) の鎖のバンドル。返り値は入力のフレーム。"""
+    from compositesim.channel import ChannelConfig
+    from compositesim.receiver import ReceiverConfig
+    from compositesim.runtime.export import export_chain
+
+    tm, xs = _bars_l0(frames)
+    cfg = ReceiverConfig.for_timing(tm, width=640, yc="comb", **(rx or {}))
+    export_chain(path, tm.fs, xs.shape[1], channel=ChannelConfig(**(ch or {})), receiver=cfg, adjustable=adjustable)
+    return xs
+
+
+def _param_run(path, xs, sets=(), submit=False):
+    """xs を流す (sets: (フレーム, 名前, 値) をそのフレームの前に set_param)。返り値 (最後の表示の YUV, 情報)。"""
+    nc = native_rt.NativeChain(path)
+    for i, x in enumerate(xs):
+        for f, nm, v in sets:
+            if f == i:
+                nc.set_param(nm, v)
+        (nc.submit if submit else nc.step)(x)
+    if submit:
+        nc.flush()
+    y, info = nc.yuv(), nc.info()
+    nc.close()
+    return y, info
+
+
+def test_params_list_and_errors(tmp_path):
+    """使えるパラメータの列 (受像機 14、伝送路は調整できる形だけ 7)、範囲の外・使えない項目・ない名前はエラー。"""
+    _param_chain(tmp_path / "a", frames=1)
+    _param_chain(tmp_path / "b", frames=1, adjustable=True)
+    a, b = native_rt.NativeChain(tmp_path / "a"), native_rt.NativeChain(tmp_path / "b")
+    pa, pb = a.params(), b.params()
+    assert len(pa) == 14 and len(pb) == 21 and all(nm.startswith("rx.") for nm in pa)
+    assert pa["rx.contrast"] == (0.0, 4.0, 1.0) and pa["rx.killer"][2] == 1.0
+    assert 100 < pb["ch.length"][1] < 200 and pb["ch.r_load"][2] == 75.0
+    assert a.get_param("ch.noise_rms") is None and a.get_param("rx.nothing") is None
+    for nm, v in (("ch.noise_rms", 0.01), ("rx.nothing", 0.0), ("rx.hue_deg", 200.0), ("rx.v_free", float("nan"))):
+        with pytest.raises(RuntimeError):
+            a.set_param(nm, v)
+    with pytest.raises(RuntimeError):
+        b.set_param("ch.length", pb["ch.length"][1] + 1.0)
+    b.set_param("rx.acc", 0.5)  # 真偽の項目は 0 でなければ 1
+    assert b.get_param("rx.acc") == 1.0
+    a.close()
+    b.close()
+
+
+def test_params_identity(tmp_path):
+    """全部のパラメータを一度変えて元の値に戻すと (当てる経路を通る)、表示はビット単位で変えないときと同じ。"""
+    xs = _param_chain(tmp_path, frames=3, adjustable=True)
+    nc = native_rt.NativeChain(tmp_path)
+    p = nc.params()
+    nc.close()
+    y0, _ = _param_run(tmp_path, xs)
+    sets = [(0, nm, lo if v != lo else hi) for nm, (lo, hi, v) in p.items()] + [(0, nm, v) for nm, (_, _, v) in p.items()]
+    y1, _ = _param_run(tmp_path, xs, sets)
+    assert np.abs(y0).max() > 50 and np.array_equal(y0, y1)
+
+
+def test_params_match_export(tmp_path):
+    """受像機のパラメータを最初のフレームの前に変えると、その設定で書き出したバンドルと同じ表示 (遅いパスの定数は同じ式。
+    ピクチャはバンドルでは段 2 に焼き込み、変えたときは表示の YUV に掛けるので f32 の丸めの分だけ違う)。"""
+    xs = _param_chain(tmp_path / "a")
+    _param_chain(tmp_path / "b", rx=RX_SET)
+    ya, ia = _param_run(tmp_path / "a", xs, [(0, f"rx.{k}", float(v)) for k, v in RX_SET.items()])
+    yb, ib = _param_run(tmp_path / "b", xs)
+    y0, _ = _param_run(tmp_path / "a", xs)
+    assert ia["late"] == ib["late"] == 0
+    assert np.abs(ya - y0).max() > 10  # 変わっている
+    assert np.abs(ya - yb).max() < 1e-3
+
+
+def test_params_channel(tmp_path):
+    """調整できる伝送路: ケーブルの FIR を Rust で作った形が、Python の FIR を焼き込んだ形と同じ表示 (雑音・ハム・クロストークも)。
+    既定のバンドルで最初のフレームの前に変えると、その設定で書き出したのとビット単位で同じ。"""
+    xs = _param_chain(tmp_path / "fixed", ch=CH_SET)
+    _param_chain(tmp_path / "rt", ch=CH_SET, adjustable=True)
+    _param_chain(tmp_path / "set", adjustable=True)
+    yf, _ = _param_run(tmp_path / "fixed", xs)
+    yr, ir = _param_run(tmp_path / "rt", xs)
+    ys, _ = _param_run(tmp_path / "set", xs, [(0, f"ch.{k}", v) for k, v in CH_SET.items()])
+    assert ir["late"] == 0 and ir["bundle_format"] == 2  # 版 1 のランタイムは調整できる伝送路を読み違える
+    assert np.array_equal(yr, ys)
+    assert np.abs(yr - yf).max() < 1e-3
+
+
+def test_params_pipeline_matches_step(tmp_path):
+    """途中で変えたパラメータは、パイプライン (submit、G1 を先に送る) でも同期 (step) と同じブロックから効く。"""
+    xs = _param_chain(tmp_path, frames=6, adjustable=True)
+    sets = [(2, "rx.hue_deg", 30.0), (2, "rx.xtal_ppm", 40.0), (3, "ch.noise_rms", 0.02), (3, "ch.length", 20.0),
+            (4, "rx.v_free", 50.0), (4, "rx.brightness", -10.0)]  # fmt: skip
+    ya, _ = _param_run(tmp_path, xs, sets)
+    yb, _ = _param_run(tmp_path, xs, sets, submit=True)
+    assert np.array_equal(ya, yb)
+
+
+def test_versions(tmp_path):
+    """C ABI の版 (DLL と Python・ヘッダ) と、バンドルの版 (manifest.json の format)。バンドルの版は使った項目が要る版
+    (受像機だけなら 1) で、ランタイムは自分の版以下を読み、新しい版は鎖を作るときに止める。版のないバンドル (版を付ける
+    前に書いたもの) は 1 として読む。"""
     from compositesim.receiver import ReceiverConfig
     from compositesim.runtime.export import BUNDLE_FORMAT, export_receiver
 
@@ -846,24 +949,25 @@ def test_versions(tmp_path):
     base = tmp_path / "base"
     export_receiver(base, tm.fs, ReceiverConfig.for_timing(tm, width=640, yc="comb"), xs.shape[1])
     m0 = json.loads((base / "manifest.json").read_text(encoding="utf-8"))
-    assert m0["format"] == BUNDLE_FORMAT
-    c = native_rt.NativeChain(base)
-    assert (c.info()["abi"], c.info()["bundle_format"]) == (native_rt.ABI_VERSION, BUNDLE_FORMAT)
-    c.close()
-    for nm, fmt in (("newer", BUNDLE_FORMAT + 1), ("none", None)):
+    assert m0["format"] == 1 < BUNDLE_FORMAT
+    for nm, fmt, ok in (("base", 1, 1), ("newest", BUNDLE_FORMAT, BUNDLE_FORMAT), ("newer", BUNDLE_FORMAT + 1, None),
+                        ("zero", 0, None), ("none", None, 1)):  # fmt: skip
         d = tmp_path / nm
-        shutil.copytree(base, d)
-        m = dict(m0)
-        if fmt is None:
-            del m["format"]
-        else:
-            m["format"] = fmt
-        (d / "manifest.json").write_text(json.dumps(m), encoding="utf-8")
-        if fmt is None:
-            native_rt.NativeChain(d).close()
-        else:
+        if nm != "base":
+            shutil.copytree(base, d)
+            m = dict(m0)
+            if fmt is None:
+                del m["format"]
+            else:
+                m["format"] = fmt
+            (d / "manifest.json").write_text(json.dumps(m), encoding="utf-8")
+        if ok is None:
             with pytest.raises(RuntimeError, match="バンドルの版"):
                 native_rt.NativeChain(d)
+        else:
+            c = native_rt.NativeChain(d)
+            assert (c.info()["abi"], c.info()["bundle_format"]) == (native_rt.ABI_VERSION, ok)
+            c.close()
 
 
 def test_native_chain_worker(tmp_path, monkeypatch):
@@ -1316,6 +1420,180 @@ def test_ref3_480i_frame_phase(tmp_path):
     y1, _ = native_rt.ref1_run(tmp_path / "f1", frames, n)
     y2, _ = native_rt.ref1_run(tmp_path / "f2", frames // 2, 2 * n)
     assert np.abs(y1 - y2.reshape(frames, n)).max() < 1e-5
+
+
+# ---- 広い DAC (768 ドット・各色 8 ビット。任意の映像向け、PLAN §13) ----
+
+
+@pytest.fixture(scope="module")
+def wide_ref1():
+    """広い DAC の Ref-1 (240p)、帯の絵 (1 ドットごとに変わる 8 ビットの雑音の帯を含む)、表の参照の 1 フレーム (out/cache)。"""
+    from compositesim.circuit.ref1_sim import Ref1Model, oscillator_grid, wide_digital
+    from compositesim.timing import ntsc_240p
+
+    tm = ntsc_240p()
+    T, _ = oscillator_grid()
+    model = Ref1Model(tm, T, digital=wide_digital())
+    codes = _ref3_picture(model)
+    n = tm.samples_per_line * tm.lines_per_frame
+    start = 40 * tm.samples_per_line
+    path = CACHE / f"cmp_wide_ref1_{start}_{n}.npy"
+    if path.exists():
+        y_ref = np.load(path)
+    else:
+        y_ref = model.simulate(start, n, codes, method="table").y
+        CACHE.mkdir(parents=True, exist_ok=True)
+        np.save(path, y_ref)
+    return model, codes, n, start, y_ref
+
+
+@pytest.mark.parametrize("reduce", [None, 1e-7], ids=["A", "C"])
+def test_wide_ref1_matches_table(wide_ref1, tmp_path, reduce):
+    """広い DAC の Ref-1 (モード A・C) を表の参照と比べる。ドットは 2 サンプルなので画素の種類は 1 つ、画素の語は 24 ビット
+    (gemm_y の行のタイルを半分にしてワークグループのメモリに収める)、最初の画素は u32 (PIX_CODE32)。"""
+    from compositesim.runtime.export import export_ref1
+    from compositesim.runtime.ref1_gpu import LATENCY, Ref1Gpu
+
+    model, codes, n, start, y_ref = wide_ref1
+    assert codes.shape[1] == 768 and codes.max() > 200
+    d = export_ref1(Ref1Gpu(model, n, codes, start=start, passes=2, device="cpu"), tmp_path, reduce=reduce)
+    assert d["dims"]["a"]["types"] == 1 and d["dac_bits"] == 8
+    assert json.loads((tmp_path / "manifest.json").read_text(encoding="utf-8"))["format"] == 2  # u32 の画素 (版 1 は u16 で読む)
+    if reduce:
+        assert d["dims"]["mod"]["bound"] <= reduce and d["dims"]["a"]["d"] < 0.6 * d["dims"]["a"]["d_full"]
+    y, info = native_rt.ref1_run(tmp_path, 1, n, checked=True)
+    assert info["oor"] == [[0, 0]]
+    k = np.arange(start, start + n - LATENCY)
+    err = np.abs(y[0][k - start + LATENCY] - y_ref[k - start])[2000:]
+    assert err.max() / np.ptp(y_ref) < 2e-6  # 実測 4.7e-7 (A)、4.5e-7 (C)
+
+
+@pytest.fixture(scope="module")
+def wide_light(wide_ref1):
+    """広い DAC の Ref-1 のモード L (遅いモードは実 1 個 + 複素の組なので ds = 11。係数は out/cache)。"""
+    from compositesim.circuit.ref1_light import build_light
+
+    return build_light(wide_ref1[0], ds=11)
+
+
+def test_wide_light_native_matches_float64(wide_light, tmp_path):
+    """広い DAC のモード L の本番 (WGSL) を同じ式の float64 (`simulate_light`) と比べる (8 ビットの乱数の画素、最初の画素は
+    u32、RGBA8 はそのまま DAC のコード。実測 4.1e-7 V)。"""
+    from compositesim.circuit.ref1_light import simulate_light
+    from compositesim.runtime.export import export_ref1_light
+
+    lm = wide_light
+    assert (lm.dac_bits, lm.dot, lm.width) == (8, 2, 768)
+    rng = np.random.default_rng(2)
+    H, W = lm.height, lm.width
+    frames = [rng.integers(0, 256, (H, W, 3)), np.full((H, W, 3), 255), rng.integers(0, 256, (H, W, 3))]
+    export_ref1_light(lm, tmp_path, codes=frames[0])
+    pix = np.stack([np.concatenate([f, np.full((H, W, 1), 255)], axis=-1) for f in frames]).astype(np.uint8)
+    y, _ = native_rt.ref1_run(tmp_path, len(frames), lm.n, checked=True, pixels=pix)
+    yr, _ = simulate_light(lm, frames)
+    assert np.abs(y - yr).max() < 2e-6
+
+
+def test_wide_light_chain_close_to_full(wide_ref1, wide_light, tmp_path):
+    """広い DAC のモード L の鎖 (受像機の表示まで) をモード A の鎖と比べる (4 ビットの `test_light_chain_close_to_full` と同じ形。
+    実測: 帯の絵 (8 ビットの雑音の帯を含む) は PSNR 49.7 dB・最大 4/255、灰色は最大 1/255)。"""
+    from compositesim.runtime.export import export_chain
+
+    model, codes = wide_ref1[:2]
+    lm = wide_light
+    n, _, fs, rcfg, _ = _ref1_chain(model, codes, tmp_path / "full")
+    export_chain(tmp_path / "light", fs, n, receiver=rcfg, ref1=lm, ref1_codes=codes)
+    res = {}
+    for nm, c in (("bars", codes), ("gray", np.full_like(codes, lm.ref))):
+        rgba = np.concatenate([c, np.full(c.shape[:2] + (1,), 255)], axis=-1).astype(np.uint8)
+        out = {}
+        for mode in ("full", "light"):
+            nc = native_rt.NativeChain(tmp_path / mode)
+            nc.set_pixels(rgba)
+            for _ in range(40):
+                nc.step()
+            assert nc.info()["late"] == 0
+            out[mode] = nc.rgba(0, 2)[..., :3].astype(np.float64)
+            nc.close()
+        h, w = out["full"].shape[:2]
+        d = (out["light"] - out["full"])[h // 20 : h - h // 20, w // 20 : w - w // 20]
+        res[nm] = (10 * np.log10(255.0**2 / max(float(np.mean(d**2)), 1e-30)), np.abs(d).max())
+    assert res["gray"][1] <= 2, res
+    assert res["bars"][0] > 46 and res["bars"][1] <= 8, res
+
+
+@pytest.fixture(scope="module")
+def wide_ref3():
+    """広い DAC の Ref-3 (240p)、帯の絵、本番の形に分けたもの。"""
+    from compositesim.circuit.ref1_sim import oscillator_grid, wide_digital
+    from compositesim.circuit.ref3_sim import Ref3Model
+    from compositesim.runtime.ref1_gpu import LATENCY
+    from compositesim.runtime.ref3_rt import Ref3Split
+    from compositesim.timing import ntsc_240p
+
+    T, _ = oscillator_grid()
+    model = Ref3Model(ntsc_240p(), T, digital=wide_digital())
+    codes = _ref3_picture(model)
+    vt = model.gen.video_timing(1.0 / (8 * T))
+    return model, codes, Ref3Split(model, vt.samples_per_frame, codes, start=vt.frame_offset(0) + LATENCY)
+
+
+def test_wide_ref3_split_matches_model(wide_ref3):
+    """広い DAC の Ref-3 を本番の形に分けたもの (クランプの R は 24 ビットのタップ) を float64 で逐次に解くと Ref3Model と一致する。"""
+    model, codes, sp = wide_ref3
+    tm = model.gen.timing
+    n = (tm.active_lines[0] + 8) * tm.samples_per_line
+    y, det = sp.simulate(codes, n, detail=True)
+    r = model.simulate(sp.start, n, codes, method="table")
+    assert np.abs(det["vx"].T - r.vx).max() < 1e-15
+    assert np.abs(y - r.y).max() < 1e-9
+
+
+@pytest.mark.parametrize("reduce", [None, 1e-7], ids=["A", "C"])
+def test_wide_ref3_native_matches_model(wide_ref3, tmp_path, reduce):
+    """広い DAC の Ref-3 (モード A・C) の最初の 2 フレームが Ref3Model (float64、表) と一致する (基準は Ref-3 の試験と同じ)。"""
+    from compositesim.runtime.export import export_ref3
+    from compositesim.runtime.ref1_gpu import LATENCY
+    from compositesim.scenario import ref3_run
+
+    model, codes, sp = wide_ref3
+    export_ref3(sp, tmp_path, reduce=reduce)
+    yr = ref3_run(model, codes, 2, start=sp.start).reshape(-1)
+    y, info = native_rt.ref1_run(tmp_path, 2, sp.n, checked=True)
+    assert info["oor"] == [[0, 0], [0, 0]]
+    e = np.abs(y.reshape(-1)[LATENCY:] - yr[:-LATENCY])
+    if reduce:
+        assert e.max() < 4 * reduce + 2e-6
+    else:
+        assert e.max() / np.ptp(yr) < 2e-6
+
+
+@pytest.mark.parametrize("src", ["ref1", "ref3"])
+def test_wide_480i_frame_phase(tmp_path, src):
+    """広い DAC の 480i (768 × 480 の画素): 1 フレームずつ回すと 2 フレームずつ回すのと同じ出力 (`FramePhase`、float32 の範囲)。"""
+    from compositesim.circuit.ref1_sim import Ref1Model, oscillator_grid, wide_digital
+    from compositesim.circuit.ref3_sim import Ref3Model
+    from compositesim.runtime.export import export_ref1, export_ref3
+    from compositesim.runtime.ref1_gpu import LATENCY, Ref1Gpu
+    from compositesim.runtime.ref3_rt import Ref3Split
+    from compositesim.timing import ntsc_480i
+
+    T, _ = oscillator_grid()
+    model = (Ref1Model if src == "ref1" else Ref3Model)(ntsc_480i(), T, digital=wide_digital())
+    codes = _ref3_picture(model)
+    assert codes.shape[:2] == (480, 768)
+    vt = model.gen.video_timing(1.0 / (8 * T))
+    n = vt.samples_per_frame
+    start = vt.frame_offset(0) + LATENCY
+    for m in (1, 2):
+        if src == "ref1":
+            export_ref1(Ref1Gpu(model, m * n, codes, start=start, passes=2, device="cpu"), tmp_path / f"f{m}", reduce=1e-7)
+        else:
+            export_ref3(Ref3Split(model, m * n, codes, start=start), tmp_path / f"f{m}", reduce=1e-7)
+    frames = 4
+    y1, _ = native_rt.ref1_run(tmp_path / "f1", frames, n)
+    y2, _ = native_rt.ref1_run(tmp_path / "f2", frames // 2, 2 * n)
+    assert np.abs(np.asarray(y1) - np.asarray(y2).reshape(frames, n)).max() < 1e-5
 
 
 FC85_LINES = 14  # 生成側の比較のライン数 (処理の先頭 (ライン 1 の中ほど) から: 垂直同期、同期・バースト・クランプ、雑音の帯)

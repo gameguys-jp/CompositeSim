@@ -128,6 +128,12 @@ def load() -> ctypes.CDLL:
     lib.csrt_chain_read_yuv.restype = c_int
     lib.csrt_chain_info.argtypes = [ctypes.c_void_p, ctypes.c_char_p, c_size]
     lib.csrt_chain_info.restype = None
+    lib.csrt_chain_set_param.argtypes = [ctypes.c_void_p, c_char_p, ctypes.c_double, ctypes.c_char_p, c_size]
+    lib.csrt_chain_set_param.restype = c_int
+    lib.csrt_chain_get_param.argtypes = [ctypes.c_void_p, c_char_p, ctypes.POINTER(ctypes.c_double)]
+    lib.csrt_chain_get_param.restype = c_int
+    lib.csrt_chain_param_info.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_char_p, c_size, ctypes.c_void_p]
+    lib.csrt_chain_param_info.restype = c_int
     _lib = lib
     return lib
 
@@ -283,7 +289,7 @@ class NativeChain:
         buf = (ctypes.c_uint8 * (self.H2 * self.W * 4)).from_address(p.value)
         return np.frombuffer(buf, dtype=np.uint8).reshape(self.H2, self.W, 4)
 
-    PIX_RGBA8, PIX_CODE16, PIX_INDEX8 = 0, 1, 2
+    PIX_RGBA8, PIX_CODE16, PIX_INDEX8, PIX_CODE32 = 0, 1, 2, 3
 
     def pixel_size(self) -> tuple[int, int, int] | None:
         """映像チップの出力 (横の画素数、行数、DAC のビット数)。Ref-1 の回路がなければ None。"""
@@ -293,7 +299,8 @@ class NativeChain:
         return int(out[0]), int(out[1]), int(out[2])
 
     def set_pixels(self, pix: np.ndarray, fmt: int | None = None) -> None:
-        """次に送るフレームの画素。(H, W, 4) uint8 / (H, W) uint32 は RGBA8、(H, W) uint16 は DAC のコード、(H, W) uint8 はパレット番号。"""
+        """次に送るフレームの画素。(H, W, 4) uint8 / (H, W) uint32 は RGBA8、(H, W) uint16 は DAC のコード、(H, W) uint8 はパレット番号。
+        広い DAC の DAC のコード (u32) は fmt=PIX_CODE32 を渡す。"""
         a = np.asarray(pix)
         if fmt is None:
             if a.dtype == np.uint8 and a.ndim == 3 and a.shape[2] == 4:
@@ -332,3 +339,22 @@ class NativeChain:
         buf = self._err
         self.lib.csrt_chain_info(self.h, buf, ERR_LEN)
         return json.loads(buf.value.decode("utf-8", errors="replace"))
+
+    def set_param(self, name: str, value: float) -> None:
+        """実行中に変えるパラメータ ("rx.hue_deg" など。PLAN §13)。次の submit・step から効く。"""
+        self._check(self.lib.csrt_chain_set_param(self.h, name.encode(), float(value), self._err, ERR_LEN))
+
+    def get_param(self, name: str) -> float | None:
+        """パラメータの今の値 (名前がないか、このバンドルで使えなければ None)。"""
+        v = ctypes.c_double()
+        return v.value if self.lib.csrt_chain_get_param(self.h, name.encode(), ctypes.byref(v)) == 0 else None
+
+    def params(self) -> dict[str, tuple[float, float, float]]:
+        """使えるパラメータ: 名前 → (下限, 上限, 今の値)。"""
+        out, i = {}, 0
+        name = ctypes.create_string_buffer(64)
+        v = np.zeros(3)
+        while self.lib.csrt_chain_param_info(self.h, i, name, 64, v.ctypes.data) == 0:
+            out[name.value.decode()] = tuple(float(x) for x in v)
+            i += 1
+        return out

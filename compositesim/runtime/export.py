@@ -17,7 +17,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import numpy as np
 import scipy.linalg
@@ -28,14 +28,24 @@ from .lti import TapSystem, reduce_balanced
 _DT = {"f32": np.float32, "f64": np.float64, "i32": np.int32, "u32": np.uint32}
 
 # バンドルの版 (manifest.json の format。`native/runtime/src/bundle.rs` の FORMAT と同じ値)。書き出しかランタイムを変えて、
-# 前の版のランタイムとバンドルの組が読めなくなる (読み違える) ときに上げる。ランタイムは同じ版のバンドルだけを読む。
-BUNDLE_FORMAT = 1
+# 前の版のランタイムとバンドルの組が読めなくなる (読み違える) ときに上げる。バンドルに書く版は、使った項目が要る版
+# (`BundleWriter.need`。ほかは 1) で、ランタイムは自分の版以下を読む。
+# 版 2: 広い DAC の画素 (`ref1.pix_fmt` = 3) と調整できる伝送路 (`ch.rt`)。
+BUNDLE_FORMAT = 2
 
 
 class BundleWriter:
     def __init__(self) -> None:
         self.arrays: dict[str, tuple[str, np.ndarray]] = {}
         self.scalars: dict[str, float] = {}
+        #: manifest.json に書く版 (`need` で上げる)
+        self.format = 1
+
+    def need(self, v: int) -> None:
+        """このバンドルを正しく読むのに版 v 以上のランタイムが要る項目を書いた。"""
+        if v > BUNDLE_FORMAT:
+            raise ValueError(f"バンドルの版 {v} は書き出しの版 {BUNDLE_FORMAT} より新しい")
+        self.format = max(self.format, v)
 
     def array(self, name: str, a, dtype: str = "f32") -> None:
         if name in self.arrays:
@@ -61,7 +71,7 @@ class BundleWriter:
                 f.write(b"\0" * pad)
                 off += len(b) + pad
         (path / "manifest.json").write_text(
-            json.dumps({"format": BUNDLE_FORMAT, "arrays": meta, "scalars": self.scalars}, indent=1),
+            json.dumps({"format": self.format, "arrays": meta, "scalars": self.scalars}, indent=1),
             encoding="utf-8",
         )
         return path
@@ -566,7 +576,7 @@ def _fac_bound(g, K: int = 2048) -> np.ndarray:
     """変調器の記憶の項の差 s'[k − 1 − jj] − s'[k − 1] (jj = 1..J−1) の上限 [V] (U と V の大きい方)。
 
     s' は線形ブロック a の出力 (s_u、s_v) に前置の補正 s − Δ²s/12 をかけたもの。ビット列の全体で厳密に押さえる:
-    画素のビットは 1 画素 (2·dot_div サンプル) の間一定、sync・bgate はカウント (2 サンプル) の間一定、電源 cc は一定。
+    画素のビットは 1 画素 (dot_div カウント = 2·dot_div サンプル) の間一定、sync・bgate はカウント (2 サンプル) の間一定、電源 cc は一定。
     Ref-3 のワンショット (bf、bfr、bff) は 1 サンプルごとに変わりうるとする。区切りの位置は全通りで最大をとる
     (信号ごとに別々にとるので、さらに大きめ)。Ref-3 はクランプの V_x の分 (`Ref3Split.fac_extra`) を足す。
     """
@@ -580,7 +590,7 @@ def _fac_bound(g, K: int = 2048) -> np.ndarray:
     tail = _tail_l1(sub, K)
     names = g.sig_names
     spc = g.model.gen.timing.samples_per_cycle // 4  # 主クロック (4fsc) の 1 カウントのサンプル数
-    run = {nm: 0 if nm == "cc" else (spc if nm in ("sync", "bgate") else 1 if nm in ("bf", "bfr", "bff") else 2 * spc * int(g.digital.cfg.dot_div))
+    run = {nm: 0 if nm == "cc" else (spc if nm in ("sync", "bgate") else 1 if nm in ("bf", "bfr", "bff") else spc * int(g.digital.cfg.dot_div))
            for nm in names}  # fmt: skip
     nsig = len(names)
     G = np.zeros((K + 4, 2, nsig))  # 前置の補正 (1 サンプルの非因果) のため前後に余白
@@ -899,19 +909,18 @@ def export_ref1(g, path: str | Path | None, seg: int | None = None, bw: BundleWr
     # ---- デジタル部と履歴 ----
     bw.array(k("tbits"), g.tbits.numpy().astype(np.int64), "u32")
     bw.array(k("pix"), g.pix.numpy(), "i32")
-    # 画素: 映像チップの出力 (DAC のコード r | g << B | b << 2B) を u16 で 2 画素 / 語。実行時に `csrt_chain_set_pixels` で差し替える
+    # 画素: 映像チップの出力 (DAC のコード r | g << B | b << 2B) を u16 で 2 画素 / 語 (3B > 16 の広い DAC は u32 で 1 画素 / 語、
+    # `pix_fmt` = 3 = PIX_CODE32)。実行時に `csrt_chain_set_pixels` で差し替える
     dg = g.digital
     B = int(dg.cfg.dac_bits)
     pnames = [f"{c}{i}" for c in "rgb" for i in range(B)]
     shift = g.sig_names.index(pnames[0])
-    if g.sig_names[shift : shift + 3 * B] != pnames or 3 * B > 16:
-        raise ValueError("画素のビットが論理信号の並びで連続していないか、u16 に収まりません")
+    if g.sig_names[shift : shift + 3 * B] != pnames or B > 10:
+        raise ValueError("画素のビットが論理信号の並びで連続していないか、DAC が 10 ビットを超えます")
     codes = dg.codes.cpu().numpy().astype(np.int64)
-    packed = (codes[..., 0] | (codes[..., 1] << B) | (codes[..., 2] << 2 * B)).reshape(-1)
+    packed = _write_pix_codes(bw, codes, B)
     if not np.array_equal(packed << shift, g.cbits.cpu().numpy().astype(np.int64)):
         raise ValueError("画素のコードと論理出力のビットが合いません")
-    p16 = np.append(packed, [0] * (len(packed) % 2)).astype(np.uint16)
-    bw.array(k("pix_raw"), p16.view(np.uint32).astype(np.int64), "u32")
     bw.array(k("bits_hist"), np.full(HB, iv["b0"], dtype=np.int64), "u32")
     bw.array(k("ya_hist"), np.tile(yA0, (HY, 1)))
     sc = {"n": n, "HB": HB, "HY": HY, "warm": warm, "seg": seg, "passes": g.passes, "latency": LATENCY, "P": P, "NS": NS, "J": J, "NT": NT, "NV": dims["mod"]["nv"], "R": R, "F": nF, "NN": NN,
@@ -926,6 +935,25 @@ def export_ref1(g, path: str | Path | None, seg: int | None = None, bw: BundleWr
         sc,
         dims={nm: {a: b for a, b in d.items() if not isinstance(b, np.ndarray)} for nm, d in dims.items()},
     )
+
+
+def _write_pix_codes(bw: BundleWriter, codes: np.ndarray, B: int) -> np.ndarray:
+    """最初の画素 (DAC のコード (H, W, 3)) を `ref1.pix_raw` に書く。返り値は詰めた語 r | g << B | b << 2B (画素ごと)。
+
+    3B ≤ 16 は u16 で 2 画素 / 語。広い DAC (3B > 16) は u32 で 1 画素 / 語、`ref1.pix_fmt` = 3 (PIX_CODE32)。
+    """
+    codes = np.asarray(codes, dtype=np.int64)
+    if codes.min() < 0 or codes.max() >= 1 << B:
+        raise ValueError(f"画素のコードが {B} ビットに収まりません")
+    packed = (codes[..., 0] | (codes[..., 1] << B) | (codes[..., 2] << 2 * B)).reshape(-1)
+    if 3 * B > 16:
+        bw.array("ref1.pix_raw", packed, "u32")
+        bw.scalar("ref1.pix_fmt", 3)
+        bw.need(2)  # 版 1 のランタイムは u16 で読む
+    else:
+        p16 = np.append(packed, [0] * (len(packed) % 2)).astype(np.uint16)
+        bw.array("ref1.pix_raw", p16.view(np.uint32).astype(np.int64), "u32")
+    return packed
 
 
 def export_ref3(sp, path: str | Path | None, seg: int | None = None, bw: BundleWriter | None = None,
@@ -1028,9 +1056,7 @@ def export_ref1_light(lm, path: str | Path | None, codes: np.ndarray | None = No
     codes = lm.ref_codes() if codes is None else np.asarray(codes, dtype=np.int64)
     if codes.shape != lay.raster + (3,):
         raise ValueError("画素のコードの大きさが違います")
-    packed = (codes[..., 0] | (codes[..., 1] << B) | (codes[..., 2] << 2 * B)).reshape(-1)
-    p16 = np.append(packed, [0] * (len(packed) % 2)).astype(np.uint16)
-    bw.array(k("pix_raw"), p16.view(np.uint32).astype(np.int64), "u32")
+    _write_pix_codes(bw, codes, B)
     sc = {"light": 2, "n": n, "LF": lf, "LE": le, "DS": ds, "A0": lm.s0 - lm.k0, "SPL": lm.spl, "DOT": lm.dot, "A8": (lm.a0 + lm.k0) % 8,
           "pw": lay.raster[1], "ph": lay.raster[0], "dac_bits": B}  # fmt: skip
     if not lay.simple:
@@ -1268,18 +1294,36 @@ def export_receiver(path: str | Path | None, fs: float, config, n: int, lag: int
     }  # fmt: skip
     for nm, v in sc.items():
         bw.scalar(k(nm), v)
+    # 設定 (実行中に変えるパラメータの初期値と、遅いパスの定数を作り直す式の元。`params.rs` の `RxCfg`、PLAN §13)
+    from ..receiver.receiver import F_H_NOMINAL
+
+    cv = {"fs": rx.fs, "f_h": cfg.f_h, "f_h_nom": F_H_NOMINAL, "f_sc": cfg.f_sc, "afc_range": cfg.afc_range, "apc_kdc": cfg.apc_kdc,
+          "h_phase0": cfg.h_phase0,
+          "hue_deg": cfg.hue_deg, "saturation": cfg.saturation, "contrast": cfg.contrast, "brightness": cfg.brightness,
+          "h_hold": cfg.h_hold, "v_free": cfg.v_free, "xtal_ppm": cfg.xtal_ppm, "afc_fn": cfg.afc_fn, "afc_zeta": cfg.afc_zeta,
+          "apc_fn": cfg.apc_fn, "apc_zeta": cfg.apc_zeta, "acc": cfg.acc, "killer": cfg.killer, "clamp": cfg.clamp}  # fmt: skip
+    for nm, v in cv.items():
+        bw.scalar(k(f"cfg.{nm}"), float(v))
     if own:
         bw.save(path)
     return dict(sc, dims={nm: {a: b for a, b in d.items() if not isinstance(b, np.ndarray)} for nm, d in dims.items()})
 
 
-def export_channel(path: str | Path | None, fs: float, config, n: int, digital=None, L: int = 35, bw: BundleWriter | None = None) -> dict:
+#: 調整できる伝送路 (`export_channel(adjustable=True)`) の FIR の履歴 (最大の遅れ)。ケーブルの長さの上限は、反射 max_echoes 個が
+#: すべて入る (H − 33) / (2 max_echoes − 1) / fs · 速度係数 · c (`params.rs` の `Cable::max_length`。既定の 64 個、8fsc で 110 m ほど)
+CHANNEL_RT_H = 2048
+
+
+def export_channel(path: str | Path | None, fs: float, config, n: int, digital=None, L: int = 35, bw: BundleWriter | None = None,
+                   adjustable: bool = False) -> dict:  # fmt: skip
     """伝送路 (`ChannelGpu` と同じ式) を本番のランタイムのバンドルに書く。
 
     FIR (ケーブルの反射、なければ利得 1 タップ) は 0 でないタップ (遅れ, 係数) だけを書く。クロストークの電源の回路は
     ドットクロックのビットを入力にする線形ブロック chx (値は 5 V 倍)。ハムの位相は周期の単位 (1 サンプルあたり hum_f)。
+    adjustable: 実行中に雑音・ハム・クロストーク・ケーブルを変えられる形 (`ch.rt`、PLAN §13)。FIR はランタイムがケーブルの
+    項目から同じ式で作り (履歴 `CHANNEL_RT_H`、ケーブルがなくても FIR の遅れ 16 サンプル)、chx はいつも書く。
     """
-    from ..channel import Channel
+    from ..channel import FIR_HALF, Channel
     from .lti import zoh_edge_system
 
     ch = Channel(fs, config, digital)
@@ -1303,11 +1347,20 @@ def export_channel(path: str | Path | None, fs: float, config, n: int, digital=N
         "n_harm": len(harm), "noise_rms": cfg.noise_rms, "seed": cfg.seed, "crosstalk": cfg.crosstalk, "cpl": cfg.counts_per_line,
         "pic_start": dg.pic_start, "dot_div": dg.dot_div, "dot_off": off,
     }  # fmt: skip
+    if adjustable:
+        if sc["H"] > CHANNEL_RT_H:
+            raise ValueError(f"ケーブルの FIR が調整できる形の履歴 ({CHANNEL_RT_H}) より長い")
+        sc.update({"rt": 1, "H": CHANNEL_RT_H, "latency": FIR_HALF, "fs": float(fs), "z0": cfg.z0, "vf": cfg.velocity_factor,
+                   "max_echoes": cfg.max_echoes, "length": cfg.length, "r_source": cfg.r_source, "r_load": cfg.r_load,
+                   "hum_freq": cfg.hum_freq})  # fmt: skip
+        bw.need(2)  # 版 1 のランタイムは書いた FIR を遅れ 16 と読み違える
     if not 0 <= cfg.seed < 2**31:
         raise ValueError("seed は 0 以上 2^31 未満 (Triton の Philox と同じ鍵にする)")
     dims = {}
-    if cfg.crosstalk:
-        sys = zoh_edge_system(ch.pdn, d - off, [True], [0])
+    if cfg.crosstalk or adjustable:
+        # 電源の回路はクロストークの値によらない (調整できる形は 0 でも書く)
+        pdn = ch.pdn if cfg.crosstalk else Channel(fs, replace(cfg, crosstalk=1.0), digital).pdn
+        sys = zoh_edge_system(pdn, d - off, [True], [0])
         Hx = max(lag for _, lag in sys.taps)
         dims["chx"] = linear_block(bw, "chx", sys, n, L, np.zeros(sys.d), np.zeros(Hx, dtype=np.uint32), bits=True, scale=5.0)
     for nm, v in sc.items():
@@ -1319,13 +1372,14 @@ def export_channel(path: str | Path | None, fs: float, config, n: int, digital=N
 
 def export_chain(path: str | Path, fs: float, n: int, channel=None, receiver=None, ref1=None, lag: int = 4 * 910,
                  reduce: float | None = None, ref1_chunks: dict[str, int] | None = None, ref1_codes: np.ndarray | None = None,
-                 **kw) -> dict:  # fmt: skip
+                 adjustable: bool = False, **kw) -> dict:  # fmt: skip
     """信号源 → 伝送路 → 受像機を 1 つのバンドルに書く。
 
     ref1 (生成側): `Ref1Gpu` (device="cpu") なら Ref-1 の回路、`LightModel` なら軽い版 (モード L、最初の画素は ref1_codes)、
     `Ref2Split` なら Ref-2 (最初の画素は ref1_codes のパレットの番号)、`Ref3Split` なら Ref-3、`Light3Model` なら
     Ref-3 の軽い版、None ならホストから渡す。
     reduce: Ref-1 の線形ブロックを縮める (モード C、`export_ref1`)。
+    adjustable: 伝送路を実行中に変えられる形で書く (`export_channel`)。受像機のパラメータはいつも変えられる。
     """
     from ..circuit.ref1_light import LightModel
     from ..circuit.ref3_light import Light3Model
@@ -1351,7 +1405,7 @@ def export_chain(path: str | Path, fs: float, n: int, channel=None, receiver=Non
             out["ref1"] = export_ref3(ref1, None, bw=bw, chunks=ref1_chunks, reduce=reduce)
         else:
             out["ref1"] = export_ref1(ref1, None, bw=bw, reduce=reduce, chunks=ref1_chunks)
-    out["ch"] = export_channel(None, fs, channel, n, bw=bw)
+    out["ch"] = export_channel(None, fs, channel, n, bw=bw, adjustable=adjustable)
     out["rx"] = export_receiver(None, fs, receiver, n, lag=lag, bw=bw, **kw)
     bw.scalar("chain.ref1", float(ref1 is not None))
     bw.save(path)

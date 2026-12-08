@@ -489,6 +489,20 @@ def cmd_receive(args: argparse.Namespace) -> None:
     print(f"出力: {outdir.resolve()}")
 
 
+def _display_window(args: argparse.Namespace, model, fsc: float) -> tuple[float, float]:
+    """受像機の表示の横の窓 (同期前縁からの開始 [s]、幅 [s])。既定は生成側のデジタル部の映像期間 (標準の信号で合わせた
+    受像機と同じ)。--align-picture なら生成回路の輝度の遅れ (同期に対する群遅延、`path_delays`) だけ右にずらす。"""
+    from .circuit.ref1_sim import path_delays
+
+    ps, pw = model.gen.picture_window(fsc)
+    if not args.align_picture:
+        return ps, pw
+    pd = path_delays(model.ref)
+    d = pd["luma"] - pd["sync"]
+    print(f"表示の窓: 生成回路の輝度の遅れ {d * 1e9:.0f} ns だけ右にずらす")
+    return ps + d, pw
+
+
 def cmd_runtime(args: argparse.Namespace) -> None:
     """実時間ランタイム (GPU + Rust の遅いパス) で信号源 → 伝送路 → 受像機を回し、1 フレームあたりの時間を測る。"""
     import torch
@@ -506,24 +520,25 @@ def cmd_runtime(args: argparse.Namespace) -> None:
     rx_kw.setdefault("yc", args.yc)
     t0 = time.perf_counter()
     if args.source == "ref1":
-        from .circuit.ref1_sim import Ref1Model, oscillator_grid
+        from .circuit.ref1_sim import Ref1Model, oscillator_grid, wide_digital
         from .runtime.ref1_gpu import LATENCY, Ref1Gpu
 
         T = oscillator_grid(log=print)[0] if args.grid == "osc" else 1.0 / timing.fs
-        model = Ref1Model(timing, T, log=print)
+        model = Ref1Model(timing, T, log=print, digital=wide_digital() if args.wide else None)
         fsc = 1.0 / (8 * T)
         vt = model.gen.video_timing(fsc)
         img = _make_input(args, timing.height, model.gen.picture_window(fsc)[1])
         codes = model.gen.quantize(img)
         n = vt.samples_per_frame
         fs = 1.0 / T
-        cfg = ReceiverConfig.for_timing(vt, width=args.out_width, picture=model.gen.picture_window(fsc), **rx_kw)
+        cfg = ReceiverConfig.for_timing(vt, width=args.out_width, picture=_display_window(args, model, fsc), **rx_kw)
         if args.light is not None:
             if not args.native:
                 raise SystemExit("--light は本番のランタイム (--native) だけ")
             from .circuit.ref1_light import build_light
 
-            lm = build_light(model, ds=args.light or 10, log=print)
+            # 遅いモード: 4 ビットの DAC は実 2 個 + 複素の組 (偶数、既定 10)、広い DAC は実 1 個 + 複素の組 (奇数、既定 11)
+            lm = build_light(model, ds=args.light or (11 if args.wide else 10), log=print)
             print(f"信号源: Ref-1 の軽い版 (モード L: 遅いモード {lm.ds} 個、FIR {lm.lf} サンプル、切った誤差の上限 {lm.bound:.1e} V)")
             _runtime_native(args, lm, fs, n, ChannelConfig(**ch_kw), cfg, timing.lines_per_frame % 2 == 1, t0, codes=codes)
             return
@@ -539,20 +554,20 @@ def cmd_runtime(args: argparse.Namespace) -> None:
     elif args.source == "ref3":
         if not args.native:
             raise SystemExit("Ref-3 は本番のランタイム (--native) だけ")
-        from .circuit.ref1_sim import oscillator_grid
+        from .circuit.ref1_sim import oscillator_grid, wide_digital
         from .circuit.ref3_sim import Ref3Model
         from .runtime.ref1_gpu import LATENCY
         from .runtime.ref3_rt import Ref3Split
 
         T = oscillator_grid(log=print)[0] if args.grid == "osc" else 1.0 / timing.fs
-        model = Ref3Model(timing, T, log=print)
+        model = Ref3Model(timing, T, log=print, digital=wide_digital() if args.wide else None)
         fsc = 1.0 / (8 * T)
         vt = model.gen.video_timing(fsc)
         pic = model.gen.picture_window(fsc)
         codes = model.gen.quantize(_make_input(args, timing.height, pic[1]))
         n = vt.samples_per_frame
         fs = 1.0 / T
-        cfg = ReceiverConfig.for_timing(vt, width=args.out_width, picture=pic, **rx_kw)
+        cfg = ReceiverConfig.for_timing(vt, width=args.out_width, picture=_display_window(args, model, fsc), **rx_kw)
         if args.light is not None:
             from .circuit.ref3_light import build_light3
 
@@ -680,7 +695,7 @@ def _runtime_native(args, source, fs: float, n: int, channel, cfg, interlaced: b
     host = isinstance(source, np.ndarray)
     light_rx = args.light_rx if args.light_rx is not None else args.light is not None
     d = export_chain(bundle, fs, n, channel=channel, receiver=cfg, ref1=None if host else source, reduce=args.reduce, ref1_codes=codes,
-                     light_rx=light_rx)  # fmt: skip
+                     light_rx=light_rx, adjustable=args.adjustable)  # fmt: skip
     shape = (d["rx"]["H2"], d["rx"]["W"])
     if light_rx:
         print("受像機: 軽い版 (段 2 を 4fsc、receiver/light.py)")
@@ -705,8 +720,13 @@ def _runtime_native(args, source, fs: float, n: int, channel, cfg, interlaced: b
     # 作業のスレッドが回す。出力の配列は使い回す)
     nc = native_rt.NativeChain(bundle, backend=args.backend)
     nc.set_depth(args.depth)
+    for kv in args.set or []:  # 実行中のパラメータ (上のカーネルごとの時間はバンドルの値のまま)
+        nm, v = kv.split("=", 1)
+        nc.set_param(nm.strip(), float(v))
+    if args.set:
+        print("パラメータ: " + "、".join(f"{nm} {v[2]:g} [{v[0]:g}, {v[1]:g}]" for nm, v in nc.params().items()))
     rows = (0, 1) if interlaced else (0, 2)  # 240p はフィールドの行だけ読む
-    pix = None
+    pix, fmt = None, None
     if isinstance(source, Ref2Split):
         base = np.asarray(codes, dtype=np.uint8)
         pix = [_anim_box(base, i, 60) if args.anim else base for i in range(args.frames)]  # 60: 輝度 3 の灰色 (白)
@@ -714,7 +734,10 @@ def _runtime_native(args, source, fs: float, n: int, channel, cfg, interlaced: b
         bits = nc.pixel_size()[2]
         codes0 = codes if codes is not None else source.digital.codes.cpu().numpy()
         frames = [_anim_box(codes0, i, (1 << bits) - 1) if args.anim else codes0 for i in range(args.frames)]
-        pix = [(c[..., 0] | (c[..., 1] << bits) | (c[..., 2] << 2 * bits)).astype(np.uint16) for c in frames]
+        # DAC のコード: 3 色で 16 ビットまでなら u16 (CODE16)、広い DAC は u32 (CODE32)
+        dt, fmt = (np.uint16, None) if 3 * bits <= 16 else (np.uint32, nc.PIX_CODE32)
+        pix = [(c[..., 0].astype(np.int64) | (c[..., 1].astype(np.int64) << bits) | (c[..., 2].astype(np.int64) << 2 * bits)).astype(dt)
+               for c in frames]  # fmt: skip
     tm, parts, gif = [], [], []
     keys = ("encode1_us", "wait1_us", "slow_us", "tables_us", "encode2_us", "wait_worker_us")
     out = nc.rgba(*rows)
@@ -725,7 +748,7 @@ def _runtime_native(args, source, fs: float, n: int, channel, cfg, interlaced: b
             img = nc.rgba(*rows, out=out)
         tb = time.perf_counter()
         if pix is not None:
-            nc.set_pixels(pix[i])
+            nc.set_pixels(pix[i], fmt)
         tc = time.perf_counter()
         nc.submit(source[i] if host else None)
         td = time.perf_counter()
@@ -897,9 +920,19 @@ def main() -> None:
                     help="--native の Ref-1 の線形ブロックを平衡化で縮め、変調器の表の弱い項を落とす (モード C、誤差の上限 TOL [V]、既定 1e-7)")
     ru.add_argument("--light", type=int, nargs="?", const=0, default=None, metavar="DS",
                     help="--native の Ref-1・Ref-3 を軽い版にする (モード L: 灰色の絵のまわりで線形化、遅いモード DS 個、"
-                         "既定は Ref-1 で 10、Ref-3 で 11)")  # fmt: skip
+                         "既定は Ref-1 で 10 (--wide は 11)、Ref-3 で 11)")  # fmt: skip
     ru.add_argument("--light-rx", action=argparse.BooleanOptionalAction, default=None,
                     help="--native の受像機を軽い版にする (段 2 を 4fsc。既定は --light のときだけ)")
+    ru.add_argument("--wide", action="store_true",
+                    help="Ref-1・Ref-3 の DAC を広くする (横 768 ドット・各色 8 ビット。任意の映像向け、PLAN §13)")  # fmt: skip
+    ru.add_argument("--align-picture", action="store_true",
+                    help="Ref-1・Ref-3 の受像機の表示の窓を、生成回路の輝度の遅れ (同期に対する群遅延) だけ右にずらす "
+                         "(テレビの水平位置をこの本体に合わせる。既定は標準の信号で合わせた位置で、絵が 0.34 µs 右に寄る)")  # fmt: skip
+    ru.add_argument("--adjustable", action="store_true",
+                    help="--native の伝送路を実行中に変えられる形でバンドルに書く (雑音・ハム・クロストーク・ケーブル。"
+                         "受像機のパラメータはいつも変えられる。PLAN §13)")  # fmt: skip
+    ru.add_argument("--set", action="append", metavar="NAME=VALUE",
+                    help="--native で最初のフレームの前に実行中のパラメータを変える (例 rx.hue_deg=10、ch.length=30)")
     ru.add_argument("--anim", action="store_true", help="--native の Ref-1 で、動く四角の画素を毎フレーム渡す (anim.gif を出す)")
     ru.add_argument("--scale", type=int, default=1)
     ru.add_argument("--out", default="out/runtime")

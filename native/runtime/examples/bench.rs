@@ -115,6 +115,7 @@ fn run() -> Res<()> {
     let pix = match &pix_file {
         Some(f) if f == "random" => {
             // 乱数の画素 (表を引くカーネルが最も遅い絵)。Ref-2 はパレットの番号 u8、ほかは DAC のコード u16
+            // (広い DAC (3 × ビット数 > 16) は u32)
             let (pw, ph, bits) = c.pixel_size()?;
             let np = (pw * ph) as usize;
             let mut s = 0x9e3779b97f4a7c15u64;
@@ -126,6 +127,10 @@ fn run() -> Res<()> {
             };
             if bits == 0 {
                 Some(((0..np).map(|_| (rnd() % 64) as u8).collect::<Vec<u8>>(), 2u32, pw, ph, pw as usize))
+            } else if 3 * bits > 16 {
+                let top = 1u64 << (3 * bits);
+                let d: Vec<u8> = (0..np).flat_map(|_| ((rnd() % top) as u32).to_le_bytes()).collect();
+                Some((d, 3u32, pw, ph, 4 * pw as usize))
             } else {
                 let top = 1u64 << (3 * bits);
                 let d: Vec<u8> = (0..np).flat_map(|_| ((rnd() % top) as u16).to_le_bytes()).collect();

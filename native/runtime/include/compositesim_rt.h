@@ -58,7 +58,8 @@ uint32_t csrt_abi_version(void);
 enum {
     CSRT_PIX_RGBA8 = 0,  /* uint32_t / 画素、R が下位のバイト。DAC のビット数に丸める (rint(v / 255 * top)) */
     CSRT_PIX_CODE16 = 1, /* uint16_t / 画素、DAC のコード r | g << B | b << 2B (B = DAC のビット数)。Ref-2 では下位 6 ビットがパレット番号 */
-    CSRT_PIX_INDEX8 = 2  /* uint8_t / 画素、パレット番号 (csrt_chain_set_palette の RGBA8 を引く。Ref-2 では回路のパレットの番号) */
+    CSRT_PIX_INDEX8 = 2, /* uint8_t / 画素、パレット番号 (csrt_chain_set_palette の RGBA8 を引く。Ref-2 では回路のパレットの番号) */
+    CSRT_PIX_CODE32 = 3  /* uint32_t / 画素、DAC のコード r | g << B | b << 2B (3B が 16 を超える広い DAC。リンクでは送れない) */
 };
 #endif
 
@@ -104,6 +105,24 @@ int32_t csrt_chain_read_rgba(const CsrtChain *c, uint32_t *out, size_t n_out, ui
 /* read_rgba と同じ表示 (2H 行 × W、RGBA8) を写さずに見る: *pix に先頭の画素を書く (行の間隔は W 画素 = 4W バイト)。
    次の submit・step・free まで有効で、それまで書き換わらない。 */
 int32_t csrt_chain_map_rgba(const CsrtChain *c, const uint32_t **pix, char *err, size_t err_len);
+
+/* 実行中に変えるパラメータ。名前は受像機・伝送路の設定の項目に "rx."・"ch." を付けたもの:
+     rx.hue_deg (度), rx.saturation, rx.contrast (倍), rx.brightness (IRE): ピクチャ (表示の YUV に掛ける。段 2 は線形なので回路で
+       変えたのと同じ)
+     rx.h_hold (H 発振の自走の周波数のずれ、比), rx.v_free (V 発振の自走の周波数 Hz), rx.xtal_ppm (VCXO の水晶の偏差),
+     rx.afc_fn, rx.afc_zeta, rx.apc_fn, rx.apc_zeta (H-AFC・バースト PLL の固有周波数 Hz と減衰係数),
+     rx.acc, rx.killer, rx.clamp (0 / 1)
+     ch.noise_rms, ch.hum_v (V), ch.hum_freq (Hz), ch.crosstalk, ch.length (m), ch.r_source, ch.r_load (Ω): 伝送路。調整できる形で
+       書き出したバンドル (export_chain(adjustable=True)) だけ
+   次の submit・step のフレームから効く (ループの状態はそのまま)。範囲は csrt_chain_param_info。範囲の外、このバンドルで
+   使えない項目はエラー。 */
+int32_t csrt_chain_set_param(CsrtChain *c, const char *name, double value, char *err, size_t err_len);
+
+/* パラメータの今の値 (最後に set した値。初期値はバンドルの値)。名前がないか、このバンドルで使えなければ −1。 */
+int32_t csrt_chain_get_param(const CsrtChain *c, const char *name, double *value);
+
+/* 使えるパラメータの i 番目 (0 から): name に名前 (NUL 終端)、out[3] = { 下限, 上限, 今の値 }。i が数を超えたら −1。 */
+int32_t csrt_chain_param_info(const CsrtChain *c, uint32_t i, char *name, size_t name_len, double out[3]);
 
 /* 表示の YUV (IRE、2H · W · 3 個)。GPU の完了をすべて待つ (検証用)。 */
 int32_t csrt_chain_read_yuv(const CsrtChain *c, float *out, size_t n_out, char *err, size_t err_len);

@@ -91,6 +91,8 @@ pub const PIX_RGBA8: u32 = 0;
 pub const PIX_CODE16: u32 = 1;
 /// u8 のパレット番号 (`set_palette` の RGBA8 の表を引く)。
 pub const PIX_INDEX8: u32 = 2;
+/// DAC のコード r | g << B | b << 2B を u32 で (3B が 16 を超える広い DAC。PLAN §13)。
+pub const PIX_CODE32: u32 = 3;
 
 pub struct Ref1 {
     pub n: u32,
@@ -172,7 +174,7 @@ impl Ref1 {
         if !(1..=2).contains(&k.uv) {
             return Err("ref1: 変調器の表の組の数は 1 か 2".into());
         }
-        if 3 * k.dac_bits > 16 || k.pix_shift + 3 * k.dac_bits > 32 {
+        if k.dac_bits > 10 || k.pix_shift + 3 * k.dac_bits > 32 {
             return Err("ref1: 画素のビットの位置が想定外".into());
         }
         if u("NN")? != 4 || k.nf > 4 || k.j > 4 || k.hb < 3 || k.hy < k.j + 3 || 64 % k.p != 0 || !k.n.is_multiple_of(k.seg) {
@@ -335,13 +337,15 @@ pub struct Pixels {
 }
 
 impl Pixels {
-    /// `ref1.pw`・`ref1.ph`・`ref1.dac_bits` と最初の画素 `ref1.pix_raw` (DAC のコードの u16、2 画素 / 語) を読む。
+    /// `ref1.pw`・`ref1.ph`・`ref1.dac_bits` と最初の画素 `ref1.pix_raw` (DAC のコード。`ref1.pix_fmt` が PIX_CODE16 (既定、
+    /// 2 画素 / 語) か PIX_CODE32 (3B > 16 の広い DAC、1 画素 / 語)) を読む。
     pub fn load(gpu: &Gpu, bd: &Bundle) -> Res<Pixels> {
         let dac_bits = bd.uint("ref1.dac_bits")?;
-        if 3 * dac_bits > 16 {
-            return Err("ref1: DAC のコードが u16 に収まりません".into());
+        let fmt = if bd.has_scalar("ref1.pix_fmt") { bd.uint("ref1.pix_fmt")? } else { PIX_CODE16 };
+        if dac_bits > 10 || (fmt == PIX_CODE16 && 3 * dac_bits > 16) || (fmt != PIX_CODE16 && fmt != PIX_CODE32) {
+            return Err("ref1: DAC のビット数か最初の画素の形式が想定外".into());
         }
-        Pixels::load_with(gpu, bd, "ref1", PIX_CODE16, dac_bits)
+        Pixels::load_with(gpu, bd, "ref1", fmt, dac_bits)
     }
 
     /// `{pre}.pw`・`{pre}.ph` と最初の画素 `{pre}.pix_raw` (形式 fmt で詰めた語) を読む。dac_bits は `pixel_size` が返す値
@@ -374,8 +378,10 @@ impl Pixels {
     pub fn pack(&self, out: &mut Vec<u8>, data: &[u8], format: u32, width: u32, height: u32, stride: usize) -> Res<()> {
         let bpp = match format {
             PIX_RGBA8 => 4,
-            PIX_CODE16 => 2,
+            PIX_CODE16 if 3 * self.dac_bits <= 16 => 2,
+            PIX_CODE16 => return Err(format!("DAC のコード ({} ビット × 3) は u16 に収まりません (CSRT_PIX_CODE32 を使う)", self.dac_bits)),
             PIX_INDEX8 => 1,
+            PIX_CODE32 => 4,
             _ => return Err(format!("画素の形式 {format} は知りません")),
         };
         if (width, height) != (self.pw, self.ph) {
@@ -427,6 +433,7 @@ pub fn code_src(bb: u32) -> String {
 fn code(p: u32) -> u32 {{
   let f = PF[0];
   if (f == 1u) {{ return (RAW[p >> 1u] >> ((p & 1u) * 16u)) & 0xffffu; }}
+  if (f == 3u) {{ return RAW[p]; }}
   var c: u32;
   if (f == 2u) {{ c = PAL[(RAW[p >> 2u] >> ((p & 3u) * 8u)) & 0xffu]; }} else {{ c = RAW[p]; }}
   return q(c & 0xffu) | (q((c >> 8u) & 0xffu) << {bb}u) | (q((c >> 16u) & 0xffu) << {bb2}u);

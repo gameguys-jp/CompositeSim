@@ -38,7 +38,8 @@ extern "C" {
 enum {
     CSRT_PIX_RGBA8 = 0,  /* uint32_t / 画素、R が下位のバイト。DAC のビット数に丸める (rint(v / 255 * top)) */
     CSRT_PIX_CODE16 = 1, /* uint16_t / 画素、DAC のコード r | g << B | b << 2B (B = DAC のビット数) */
-    CSRT_PIX_INDEX8 = 2  /* uint8_t / 画素、パレット番号 (csrt_link_set_palette の RGBA8 を引く) */
+    CSRT_PIX_INDEX8 = 2, /* uint8_t / 画素、パレット番号 (csrt_link_set_palette の RGBA8 を引く) */
+    CSRT_PIX_CODE32 = 3  /* uint32_t / 画素 (広い DAC)。リンクでは送れない (csrt_link_send はエラー) */
 };
 #endif
 

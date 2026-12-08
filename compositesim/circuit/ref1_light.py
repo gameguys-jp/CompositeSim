@@ -421,11 +421,12 @@ def _reference(model: Ref1Model, lin: _Lin, a0: int, n: int, seg: slice, gray: n
     drv = (w[m0:], pu[m0:], yu[m0:])
     st = dk.initial_state(u2[:, m0].copy())
     X_dc = (st.x[0].copy(), st.N[0].copy(), st.N[0].copy())
-    # 直流の動作点から 1 フレーム回し、有効画面の J の閉ループの遅いモード (結合コンデンサ、2 個) で周期定常を撃つ
+    # 直流の動作点から 1 フレーム回し、有効画面の J の閉ループの遅いモード (結合コンデンサ、|λ| > 0.999。4 ビットの DAC は
+    # 2 個、広い DAC は 1 個) で周期定常を撃つ
     log("基準の絵 (灰色) の 1 フレーム目…")
     y1, ps1, Xe1 = lin.out_nl(*drv, X_dc)
     A_cl, _ = lin.closed_loop(lin.jacobian(ps1[seg]).mean(0))
-    As, V, P = _slow_split(A_cl, 2)
+    As, V, P = _slow_split(A_cl, int((np.abs(np.linalg.eigvals(A_cl)) > 0.999).sum()))
     y0, ps0, X0, res = _shoot(lin, drv, X_dc, As, V, P, n, shoot_iters, log, first=(y1, ps1, Xe1))
     Jt = lin.jacobian(ps0[seg])
     Jm = Jt.mean(0)

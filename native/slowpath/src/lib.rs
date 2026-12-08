@@ -287,6 +287,30 @@ impl Edges {
     }
 }
 
+/// 実行中に変える定数 (PLAN §13。本番のランタイムの `csrt_chain_set_param` の受像機の項目から、`Receiver` と同じ式で作る)。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Tune {
+    /// V 発振の自走の周期 (サンプル)
+    pub v_period: f64,
+    /// H-AFC: 自走の周期、比例と積分の利得、周期の範囲、位相のキックの上限 (段 2 の遅れの見積もり)
+    pub afc_p0: f64,
+    pub afc_a: f64,
+    pub afc_b: f64,
+    pub afc_p_min: f64,
+    pub afc_p_max: f64,
+    pub kick_max: f64,
+    /// H 発振の初期の基準の時刻 (h_phase0 · 自走の周期。まだ 1 ラインも回していないときだけ使う)
+    pub afc_t_ref0: f64,
+    pub clamp_on: bool,
+    /// バースト PLL: VCXO の自走の角周波数 (rad / サンプル)、ループの係数
+    pub omega0: f64,
+    pub alpha: f64,
+    pub beta: f64,
+    pub lam: f64,
+    pub acc: bool,
+    pub killer: bool,
+}
+
 pub struct SlowPath {
     /// 表示の 1 ラインの周期 (`Receiver.P_v` = fs / f_h。縦の行の間隔)
     p_nom: f64,
@@ -428,6 +452,49 @@ impl SlowPath {
             pulses: Vec::new(),
             hann: Vec::new(),
         }
+    }
+
+    /// 実行中に変える定数を置き換える (状態: 位相、ループの積分、利得、ラインの番号はそのまま)。同じ値なら何も変わらない。
+    /// - H 発振の自走の周期 afc_p0 が変わったら、今の周期 (ループの積分) を同じ周波数だけずらす (自走の周期にいたら新しい
+    ///   自走の周期)。可変範囲で切る。
+    /// - キラーを外したら色を出す (キラーで消えたままにしない)。ACC を外したら今の利得のまま。
+    /// - クランプを止めると、最後の補正が時定数で減っていく (入力の結合コンデンサだけの形に戻る)。
+    pub fn set_tune(&mut self, t: &Tune) {
+        if t.afc_p0 != self.afc_p0 && self.line_index == 0 {
+            // まだ 1 ラインも回していなければ、H 発振の初期の状態も新しい自走の周期で作り直す (`HAfc.__init__` と同じ式。
+            // その設定で書き出したバンドルと同じになる)
+            self.afc_t_ref = t.afc_t_ref0;
+            self.afc_win_start = t.afc_t_ref0 - t.afc_p0 + self.afc_w;
+        }
+        if t.afc_p0 != self.afc_p0 {
+            self.afc_p = if self.afc_p == self.afc_p0 {
+                t.afc_p0
+            } else {
+                1.0 / (1.0 / self.afc_p + 1.0 / t.afc_p0 - 1.0 / self.afc_p0)
+            };
+        }
+        self.afc_p = self.afc_p.clamp(t.afc_p_min, t.afc_p_max);
+        self.v_period = t.v_period;
+        self.afc_p0 = t.afc_p0;
+        self.afc_a = t.afc_a;
+        self.afc_b = t.afc_b;
+        self.afc_p_min = t.afc_p_min;
+        self.afc_p_max = t.afc_p_max;
+        self.kick_max = t.kick_max;
+        self.clamp_on = t.clamp_on;
+        if t.omega0 != self.pll.omega0 {
+            self.pll.omega0 = t.omega0;
+            self.pll.sw0 = t.omega0.sin();
+            self.pll.cw0 = t.omega0.cos();
+        }
+        self.pll.alpha = t.alpha;
+        self.pll.beta = t.beta;
+        self.pll.lam = t.lam;
+        self.pll.acc = t.acc;
+        if self.pll.killer && !t.killer {
+            self.pll.color_on = true;
+        }
+        self.pll.killer = t.killer;
     }
 
     fn window_end(&self) -> f64 {

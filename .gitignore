@@ -14,6 +14,10 @@ target/
 out/
 cache/
 
+# OBS のプラグイン: libobs のソース (build.ps1 が取る) とビルドの出力
+native/obs/deps/
+native/obs/build/
+
 # OS / Editor
 .DS_Store
 Thumbs.db

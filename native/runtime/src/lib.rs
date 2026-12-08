@@ -15,6 +15,7 @@ pub mod channel;
 pub mod gpu;
 pub mod linear;
 pub mod link;
+pub mod params;
 pub mod receiver;
 pub mod light;
 pub mod ref1;
@@ -459,7 +460,8 @@ pub unsafe extern "C" fn csrt_chain_pixel_size(c: *const chain::Chain, out: *mut
 }
 
 /// 次に送るフレームの画素 (映像チップの出力)。format: 0 = RGBA8 (u32、R が下位のバイト。DAC のビット数に丸める)、
-/// 1 = DAC のコード r | g << B | b << 2B (u16)、2 = パレット番号 (u8、`csrt_chain_set_palette`)。stride は行の間隔 (バイト)。
+/// 1 = DAC のコード r | g << B | b << 2B (u16)、2 = パレット番号 (u8、`csrt_chain_set_palette`)、3 = DAC のコード (u32、
+/// 3B > 16 の広い DAC)。stride は行の間隔 (バイト)。
 /// 書くまでは前の画素のまま (静止画なら 1 回でよい)。
 ///
 /// # Safety
@@ -481,6 +483,47 @@ pub unsafe extern "C" fn csrt_chain_set_palette(c: *mut chain::Chain, rgba: *con
     let c = &mut *c;
     let p = std::slice::from_raw_parts(rgba, count);
     status(guard(|| c.set_palette(p)), err, err_len)
+}
+
+/// 実行中に変えるパラメータ (名前は "rx.hue_deg" など、`params::DEFS`。PLAN §13)。次の submit・step のブロックから効く。
+///
+/// # Safety
+/// c は有効な鎖、name は NUL 終端の文字列、err は err_len バイト。
+#[no_mangle]
+pub unsafe extern "C" fn csrt_chain_set_param(c: *mut chain::Chain, name: *const c_char, value: f64, err: *mut c_char, err_len: usize) -> i32 {
+    let c = &mut *c;
+    status(guard(|| c.set_param(&cstr(name), value)), err, err_len)
+}
+
+/// パラメータの今の値を *value に書く。名前がないか、このバンドルで使えなければ −1。
+///
+/// # Safety
+/// c は有効な鎖、name は NUL 終端の文字列、value は書ける場所。
+#[no_mangle]
+pub unsafe extern "C" fn csrt_chain_get_param(c: *const chain::Chain, name: *const c_char, value: *mut f64) -> i32 {
+    match (*c).param(&cstr(name)) {
+        Some(v) => {
+            *value = v;
+            0
+        }
+        None => -1,
+    }
+}
+
+/// 使えるパラメータの i 番目: name (name_len バイト) に名前、out[0..3] に [下限, 上限, 今の値]。i が数を超えたら −1。
+///
+/// # Safety
+/// c は有効な鎖、name は name_len バイト、out は 3 個の f64。
+#[no_mangle]
+pub unsafe extern "C" fn csrt_chain_param_info(c: *const chain::Chain, i: u32, name: *mut c_char, name_len: usize, out: *mut f64) -> i32 {
+    match (*c).param_info(i as usize) {
+        Some((nm, v)) => {
+            put(name, name_len, nm);
+            std::slice::from_raw_parts_mut(out, 3).copy_from_slice(&v);
+            0
+        }
+        None => -1,
+    }
 }
 
 /// 表示を YUV (IRE、(2H, W, 3) の f32) で読む。GPU の完了を待つ。
@@ -529,7 +572,7 @@ pub unsafe extern "C" fn csrt_chain_info(c: *const chain::Chain, info: *mut c_ch
             c.depth(),
             c.shown().map_or(-1, |f| f as i64),
             ABI_VERSION,
-            bundle::FORMAT,
+            c.bundle_format,
         ),
     );
 }

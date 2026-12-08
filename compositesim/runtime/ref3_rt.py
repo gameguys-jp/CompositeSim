@@ -123,8 +123,10 @@ class Ref3Split:
         vx = [names_out.index(k) for k in CLAMP_INPUTS]
         logic_out = [j for j, nm in enumerate(names_out) if nm not in ("vcc", "vcu", "vcv") and j not in vx]
         bf_max = max(np.abs(dk.Bf0[:, vx]).max(), np.abs(dk.Bf1[:, vx]).max())
+        # 直達 (Bz・Dvu・Dyu) は消去の丸めの残りだけ (広い DAC で Dyu 1.8e-20。行列のほかの入力の最大に対して見る)
+        tiny = lambda M: np.abs(M[:, vx]).max() <= 1e-12 * np.abs(M).max()  # noqa: E731
         if (max(np.abs(dk.Bf0[np.ix_(F, vx)]).max(), np.abs(dk.Bf1[np.ix_(F, vx)]).max()) > 1e-12 * bf_max
-                or np.abs(dk.Bz[:, vx]).max() > 0 or np.abs(dk.Dvu[:, vx]).max() > 0 or np.abs(dk.Dyu[:, vx]).max() > 0):  # fmt: skip
+                or not (tiny(dk.Bz) and tiny(dk.Dvu) and tiny(dk.Dyu))):  # fmt: skip
             raise NotImplementedError("V_x は OUT の線形群の状態にだけ (FOH で) 効くとしている")
         if np.abs(dk.Bf0[:, logic_out]).max() > 0 or np.abs(dk.Bf1[:, logic_out]).max() > 0:
             raise NotImplementedError("OUT の論理入力は ZOH")

@@ -782,6 +782,16 @@ fn gemm_shape(var: &str, n: u32, scan: bool) -> (u32, u32, u32, u32) {
     (16, 0, 8, 4)
 }
 
+/// gemm_y の形。窓の 1 刻みの数 bk が 16 を超える (広い DAC の a の画素の語、24 ビット) と、BM 128 の A のタイルがワークグループの
+/// メモリ (16 KB) に入らないので、行を半分 (tm 4、BM 64) にする。種類のスロットの行の組 (`typed_blk`) もこの形から作る。
+fn gemm_y_shape(n: u32, bk: u32) -> (u32, u32, u32, u32) {
+    let (txn, ty, tm, tn) = gemm_shape("CSRT_GEMM_Y", n, false);
+    if bk > 16 && tm == 8 && std::env::var("CSRT_GEMM_Y").is_err() {
+        return (txn, ty, 4, tn);
+    }
+    (txn, ty, tm, tn)
+}
+
 /// 同じバッファの中で u32 の語を写す (重ならない範囲)。
 /// 同じバッファの中の履歴のコピー (u32 の語)。プログラムの最後にまとめて写す (`Program::finish`)。
 pub fn copy_within(prog: &mut Program, buf: &wgpu::Buffer, src_off: u32, dst_off: u32, count: u32) -> Res<()> {
@@ -878,7 +888,7 @@ fn load_typed(gpu: &Gpu, bd: &Bundle, name: &str, ntp: u32, dims: (u32, u32, u32
         return Err(format!("{name}: 種類のスロットの表"));
     }
     // gemm_y の行の枠: 種類ごとに BM 行の組 (種類 ntp = 窓に画素がない → 窓の分を飛ばす)
-    let (txn, ty, tm, _) = gemm_shape("CSRT_GEMM_Y", l * p, false);
+    let (txn, ty, tm, _) = gemm_y_shape(l * p, nw);
     let bmy = (if ty > 0 { ty } else { 256 / txn }) * tm;
     // 組はフレームの中の位置の順に並べる (ワークグループがおおよそフレームの順に書き、後の段がキャッシュに残った所を読める)
     let mut groups: Vec<(u32, Vec<u32>)> = Vec::new();
@@ -1393,7 +1403,7 @@ impl LinearBlock {
             }),
         };
         let mut g2 = g2;
-        (g2.txn, g2.ty, g2.tm, g2.tn) = gemm_shape("CSRT_GEMM_Y", self.l * self.p, false);
+        (g2.txn, g2.ty, g2.tm, g2.tn) = gemm_y_shape(self.l * self.p, g2.bk());
         if let Some(tb) = &self.typed {
             if g2.bm() != tb.spec_y.gsz {
                 return Err(format!("{nm}: gemm_y の行のタイルが表と違います"));

@@ -4,8 +4,10 @@
 //! "scalars": {名前: 数値}} と、配列を並べた `data.bin` (リトルエンディアン、C の順)。
 //!
 //! 版 (`FORMAT`、Python の `export.BUNDLE_FORMAT` と同じ値) は、書き出しかランタイムを変えて、前の版のランタイムとバンドルの
-//! 組が読めなくなる (読み違える) ときに上げる。ランタイムは同じ版のバンドルだけを読む。版のないバンドル (2026-12-01 より前に
-//! 書いたもの) は 1 として読む (それより古いものは、中の項目の検査で止まることがある)。
+//! 組が読めなくなる (読み違える) ときに上げる。バンドルの版は、それを正しく読めるランタイムの版の下限 (書き出しは使った
+//! 項目が要る版を書く)。ランタイムは自分の版以下のバンドルを読む。版のないバンドル (2026-12-01 より前に書いたもの) は 1 として
+//! 読む (それより古いものは、中の項目の検査で止まることがある)。
+//! 版 2 (2026-12-08): 広い DAC の画素 (`ref1.pix_fmt` = 3) と調整できる伝送路 (`ch.rt`)。版 1 のランタイムは読み違える。
 
 use std::path::Path;
 
@@ -13,12 +15,14 @@ use serde_json::Value;
 
 use crate::gpu::Res;
 
-/// このランタイムが読むバンドルの版
-pub const FORMAT: u32 = 1;
+/// このランタイムが読むバンドルの版の上限
+pub const FORMAT: u32 = 2;
 
 pub struct Bundle {
     meta: Value,
     data: Vec<u8>,
+    /// manifest.json の版 (ないときは 1)
+    pub format: u32,
 }
 
 impl Bundle {
@@ -29,14 +33,14 @@ impl Bundle {
             None => 1,
             Some(v) => v.as_u64().ok_or("manifest.json: format が整数ではありません")?,
         };
-        if f != FORMAT as u64 {
+        if !(1..=FORMAT as u64).contains(&f) {
             return Err(format!(
-                "{}: バンドルの版 {f} はこのランタイムの版 {FORMAT} と違います (同じ版のランタイムを使うか、バンドルを書き出し直してください)",
+                "{}: バンドルの版 {f} はこのランタイム (版 {FORMAT} まで) では読めません (新しいランタイムを使うか、バンドルを書き出し直してください)",
                 dir.display()
             ));
         }
         let data = std::fs::read(dir.join("data.bin")).map_err(|e| format!("data.bin: {e}"))?;
-        Ok(Bundle { meta, data })
+        Ok(Bundle { meta, data, format: f as u32 })
     }
 
     fn entry(&self, name: &str) -> Res<&Value> {

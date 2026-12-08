@@ -30,6 +30,13 @@ from .ref1 import V_LOGIC, Ref1, Ref1Params
 CACHE_DIR = Path("out/cache")
 
 
+def wide_digital() -> DigitalConfig:
+    """任意の映像向けの広い DAC (PLAN §13): 横 768 ドット (4fsc のドットクロック。放送の 4fsc の標本化の有効画素と同じ数)、
+    各色 8 ビット (RGBA8 の値がそのまま DAC のコード)。映像の期間は今と同じ (カウント 128〜896)。Ref1Model・Ref3Model の
+    `digital` に渡すと、回路の DAC も 8 ビットになる (満了は 1 V のままなので、加算器の調整値はそのまま使える)。"""
+    return DigitalConfig(dot_div=1, width_px=768, dac_bits=8)
+
+
 @dataclass
 class ModTables:
     """変調器の表: 区間 [t_{k−1}, t_k] の細かい点 t_{k−1} + iT/M (i = 1..M) の出力の値 (絶対値)。
@@ -118,6 +125,8 @@ class Ref1Model:
         cache: bool = True,
         log=None,
     ):
+        if params is None and digital is not None:  # 回路の DAC のビット数はデジタル部に合わせる (広い DAC、PLAN §13)
+            params = Ref1Params(dac_bits=digital.dac_bits)
         self.ref = Ref1(params)
         self.T = T
         self.gen = TimingGenerator(timing, digital or DigitalConfig(dac_bits=self.ref.p.dac_bits))

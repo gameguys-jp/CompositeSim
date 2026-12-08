@@ -7,9 +7,12 @@
 //!    (シェーダで float64 を使わない。PLAN §4.3)。
 //! 3. 段 2 (GPU): 表引き (クランプ、VCXO の位相) → 線形ブロック r2 → くし形・検波の入力 → 線形ブロック rd → リング B2 → 表示。
 
+use std::collections::VecDeque;
+
 use crate::bundle::Bundle;
 use crate::gpu::{Gpu, Pipelines, Program, Res, Sub};
 use crate::linear::{copy_within, LinearBlock, RingOut};
+use crate::params::{self, RxCfg};
 use crate::ref1::lit;
 
 const REC: usize = compositesim_slow::REC;
@@ -123,6 +126,11 @@ pub struct Receiver {
     pub draw_rows: Vec<u32>,
     /// CPU の時間 [読み戻しの待ち, 遅いパス, 表] (µs、最後のブロック)
     pub cpu_us: [f64; 3],
+    /// 実行中に変えるパラメータ (PLAN §13): 設定 (古いバンドルは None)、当てるのを待つ値 (G1 を出したブロックの先頭, 値)、
+    /// 表示の YUV に掛けるもの (表の頭の語 2〜7、`RxCfg::picture`)
+    cfg: Option<RxCfg>,
+    pending: VecDeque<(i64, Box<[f64; params::N]>)>,
+    pic: [f32; 6],
 }
 
 // 遅いパスの状態 (sp) は受像機だけが持ち、同時に 2 つのスレッドから触らない (鎖の作業のスレッドへ受像機ごと渡す)
@@ -250,8 +258,63 @@ impl Receiver {
             r2,
             rd,
             k,
+            cfg: Self::load_cfg(bd)?,
+            pending: VecDeque::new(),
+            pic: [1.0, 0.0, 1.0, 0.0, 0.0, 1.0],
         };
         Ok(rx)
+    }
+
+    /// バンドルの設定 (`rx.cfg.*`。なければ None: 実行中にパラメータを変えられない)
+    fn load_cfg(bd: &Bundle) -> Res<Option<RxCfg>> {
+        if !bd.has_scalar("rx.cfg.fs") {
+            return Ok(None);
+        }
+        let c = |nm: &str| bd.scalar(&format!("rx.cfg.{nm}"));
+        let mut base = [0.0; params::RX_N];
+        for (i, b) in base.iter_mut().enumerate() {
+            *b = c(&params::DEFS[i].name[3..])?;
+        }
+        Ok(Some(RxCfg {
+            fs: c("fs")?,
+            f_h: c("f_h")?,
+            f_h_nom: c("f_h_nom")?,
+            f_sc: c("f_sc")?,
+            afc_range: c("afc_range")?,
+            apc_kdc: c("apc_kdc")?,
+            h_phase0: c("h_phase0")?,
+            base,
+        }))
+    }
+
+    /// 実行中に変えるパラメータ: (受像機の項目の初期値、使えるか)。ピクチャは焼き込んだコントラストと彩度が 0 でないとき、
+    /// クランプの切り替えはバンドルでクランプがあるとき (段 2 がクランプの表を引く)。
+    pub fn params(&self) -> Option<([f64; params::RX_N], [bool; params::RX_N])> {
+        let c = self.cfg.as_ref()?;
+        let pic = c.base[params::RX_CONTRAST] > 0.0 && c.base[params::RX_SAT] > 0.0;
+        let avail = std::array::from_fn(|i| match i {
+            params::RX_HUE | params::RX_SAT | params::RX_CONTRAST | params::RX_BRIGHT => pic,
+            params::RX_CLAMP => self.k.clamp,
+            _ => true,
+        });
+        Some((c.base, avail))
+    }
+
+    /// パラメータの値 (`params::Params::v` 全体) を、G1 を次に出すブロックの遅いパスの前に当てる (`begin` の前に呼ぶ)。
+    pub fn queue_params(&mut self, v: Box<[f64; params::N]>) {
+        self.pending.push_back((self.kg, v));
+    }
+
+    /// ブロック k1 までに当てる値を当てる (遅いパスの定数と表示の YUV に掛けるもの)
+    fn apply_params(&mut self) {
+        while self.pending.front().is_some_and(|p| p.0 <= self.k1) {
+            let (_, v) = self.pending.pop_front().unwrap();
+            if let Some(c) = &self.cfg {
+                let t = c.tune(&v[..]);
+                unsafe { (*self.sp).set_tune(&t) };
+                self.pic = c.picture(&v[..]);
+            }
+        }
     }
 
     pub fn n(&self) -> u32 {
@@ -352,6 +415,7 @@ impl Receiver {
         if self.k1.div_euclid(n as i64) & 1 != slot as i64 {
             return Err("rx: 遅いパスのブロックの偶奇が合いません".into());
         }
+        self.apply_params();
         let t0 = std::time::Instant::now();
         gpu.map_wait(&[&self.rb_hc[slot], &self.rb_e[slot]], g1)?;
         let t1 = std::time::Instant::now();
@@ -426,6 +490,10 @@ impl Receiver {
         tab[0] = s2.rem_euclid(self.k.cap as i64) as u32;
         // 段 2 の行 0 の表示のリングの位置 (S2 と cap は dec の倍数)
         tab[1] = tab[0] / self.k.dec;
+        // 表示の YUV に掛けるもの (実行中に変えるピクチャ。バンドルの値のままなら [1, 0, 1, 0, 0, 1])
+        for (i, v) in self.pic.iter().enumerate() {
+            tab[2 + i] = v.to_bits();
+        }
         let rel = |t: f64| -> (i32, f32, i32) {
             let r = t - s2f;
             let fl = r.floor();
@@ -746,7 +814,10 @@ fn main(@builtin(global_invocation_id) g: vec3<u32>, @builtin(workgroup_id) wid:
   var yuv: array<f32, 3>;
   for (var c = 0u; c < 3u; c = c + 1u) {{
     let pl = c * {cap}u;
-    var acc = w0 * B2[pl + p0] + w1 * B2[pl + p1] + w2 * B2[pl + p2] + w3 * B2[pl + p3];
+    yuv[c] = w0 * B2[pl + p0] + w1 * B2[pl + p1] + w2 * B2[pl + p2] + w3 * B2[pl + p3];
+  }}
+{pic}  for (var c = 0u; c < 3u; c = c + 1u) {{
+    var acc = yuv[c];
     if (gone) {{ acc = 0.0; }}
     DISP[base + c] = acc;
     yuv[c] = acc;
@@ -754,6 +825,7 @@ fn main(@builtin(global_invocation_id) g: vec3<u32>, @builtin(workgroup_id) wid:
   RGBA[row * {w}u + x] = rgb8(yuv[0], yuv[1], yuv[2]);
 }}
 "#,
+            pic = PICTURE,
             rgb = rgb8_src(kc),
             rows_decl = if collect { "@group(0) @binding(5) var<storage, read_write> ROWS: array<f32>;
 " } else { "" },
@@ -839,7 +911,7 @@ fn main(@builtin(global_invocation_id) g: vec3<u32>, @builtin(workgroup_id) wid:
     let pl = c * {cap}u;
     yuv[c] = wc.x * B2[pl + q0] + wc.y * B2[pl + q1] + wc.z * B2[pl + q2] + wc.w * B2[pl + q3];
   }}
-  let gone = TAB[{o}u + {o4}u + ln] != 0u;
+{pic}  let gone = TAB[{o}u + {o4}u + ln] != 0u;
   let base = (row * {w}u + x) * 3u;
   for (var c = 0u; c < 3u; c = c + 1u) {{
     if (gone) {{ yuv[c] = 0.0; }}
@@ -849,6 +921,7 @@ fn main(@builtin(global_invocation_id) g: vec3<u32>, @builtin(workgroup_id) wid:
   RGBA[row * {w}u + x] = rgb8(yuv[0], yuv[1], yuv[2]);
 }}
 "#,
+            pic = PICTURE,
             rgb = rgb8_src(kc),
             rows_decl = if collect { "@group(0) @binding(5) var<storage, read_write> ROWS: array<f32>;\n" } else { "" },
             rows_store = if collect { format!("    ROWS[(ln * {}u + x) * 3u + c] = acc;\n", k.w) } else { String::new() },
@@ -861,6 +934,18 @@ fn main(@builtin(global_invocation_id) g: vec3<u32>, @builtin(workgroup_id) wid:
         )
     }
 }
+
+/// 表示の YUV に、実行中に変えるピクチャ (表の頭の語 2〜7: 輝度の利得と足す値、色の 2 × 2 の行列。`params::RxCfg::picture`) を
+/// 掛ける。バンドルの値のまま ([1, 0, 1, 0, 0, 1]) なら値は変わらない。
+const PICTURE: &str = "  {
+    let y0 = yuv[0];
+    let u0 = yuv[1];
+    let v0 = yuv[2];
+    yuv[0] = bitcast<f32>(TAB[2]) * y0 + bitcast<f32>(TAB[3]);
+    yuv[1] = bitcast<f32>(TAB[4]) * u0 + bitcast<f32>(TAB[5]) * v0;
+    yuv[2] = bitcast<f32>(TAB[6]) * u0 + bitcast<f32>(TAB[7]) * v0;
+  }
+";
 
 /// 表示の YUV (IRE) → R′G′B′ (0..1 で切る) → RGBA8 の WGSL の関数 rgb8 (`chain.ChainRuntime.rgb` と同じ式)。
 pub fn rgb8_src(k: [f64; 4]) -> String {

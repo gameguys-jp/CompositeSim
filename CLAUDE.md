@@ -62,7 +62,9 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   作った (画素の並びを 3 ドットの組に、基準の絵を「表示の中が灰色・外は黒」に、クランプの偏差を相の表に。表示はモード A と
   PSNR 48〜56 dB)。fc85 の実機の測定を受けて、深さ 1 で表示を読む順を submit の後にし (いつも遅れ 1 フレーム)、fc85 のモード L の
   ends を直して実機の 1 GHz 換算 4.14 → 3.57 ms。C ABI とバンドルに版の番号を付け、使う人向けの既知の制約を PLAN §12 に
-  まとめた (2026-12-01)。次は Phase 7 の残り。
+  まとめた (2026-12-01)。版 1.0.0 の後、既存の映像に鎖をかける OBS のフィルタ (`native/obs`) を作った: 生成側は DAC を広げた
+  回路 (横 768 ドット・各色 8 ビット、Ref-1・Ref-3)、実行中に変えるパラメータの C ABI (`csrt_chain_set_param`、受像機・伝送路)、
+  240p・480i (PLAN §13、2026-12-08)。次は Phase 7 の残り。
 - 決定事項、根拠、ロードマップ、進捗は `docs/PLAN.md` にある。設計判断を変えたときは `docs/PLAN.md` も更新する。
   制約が変わったら (新しい環境で測った、モードの対応を広げたなど) §12 と README の「既知の制約」も直す。
 
@@ -86,6 +88,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   - fc85 (`test_fc85.py`) は出力段の表と 1 フレームを `out/cache` に保存する (変調器の表は Ref-3 と共用)。ngspice を含めて 2.5 分ほど。
     fc85 の本番のランタイム (`test_native_rt.py -k fc85`) は 20 秒ほど (モード L の試験を除く)。fc85 のモード L の係数は
     `out/cache/ref3_light_*.pkl` (dot_phase ごと、なければ 2 分ほど)。
+    広い DAC と実行中のパラメータ (`test_native_rt.py -k "wide or params"`) は 1 分ほど (広い DAC の表の参照の 1 フレーム・
+    変調器の表・モード L の係数を `out/cache` に保存して使い回す。なければ作る)。
   - ランタイムのテスト (`test_runtime.py`) は 15 秒ほど。受像機のテストは Rust の遅いパスを使う (cargo がなく DLL もなければスキップ)。
     Ref-1 のテストは表の参照の 1 フィールドを `out/cache` に保存して使い回す。
 - 1 件だけ: `python -m pytest -q "tests/test_roundtrip.py::test_bar_vectors"`
@@ -134,6 +138,11 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
     (誤差の上限 TOL [V]、既定 1e-7)。
   - `--light [DS]`: モード L。生成側を灰色の絵のまわりで線形化したバンドルにする (遅いモードの数 DS、既定 10)。
   - `--light-rx` / `--no-light-rx`: 受像機を軽い版 (段 2 を 4fsc) にするか。既定は `--light` のときだけ軽い版。
+  - `--wide`: Ref-1・Ref-3 の DAC を広くする (横 768 ドット・各色 8 ビット、任意の映像向け。PLAN §13)。
+  - `--align-picture`: Ref-1・Ref-3 の受像機の表示の窓を、生成回路の輝度の遅れ (同期に対して 341 ns、`path_delays`) だけ
+    右にずらす (既定の窓は標準の信号で合わせた位置で、絵が右に寄り左端に黒い筋が出る。OBS のプリセットで使う)。
+  - `--adjustable`: 伝送路を実行中に変えられる形でバンドルに書く。`--set NAME=VALUE` で最初のフレームの前に実行中のパラメータを
+    変える (例 `rx.hue_deg=10`、`ch.length=30`。`--set` のときは使える項目と範囲を表示する)。
   - `native/runtime` も初回 (またはソースが新しいとき) に cargo で自動ビルドされる。動いている Python が DLL を読み込んでいるとビルドに失敗する。
 - C の組み込み例 (`native/runtime` で): `gcc -O2 -std=c11 -Iinclude examples/emu_demo.c target/release/compositesim_rt.dll -o emu_demo.exe`、
   実行は `emu_demo BUNDLE FRAMES OUT.ppm [EMU_MS] [DEPTH]` (DLL を PATH に置く)。BUNDLE は Ref-1 の鎖 (`runtime --native` の `--out`/bundle でよい)。
@@ -167,6 +176,19 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
     (窓に表示、F11 で全画面。待ち受けを始めると標準出力に `listening ADDR`)。
   - エミュレータの機械の例: `native/link` で `gcc -O2 -std=c11 emu_send.c csrt_link.c [-lws2_32] -o emu_send`、
     `emu_send HOST PORT FRAMES [rgba|index8] [HZ]` (HZ = 59.94 でエミュレータの速さで送る)。
+- OBS のフィルタ (`native/obs`。PLAN §13):
+  - プリセット: `python native/obs/make_bundles.py [--only 240p,480i]` (`runtime --native --wide --adjustable …` で書き出し、
+    `native/obs/build/bundles/<名前>` に写す)。
+  - ビルド: `powershell -ExecutionPolicy Bypass -File native/obs/build.ps1 [-Install]` (MSVC の cl。libobs のヘッダは入っている
+    OBS と同じ版のタグから `native/obs/deps` に取り、`obs.lib` は OBS の `obs.dll` の公開名から作る。`-Install` は
+    `%ProgramData%\obs-studio\plugins\compositesim` に入れる。OBS を閉じてから)。
+  - .ps1 は日本語を含むので UTF-8 の BOM 付きで保存する (PowerShell 5.1 は BOM がないと CP932 で読む)。native の引数に
+    `/out:(Join-Path …)` と書くと式が評価されない (変数に入れてから `"/out:$x"`)。
+  - GUI なしの確認: `native/obs/build/obs_smoke.exe OBS_DIR PLUGIN_DIR IMAGE OUT_PREFIX [PRESET] [SECONDS] [KEY=VALUE …]`
+    (build.ps1 が作る。PATH に OBS の `bin\64bit` を足し、そこを作業のディレクトリにして実行する。画像のソースにフィルタを
+    かけ、途中と最後の出力を `OUT_PREFIX_a.ppm`・`_b.ppm` に書く。途中で色相 +90° と雑音 30 mV にする)。
+    試験は `python -m pytest -q tests/test_obs.py` (30 秒ほど。OBS と `native/obs/deps` がなければスキップ)。
+  - OBS の生の映像の出力 (raw video callback) は VIDEO_FORMAT_RGBA を頼んでもメモリ上は BGRA だった (ホストは BGRA を頼んで入れ替える)。
 
 ## コードの規約 (全モジュール共通)
 
@@ -451,7 +473,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   - 版 (PLAN §4.3): 今ある関数の引数・戻り値・意味・定数を変えたら C ABI の版を上げる (`CSRT_ABI_VERSION`・`lib.rs` の
     `ABI_VERSION`・`native_rt.ABI_VERSION`。関数を足すだけなら上げない)。前の版のランタイムとバンドルの組が読めなくなる
     (読み違える) 書き出し・読み込みの変更ではバンドルの版を上げる (`export.BUNDLE_FORMAT`・`bundle.rs` の `FORMAT`。版のない
-    バンドルは 1)。`test_versions` が 3 つの値の一致と、違う版のバンドルを止めることを確かめる。
+    バンドルは 1)。バンドルに書く版はその項目を書いたときだけ上げる (`BundleWriter.need`。版 2 は広い DAC の画素と `ch.rt`、
+    ほかは 1 のまま)。ランタイムは自分の版以下を読む。`test_versions` が 3 つの値の一致と、新しい版のバンドルを止めることを確かめる。
   - 画素は `set_pixels` (RGBA8 / DAC のコード u16 / パレット番号 u8)。GPU の `ref1.bits` が DAC のコード → 論理出力のビットにする
     (画素のビットは論理信号の並びで連続 (`ref1.pix_shift` から r0..rB−1, g…, b…) を前提とし、`export_ref1` が確かめる)。
   - 表示は描画のカーネル (`rx.render`) が描いた行の YUV と RGBA8 を書き、G2 の最後で RGBA8 を読み戻し用のバッファに写す。
@@ -558,6 +581,42 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   - ランタイムは `Generator` (`ref1.rs`) がバンドルの `ref1.light` で Ref-1 と選ぶ。画素の入力 (`Pixels`・`code_src`) は共通で、C ABI は同じ。
   - 回路・表・線形化を変えたら、`test_ref1_light.py` (float64 の式・線形化した鎖・非線形の鎖) と `test_native_rt.py` の
     `test_light_*` (WGSL と float64、鎖の表示をモード A と) で確かめる。
+- 広い DAC (`ref1_sim.wide_digital()`: `dot_div` 1、横 768 ドット、各色 8 ビット。PLAN §13):
+  - 画素のコードが 16 ビットを超えるので、バンドルの `ref1.pix_raw` は u32 の語 (`ref1.pix_fmt` = 3、`export._write_pix_codes`)。
+    C ABI の画素は `CSRT_PIX_CODE32` か RGBA8 (リンクでは送れない)。
+  - ドットが 2 サンプルなので線形ブロック a の窓の種類は 1 つ。gemm_y は bk > 16 なら tm を半分にする (`gemm_y_shape`。
+    ワークグループのメモリが 16 KB を超えた)。
+  - モード L の遅いモードは実 1 個 + 複素の組 (ds は奇数、既定 11)。`_reference` は |λ| > 0.999 の数で周期定常を撃つ。
+  - Ref-3: V_x からの直達 (Dvu・Dyu) は消去の丸めの残りだけ (`Ref3Split` は行列のほかの入力の最大に対して 1e-12 で見る)。
+- 実行中に変えるパラメータ (`params.rs`、C ABI の `csrt_chain_set_param`・`get_param`・`param_info`。PLAN §13):
+  - 名前と範囲は `params::DEFS` (`rx.*` 14 個、`ch.*` 7 個)。`Chain::set_param` が値を持ち、変わったら次のブロックの `Job.params`
+    (全体の写し) にする。`Back::begin_block` が伝送路 (`Channel::set_params`、G1 の前) と受像機 (`Receiver::queue_params`、
+    G1 用の番号 kg で並べ、遅いパスがそのブロックの前に `apply_params`) に当てる。G1 を先に送るパイプラインでも同期と同じ
+    ブロックから効く (`test_params_pipeline_matches_step`)。
+  - 遅いパスの定数は `RxCfg::tune` が `Receiver.__init__` と同じ式・同じ演算の順で作る (バンドルの値のままならビット単位で同じ。
+    `test_params_identity`・`test_params_match_export`)。受像機の定数の式を変えたら `RxCfg::tune` もそろえる。
+    `SlowPath::set_tune` はループの状態を保つ (H の自走の周期が変わると、今の周期を同じ周波数だけずらす。まだ 1 ラインも
+    回していなければ初期の H の位相 (`h_phase0` · 周期) も作り直し、その設定で書き出したバンドルと同じになる)。
+  - ピクチャ (色相・色の濃さ・コントラスト・明るさ) は描画のカーネルが表示の YUV に掛ける (段 2 の表の頭の語 2〜7、バンドルに
+    焼き込んだ値からの差。`RxCfg::picture`。バンドルの値なら恒等で、表示はビット単位で同じ)。
+  - 受像機の設定はバンドルの `rx.cfg.*` から読む。バンドルのスカラは serde_json の `float_roundtrip` で読む (既定の読み方は最後の
+    桁が丸まり、作り直した定数がバンドルの値と 1 ulp ずれて表示が 1.5e-5 IRE 変わった)。
+  - 伝送路を変えられるのは調整できる形で書いたバンドル (`export_chain(adjustable=True)`、`ch.rt` = 1) だけ。FIR はケーブルの
+    項目から Rust (`params::Cable::fir`) が `channel.py` と同じ式 (反射の数、Kaiser の窓の sinc、和の順) で作り、履歴は
+    `export.CHANNEL_RT_H` (2048)、遅れは 16 に固定。ケーブルの長さの上限は反射 max_echoes 個がすべて履歴に入る長さ
+    (既定の 64 個で 110 m ほど)。ハムの高調波と雑音の種はシェーダに焼き込む。chx (クロストーク) はいつも書く。
+    `channel.py` の式を変えたら `Cable::fir` もそろえる (`test_params_channel` が焼き込んだ形と表示で比べる)。
+  - 受像機の回路の形 (Y/C 分離、帯域、結合の時定数、fsc の調整など) は変えられない (回路コンパイラと工場での調整が要る。バンドルを分ける)。
+- OBS のフィルタ (`native/obs/src/compositesim-obs.c`、C。PLAN §13):
+  - 描画のスレッドで video_tick ごとに 1 回: 元の映像を元の大きさで描く → 画面の比の設定で 4:3 に合わせ、映像チップの画素の大きさに
+    OBS の area の効果で縮める (線形の光で平均、透明は黒に重ねる) → 読み戻しの面 (ふつうは前のフレームの面。低遅延は今の面) →
+    `set_pixels` → `submit` (低遅延は `step`) → `map_rgba` をテクスチャに写して描く (opaque の効果)。
+  - 480i (映像チップの行 = 表示の行) は、OBS が 50 fps 以上なら 2 フレームを第 1 (偶数の行)・第 2 フィールド (奇数の行) にして
+    1 回渡す (表示は 2 フレームごとに更新)。50 fps 未満なら 1 フレームを両方に。
+  - 鎖の読み込み (シェーダを作る) は別のスレッドで、その間は元の映像をそのまま出す。描画のスレッドが鎖を入れ替える。
+  - プラグインの UI の範囲と既定は `PD` の表 (範囲は `params::DEFS` の中、既定は `ReceiverConfig`・`ChannelConfig` の既定)。
+    パラメータの名前を変えたら `PD` と data/locale もそろえる。
+  - `compositesim_rt.dll` はプラグインの DLL と同じ場所に置く (OBS の `os_dlopen` が DLL の場所から依存を探す)。
 - 試験用の `native_rt.ref1_run(pixels=…)` で、Ref-1 の生成側にフレームごとの画素 (RGBA8) を渡せる。
 - 480i の Ref-1 はフレームのサンプル数 mod 8 = 4 で、副搬送波と変調器の表の相が処理ごとに 4 進む。n mod P ≠ 0 のときだけ
   変調器のカーネルが処理の先頭の相 FP[0] を足す (Ref-2 と同じ `FramePhase`、相の法 8。束縛はバッファの最後)。タイミングの

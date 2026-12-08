@@ -22,6 +22,9 @@
   Ref-3 (エンコーダ IC 型: RGB の結合コンデンサとクランプ、同期からのワンショット、fsc の方形波と RC の移相器)。
 - **動作モード**: 回路そのまま (A)、忠実さを保った縮約 (C)、灰色の絵のまわりで線形化した軽い版 (L)、
   画素だけを TCP で送って別の PC で鎖全体を回す「リンク」(`native/link` → `native/tv`)。
+- **OBS のフィルタ** (`native/obs`): 既存の映像 (OBS のソース) に鎖をかける。生成側は DAC を広げた回路 (横 768 ドット・
+  各色 8 ビット)、240p と 480i。画質、受像機のループ (H・V ホールド、色の PLL など)、伝送路 (雑音、ハム、ケーブルの反射) を
+  スライダーで変えられる (C ABI の `csrt_chain_set_param`)。
 
 ## 性能の目安
 
@@ -40,6 +43,7 @@
 | `native/slowpath/` | 受像機の遅いパス (Rust)。Python のプロトタイプから使う |
 | `native/link/` | リンクの送り手 (C だけ。エミュレータの機械に GPU も Rust も要らない) |
 | `native/tv/` | リンクの受け手 (窓のアプリ) |
+| `native/obs/` | OBS のフィルタ (C)、プリセットを作るスクリプト、GUI なしの確認用のホスト |
 | `tests/` | pytest の試験 (ngspice との比較を含む) |
 | `docs/PLAN.md` | 決定事項、根拠、ロードマップ、計測の記録 |
 
@@ -78,6 +82,18 @@ python -m compositesim golden
 `native/runtime/include/compositesim_rt.h` と `native/runtime/examples/emu_demo.c` を参照。
 ほかのコマンドとオプションは [`CLAUDE.md`](CLAUDE.md) の「コマンド」に一覧がある。
 
+### OBS のフィルタ (Windows)
+
+OBS Studio 32 と Visual Studio Build Tools (C++)、Rust が要る。
+
+```sh
+python native/obs/make_bundles.py                                   # プリセット (240p、240p 軽い版、480i、240p エンコーダ IC)
+powershell -ExecutionPolicy Bypass -File native/obs/build.ps1 -Install   # ビルドして %ProgramData%\obs-studio\plugins に入れる
+```
+
+OBS でソースを右クリック →「フィルタ」→ エフェクトフィルタの「コンポジット映像 (CompositeSim)」。表示は 2 フレーム遅れる
+(「低遅延」で 0 にできるが、OBS の描画のスレッドが GPU を待つ)。音声の同期オフセットで合わせる。
+
 ## 試験
 
 ```sh
@@ -103,7 +119,10 @@ C ABI (`CSRT_ABI_VERSION`、`csrt_abi_version()`) とバンドル (`manifest.jso
 - 受像機の定数は教科書的な値で、実機のテレビとは突き合わせていない。生成回路も特定の機種のものではない。
 - 計測した GPU は RTX 3090 Ti と Adreno (Snapdragon G3x Gen 2) だけ。内蔵 GPU、Linux・macOS、Metal、DX12 (DXC) は未確認。
 - モード L は生成側の非線形 (DG・DP など) を表さず (回路のままの鎖と PSNR 41〜56 dB)、480i に対応しない。
-- 伝送路・受像機の設定とタイミングはバンドルを書くときに決まり、実行中には変えられない。フレームごとにタイミングが変わる本体は扱えない。
+- タイミングと受像機の回路の形 (Y/C 分離、帯域) はバンドルを書くときに決まる。画質・受像機のループ・伝送路 (調整できる形の
+  バンドル) は実行中に変えられる。フレームごとにタイミングが変わる本体は扱えない。
+- OBS のフィルタは Windows (OBS 32.2.2、Vulkan の GPU) の SDR の映像でだけ確かめた。HDR の映像は SDR の面に描いてから
+  通す (OBS の変換に任せる。確かめていない)。
 - 表示は 1 フレーム遅れる (パイプラインの深さ 2 なら 2 フレーム)。表示の物理 (CRT の蛍光体など) は扱わない。
 
 ## ライセンス
