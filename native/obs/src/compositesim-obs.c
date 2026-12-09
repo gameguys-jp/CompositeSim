@@ -157,9 +157,12 @@ struct csf {
 	bool applied_valid;
 	unsigned frames, errors;
 
-	/* OSC: 今の設定 (cs_update・cs_destroy だけ)、受け手と一覧のつなぎ (g_osc) */
+	/* OSC: 今の設定と状態 (cs_update・cs_tick・cs_destroy だけが書く。状態はプロパティの画面が読む)、
+	 * 受け手と一覧のつなぎ (g_osc) */
 	bool osc_on, osc_remote;
 	int osc_port;
+	volatile int osc_state;
+	float osc_wait;
 	struct osc_rx *osc_rx;
 	struct csf *osc_next;
 };
@@ -279,9 +282,14 @@ static void reset_adjustments(obs_source_t *ctx)
  * 受けた値はフィルタの設定に書く (obs_source_update。映像のソースは次の tick で cs_update が呼ばれ、設定は保存される)。
  * 受け手のスレッドは g_osc を持ったまま書く。フィルタの destroy は g_osc を取って一覧から外すので、書く間は消えない。
  * OSC の設定 (osc・osc_port・osc_remote) は OSC からは変えない (cs_update が g_osc を取る)。
+ * ポートを開けなかった (ほかのプログラムが使っている) ときは、プロパティの画面に出し、video_tick が OSC_RETRY 秒ごとに
+ * 開き直す (記録は最初の 1 回だけ)。状態が変わったらプロパティの画面を作り直させる (obs_source_update_properties)。
  */
 
 #define OSC_PREFIX "/compositesim/"
+#define OSC_RETRY 2.0f
+
+enum { OSC_OFF, OSC_LISTEN, OSC_FAIL };
 
 struct osc_rx {
 	struct osc_rx *next;
@@ -545,11 +553,13 @@ static const char *osc_host(bool remote)
 	return remote ? "0.0.0.0" : "127.0.0.1";
 }
 
-static struct osc_rx *osc_open(int port, bool remote)
+/* quiet: 開けなくても記録しない (やり直し) */
+static struct osc_rx *osc_open(int port, bool remote, bool quiet)
 {
 	cs_sock_t s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
 	if (s == CS_BADSOCK) {
-		LOG(LOG_WARNING, "OSC: socket failed (%d)", cs_sockerr());
+		if (!quiet)
+			LOG(LOG_WARNING, "OSC: socket failed (%d)", cs_sockerr());
 		return NULL;
 	}
 	struct sockaddr_in a;
@@ -558,8 +568,9 @@ static struct osc_rx *osc_open(int port, bool remote)
 	a.sin_port = htons((unsigned short)port);
 	a.sin_addr.s_addr = htonl(remote ? INADDR_ANY : INADDR_LOOPBACK);
 	if (bind(s, (struct sockaddr *)&a, sizeof a) != 0) {
-		LOG(LOG_WARNING, "OSC: cannot listen on %s:%d (error %d; another program may use the port)", osc_host(remote),
-		    port, cs_sockerr());
+		if (!quiet)
+			LOG(LOG_WARNING, "OSC: cannot listen on %s:%d (error %d; another program may use the port)",
+			    osc_host(remote), port, cs_sockerr());
 		cs_closesocket(s);
 		return NULL;
 	}
@@ -598,16 +609,9 @@ static void osc_close(struct osc_rx *rx)
 	bfree(rx);
 }
 
-/* フィルタの OSC の設定を合わせる (cs_update・cs_destroy。g_osc を持たずに呼ぶ) */
-static void osc_sync(struct csf *f, bool on, int port, bool remote)
+/* 今の受け手から外す (使う人がいなくなれば止める。g_osc を持たずに呼ぶ) */
+static void osc_detach(struct csf *f)
 {
-	if (on == f->osc_on && (!on || (port == f->osc_port && remote == f->osc_remote)))
-		return;
-	f->osc_on = on;
-	f->osc_port = port;
-	f->osc_remote = remote;
-
-	/* 1. 今の受け手から外す (使う人がいなくなれば止める。同じポートで開き直す前に閉じる) */
 	struct osc_rx *drop = NULL;
 	cs_lock(&g_osc);
 	if (f->osc_rx) {
@@ -630,15 +634,16 @@ static void osc_sync(struct csf *f, bool on, int port, bool remote)
 	cs_unlock(&g_osc);
 	if (drop)
 		osc_close(drop);
-	if (!on)
-		return;
+}
 
-	/* 2. 同じ (ポート, 口) の受け手を使うか、開く */
+/* f の設定の (ポート, 口) の受け手を使うか、開く (g_osc を持たずに呼ぶ) */
+static void osc_attach(struct csf *f, bool quiet)
+{
 	cs_lock(&g_osc);
 	struct osc_rx *rx = g_osc_rx;
-	while (rx && (rx->port != port || rx->remote != remote))
+	while (rx && (rx->port != f->osc_port || rx->remote != f->osc_remote))
 		rx = rx->next;
-	if (!rx && (rx = osc_open(port, remote)) != NULL) {
+	if (!rx && (rx = osc_open(f->osc_port, f->osc_remote, quiet)) != NULL) {
 		rx->next = g_osc_rx;
 		g_osc_rx = rx;
 	}
@@ -649,6 +654,40 @@ static void osc_sync(struct csf *f, bool on, int port, bool remote)
 		g_osc_head = f;
 	}
 	cs_unlock(&g_osc);
+}
+
+static void osc_set_state(struct csf *f, int state)
+{
+	f->osc_wait = 0;
+	if (f->osc_state == state)
+		return;
+	f->osc_state = state;
+	obs_source_update_properties(f->ctx); /* 開いているプロパティの画面に状態を出す */
+}
+
+/* フィルタの OSC の設定を合わせる (cs_update。g_osc を持たずに呼ぶ) */
+static void osc_sync(struct csf *f, bool on, int port, bool remote)
+{
+	if (on == f->osc_on && (!on || (port == f->osc_port && remote == f->osc_remote)))
+		return;
+	f->osc_on = on;
+	f->osc_port = port;
+	f->osc_remote = remote;
+	osc_detach(f); /* 同じポートで開き直す前に閉じる */
+	if (on)
+		osc_attach(f, false);
+	osc_set_state(f, !on ? OSC_OFF : f->osc_rx ? OSC_LISTEN : OSC_FAIL);
+}
+
+/* 開けなかったポートを OSC_RETRY 秒ごとに開き直す (cs_tick) */
+static void osc_retry(struct csf *f, float seconds)
+{
+	if (f->osc_state != OSC_FAIL || (f->osc_wait += seconds) < OSC_RETRY)
+		return;
+	f->osc_wait = 0;
+	osc_attach(f, true);
+	if (f->osc_rx)
+		osc_set_state(f, OSC_LISTEN);
 }
 
 /* ---- 設定 ---- */
@@ -783,6 +822,14 @@ static obs_properties_t *cs_properties(void *data)
 	obs_properties_add_int(go, "osc_port", T_("Osc.Port"), 1024, 65535, 1);
 	obs_property_t *rm = obs_properties_add_bool(go, "osc_remote", T_("Osc.Remote"));
 	obs_property_set_long_description(rm, T_("Osc.Remote.Description"));
+	const struct csf *f = data;
+	if (f && f->osc_on) { /* 状態 (変わると osc_set_state が画面を作り直させる) */
+		const bool ok = f->osc_state == OSC_LISTEN;
+		obs_property_t *st =
+			obs_properties_add_text(go, "osc_status", T_(ok ? "Osc.Listening" : "Osc.Failed"), OBS_TEXT_INFO);
+		if (!ok)
+			obs_property_text_set_info_type(st, OBS_TEXT_INFO_WARNING);
+	}
 	obs_properties_add_text(go, "osc_help", T_("Osc.Help"), OBS_TEXT_INFO);
 	obs_properties_add_group(p, "osc", T_("Osc"), OBS_GROUP_CHECKABLE, go);
 	return p;
@@ -816,7 +863,7 @@ static void *cs_create(obs_data_t *settings, obs_source_t *source)
 static void cs_destroy(void *data)
 {
 	struct csf *f = data;
-	osc_sync(f, false, 0, false); /* 受け手が f に書かなくなる */
+	osc_detach(f); /* 受け手が f に書かなくなる (プロパティの画面は作り直させない) */
 	cs_lock(&f->lock);
 	f->want_gen++; /* 読み込み中の結果は捨てる */
 	f->want[0] = 0;
@@ -916,7 +963,7 @@ static void cs_tick(void *data, float seconds)
 {
 	struct csf *f = data;
 	f->processed = false;
-	UNUSED_PARAMETER(seconds);
+	osc_retry(f, seconds);
 }
 
 static enum gs_color_space cs_color_space(void *data, size_t count, const enum gs_color_space *preferred)

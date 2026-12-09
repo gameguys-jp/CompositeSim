@@ -137,15 +137,33 @@ def test_obs_filter_bars(plugin, tmp_path):
         assert len(k) and abs(e - 30 + k[0] + 0.5 - e) < 8, (i, k)
 
 
+def _free_port():
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
 def test_obs_osc(plugin, tmp_path):
     """OSC (UDP) で途中から色相 +90° と雑音 30 mV にする: 束の中の順に、フィルタの名前の宛先と 0〜1 の norm、ソースの
     名前の宛先 (明るさ 0.5)。ほかの宛先・ない名前 (色相 0)・ない項目は無視する。受けた値はフィルタの設定に残る。"""
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
-        s.bind(("127.0.0.1", 0))
-        port = s.getsockname()[1]
+    port = _free_port()
     out, (a, b) = _smoke(plugin, tmp_path / "o", "t", 8, "osc=true", f"osc_port={port}")
     assert f"OSC: listening on 127.0.0.1:{port}" in out and f"OSC: stopped 127.0.0.1:{port}" in out
+    assert "osc status: Listening\n" in out
     assert "OSC: ignored /compositesim/bogus (unknown setting)" in out
+    assert "settings hue=90.0 noise=30.0 brightness=0.5 killer=1" in out
+    _assert_changed(a, b)
+
+
+def test_obs_osc_port_busy(plugin, tmp_path):
+    """ポートをほかが使っていると開けず、プロパティの画面に出す (記録は 1 回)。空けば 2 秒ほどで開き直し、その後の OSC が効く。"""
+    port = _free_port()
+    out, (a, b) = _smoke(plugin, tmp_path / "busy", "t", 10, "osc=true", f"osc_port={port}", "osc_block=true")
+    st = [s for s in out.splitlines() if s.startswith("osc status:")]
+    assert len(st) == 2 and st[0].startswith("osc status: Cannot listen on this port"), st
+    assert st[1].startswith("osc status: Listening (after "), st
+    assert out.count(f"OSC: cannot listen on 127.0.0.1:{port}") == 1
+    assert f"OSC: listening on 127.0.0.1:{port}" in out
     assert "settings hue=90.0 noise=30.0 brightness=0.5 killer=1" in out
     _assert_changed(a, b)
 

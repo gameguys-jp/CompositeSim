@@ -9,7 +9,9 @@
  * 出力のフレームを OUT_PREFIX_a.ppm (SECONDS の半分、既定の設定)、OUT_PREFIX_b.ppm (最後、途中で色相 +90° と雑音
  * 30 mV に変えた後) に書く。フィルタの記録 ([compositesim] の行) と、最後の設定 (settings の行) を標準出力に出す。
  * osc=true osc_port=N を渡すと、途中の変更を設定ではなく OSC (127.0.0.1:N へ UDP) で送る (束、フィルタ名と
- * ソース名の宛先、norm、無視するべき宛先を含む。send_osc)。
+ * ソース名の宛先、norm、無視するべき宛先を含む。send_osc)。プロパティの OSC の状態を「osc status:」の行に出す。
+ * osc_block=true では、フィルタを作る前にそのポートをホストが使っておき (フィルタは開けない)、途中で空けて、
+ * フィルタが開き直す (状態が Listening になる) のを待ってから送る。
  * 実行は OBS の bin\64bit を PATH に入れて (obs.dll と依存の DLL)。
  */
 #include <obs.h>
@@ -148,6 +150,33 @@ static void send_osc(int port)
 	WSACleanup();
 }
 
+/* プロパティの画面の OSC の状態 (ないときは NULL) */
+static const char *osc_status(obs_source_t *flt, char *buf, size_t n)
+{
+	obs_properties_t *pr = obs_source_properties(flt);
+	obs_property_t *p = obs_properties_get(pr, "osc_status");
+	if (p)
+		snprintf(buf, n, "%s", obs_property_description(p));
+	obs_properties_destroy(pr);
+	return p ? buf : NULL;
+}
+
+/* ポートを使っておく (フィルタが開けないように) */
+static SOCKET block_port(int port)
+{
+	WSADATA wsa;
+	WSAStartup(MAKEWORD(2, 2), &wsa);
+	SOCKET s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+	struct sockaddr_in a;
+	memset(&a, 0, sizeof a);
+	a.sin_family = AF_INET;
+	a.sin_port = htons((u_short)port);
+	a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+	if (bind(s, (struct sockaddr *)&a, sizeof a) != 0)
+		printf("! block_port %d failed\n", port);
+	return s;
+}
+
 static obs_module_t *open_module(const char *dll, const char *data)
 {
 	obs_module_t *m = NULL;
@@ -215,7 +244,7 @@ int main(int argc, char **argv)
 	obs_data_release(is);
 	obs_data_t *fs = obs_data_create();
 	obs_data_set_string(fs, "preset", preset);
-	bool osc = false;
+	bool osc = false, osc_block = false;
 	int osc_port = 0;
 	for (int i = 7; i < argc; i++) { /* KEY=VALUE (true/false は真偽、aspect・osc_port は整数、ほかは小数) */
 		char key[256];
@@ -227,6 +256,8 @@ int main(int argc, char **argv)
 			obs_data_set_bool(fs, key, eq[1] == 't');
 			if (!strcmp(key, "osc"))
 				osc = eq[1] == 't';
+			if (!strcmp(key, "osc_block"))
+				osc_block = eq[1] == 't';
 		} else if (!strcmp(key, "aspect") || !strcmp(key, "osc_port")) {
 			obs_data_set_int(fs, key, atoi(eq + 1));
 			if (!strcmp(key, "osc_port"))
@@ -235,8 +266,12 @@ int main(int argc, char **argv)
 			obs_data_set_double(fs, key, atof(eq + 1));
 		}
 	}
+	SOCKET blocker = osc && osc_block && osc_port ? block_port(osc_port) : INVALID_SOCKET;
 	obs_source_t *flt = obs_source_create("compositesim_filter", "composite", fs, NULL);
 	obs_source_filter_add(src, flt);
+	char stbuf[1024];
+	if (osc)
+		printf("osc status: %s\n", osc_status(flt, stbuf, sizeof stbuf) ? stbuf : "(none)");
 	printf("filter %s: %ux%u\n", obs_source_get_display_name("compositesim_filter"), obs_source_get_width(src),
 	       obs_source_get_height(src));
 
@@ -261,6 +296,18 @@ int main(int argc, char **argv)
 		os_sleep_ms(50);
 		if (!changed && g_done[0]) {
 			if (osc && osc_port) {
+				if (blocker != INVALID_SOCKET) { /* 空けて、フィルタが開き直すのを待つ (OSC_RETRY 2 秒ごと) */
+					closesocket(blocker);
+					blocker = INVALID_SOCKET;
+					WSACleanup();
+					const uint64_t t1 = os_gettime_ns();
+					const char *st;
+					while ((!(st = osc_status(flt, stbuf, sizeof stbuf)) || strcmp(st, "Listening")) &&
+					       os_gettime_ns() - t1 < 5000000000ull)
+						os_sleep_ms(100);
+					printf("osc status: %s (after %.1f s)\n", st ? st : "(none)",
+					       (os_gettime_ns() - t1) * 1e-9);
+				}
 				send_osc(osc_port);
 			} else {
 				obs_data_set_double(fs, "hue", 90.0);
