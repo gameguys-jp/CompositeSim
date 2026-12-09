@@ -186,8 +186,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
     `/out:(Join-Path …)` と書くと式が評価されない (変数に入れてから `"/out:$x"`)。
   - GUI なしの確認: `native/obs/build/obs_smoke.exe OBS_DIR PLUGIN_DIR IMAGE OUT_PREFIX [PRESET] [SECONDS] [KEY=VALUE …]`
     (build.ps1 が作る。PATH に OBS の `bin\64bit` を足し、そこを作業のディレクトリにして実行する。画像のソースにフィルタを
-    かけ、途中と最後の出力を `OUT_PREFIX_a.ppm`・`_b.ppm` に書く。途中で色相 +90° と雑音 30 mV にする)。
-    試験は `python -m pytest -q tests/test_obs.py` (30 秒ほど。OBS と `native/obs/deps` がなければスキップ)。
+    かけ、途中と最後の出力を `OUT_PREFIX_a.ppm`・`_b.ppm` に書く。途中で色相 +90° と雑音 30 mV にする。`osc=true osc_port=N`
+    でその変更を OSC で送る)。試験は `python -m pytest -q tests/test_obs.py` (1 分ほど。OBS と `native/obs/deps` がなければスキップ)。
   - OBS の生の映像の出力 (raw video callback) は VIDEO_FORMAT_RGBA を頼んでもメモリ上は BGRA だった (ホストは BGRA を頼んで入れ替える)。
 
 ## コードの規約 (全モジュール共通)
@@ -617,6 +617,10 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   - プラグインの UI の範囲と既定は `PD` の表 (範囲は `params::DEFS` の中、既定は `ReceiverConfig`・`ChannelConfig` の既定)。
     パラメータの名前を変えたら `PD` と data/locale もそろえる。
   - `compositesim_rt.dll` はプラグインの DLL と同じ場所に置く (OBS の `os_dlopen` が DLL の場所から依存を探す)。
+  - 外部からの操作 (OSC、UDP。PLAN §13.5): 受けた値はフィルタの設定に書く (`obs_source_update`)。受け手のスレッドは大域の
+    ロック `g_osc` を持ったまま書き、`cs_destroy` は `osc_sync` で同じロックを取って外す。OSC の設定 (`osc`・`osc_port`・
+    `osc_remote`) を OSC から変えられるようにしない (`cs_update` が `g_osc` を取る)。設定の名前を足したら `osc_message` と
+    data/locale の `Osc.Help` の一覧もそろえる。
 - 試験用の `native_rt.ref1_run(pixels=…)` で、Ref-1 の生成側にフレームごとの画素 (RGBA8) を渡せる。
 - 480i の Ref-1 はフレームのサンプル数 mod 8 = 4 で、副搬送波と変調器の表の相が処理ごとに 4 進む。n mod P ≠ 0 のときだけ
   変調器のカーネルが処理の先頭の相 FP[0] を足す (Ref-2 と同じ `FramePhase`、相の法 8。束縛はバッファの最後)。タイミングの

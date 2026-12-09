@@ -15,34 +15,60 @@
  *
  * 鎖の読み込み (シェーダを作る。数秒) は別のスレッドで行い、その間は元の映像をそのまま出す。
  * パラメータは csrt_chain_set_param で次のフレームから効く (伝送路の項目は、調整できる形で書き出したバンドルだけ)。
+ * 設定は外から OSC (UDP) でも変えられる (下の「外部からの操作」)。
  */
 #include <obs-module.h>
 #include <graphics/vec4.h>
 #include <util/dstr.h>
 #include <util/platform.h>
 
+#include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "compositesim_rt.h"
 
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
+#include <winsock2.h>
 #include <windows.h>
 typedef SRWLOCK cs_lock_t;
 typedef HANDLE cs_thread_t;
+#define CS_LOCK_INIT SRWLOCK_INIT
 #define cs_lock_init(l) InitializeSRWLock(l)
 #define cs_lock(l) AcquireSRWLockExclusive(l)
 #define cs_unlock(l) ReleaseSRWLockExclusive(l)
 #define cs_lock_free(l) ((void)(l))
+typedef SOCKET cs_sock_t;
+#define CS_BADSOCK INVALID_SOCKET
+#define cs_closesocket closesocket
+#define cs_sockerr() WSAGetLastError()
+typedef volatile LONG cs_flag_t;
+#define cs_flag_set(p) InterlockedExchange((p), 1)
+#define cs_flag_get(p) InterlockedCompareExchange((p), 0, 0)
 #else
+#include <arpa/inet.h>
+#include <errno.h>
+#include <netinet/in.h>
 #include <pthread.h>
+#include <sys/select.h>
+#include <sys/socket.h>
+#include <unistd.h>
 typedef pthread_mutex_t cs_lock_t;
 typedef pthread_t cs_thread_t;
+#define CS_LOCK_INIT PTHREAD_MUTEX_INITIALIZER
 #define cs_lock_init(l) pthread_mutex_init(l, NULL)
 #define cs_lock(l) pthread_mutex_lock(l)
 #define cs_unlock(l) pthread_mutex_unlock(l)
 #define cs_lock_free(l) pthread_mutex_destroy(l)
+typedef int cs_sock_t;
+#define CS_BADSOCK (-1)
+#define cs_closesocket close
+#define cs_sockerr() errno
+typedef volatile int cs_flag_t;
+#define cs_flag_set(p) __atomic_store_n((p), 1, __ATOMIC_SEQ_CST)
+#define cs_flag_get(p) __atomic_load_n((p), __ATOMIC_SEQ_CST)
 #endif
 
 OBS_DECLARE_MODULE()
@@ -130,6 +156,12 @@ struct csf {
 	double applied[NP];
 	bool applied_valid;
 	unsigned frames, errors;
+
+	/* OSC: 今の設定 (cs_update・cs_destroy だけ)、受け手と一覧のつなぎ (g_osc) */
+	bool osc_on, osc_remote;
+	int osc_port;
+	struct osc_rx *osc_rx;
+	struct csf *osc_next;
 };
 
 /* ---- 鎖の読み込み (別のスレッド) ---- */
@@ -224,6 +256,401 @@ static char *preset_path(const char *name)
 	return p;
 }
 
+/* 調整 (PD の項目) を既定に戻す (UI のボタンと OSC の reset) */
+static void reset_adjustments(obs_source_t *ctx)
+{
+	obs_data_t *s = obs_source_get_settings(ctx);
+	for (size_t i = 0; i < NP; i++)
+		obs_data_unset_user_value(s, PD[i].key);
+	obs_source_update(ctx, s);
+	obs_data_release(s);
+}
+
+/* ---- 外部からの操作 (OSC、UDP) ----
+ *
+ * 設定で OSC を受けるようにしたフィルタは、(ポート, 受ける口) ごとの受け手 (osc_rx、スレッド 1 つ) を共有する。
+ * 受ける口は同じ PC (127.0.0.1) か、すべてのネットワークの口 (osc_remote)。
+ * 宛先:
+ *   /compositesim/<項目> 値           その受け手を使うすべてのフィルタ
+ *   /compositesim/<名前>/<項目> 値    名前がフィルタの名前か、フィルタをかけたソースの名前と同じフィルタ
+ *   末尾に /norm                      値 0〜1 を UI の範囲 (lo〜hi) に直す (真偽は 0.5 以上で真)
+ * 項目は設定の名前 (PD の key、preset、aspect、low_latency、gaps) と reset (引数なしでよい。調整を既定に戻す)。
+ * 値は最初の引数 (i・h・f・d・T・F・s)。束 (#bundle) は中を順に処理する (時刻は見ない)。パターン (* など) は使えない。
+ * 受けた値はフィルタの設定に書く (obs_source_update。映像のソースは次の tick で cs_update が呼ばれ、設定は保存される)。
+ * 受け手のスレッドは g_osc を持ったまま書く。フィルタの destroy は g_osc を取って一覧から外すので、書く間は消えない。
+ * OSC の設定 (osc・osc_port・osc_remote) は OSC からは変えない (cs_update が g_osc を取る)。
+ */
+
+#define OSC_PREFIX "/compositesim/"
+
+struct osc_rx {
+	struct osc_rx *next;
+	int port;
+	bool remote;
+	int users; /* 使っているフィルタの数 (g_osc) */
+	cs_sock_t sock;
+	cs_thread_t th;
+	cs_flag_t stop;
+};
+
+static cs_lock_t g_osc = CS_LOCK_INIT;
+static struct osc_rx *g_osc_rx; /* 受け手の一覧 (g_osc) */
+static struct csf *g_osc_head;  /* OSC を受けるフィルタの一覧 (g_osc) */
+static int g_osc_warned;        /* 分からない宛先を記録した数 (g_osc) */
+#ifdef _WIN32
+static bool g_wsa;
+#endif
+
+static uint32_t be32(const uint8_t *p)
+{
+	return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3];
+}
+
+static uint64_t be64(const uint8_t *p)
+{
+	return (uint64_t)be32(p) << 32 | be32(p + 4);
+}
+
+/* OSC の文字列 (0 で終わり、4 バイトにそろえる)。p + *o から読んで *o を進める。壊れていれば NULL */
+static const char *osc_string(const uint8_t *p, size_t n, size_t *o)
+{
+	size_t i = *o, j = i;
+	while (j < n && p[j])
+		j++;
+	if (j >= n)
+		return NULL;
+	*o = (j + 4) & ~(size_t)3;
+	return *o <= n ? (const char *)p + i : NULL;
+}
+
+struct osc_val {
+	bool has, is_str;
+	double num;
+	const char *str;
+};
+
+/* 型の並び (",f" など) と最初の引数。o は型の並びの位置 */
+static struct osc_val osc_first_arg(const uint8_t *p, size_t n, size_t o)
+{
+	struct osc_val v = {0};
+	const char *tags = o < n ? osc_string(p, n, &o) : NULL;
+	if (!tags || tags[0] != ',')
+		return v;
+	uint32_t u;
+	uint64_t w;
+	float fv;
+	double dv;
+	switch (tags[1]) {
+	case 'i':
+		if ((v.has = o + 4 <= n))
+			v.num = (int32_t)be32(p + o);
+		break;
+	case 'h':
+		if ((v.has = o + 8 <= n))
+			v.num = (double)(int64_t)be64(p + o);
+		break;
+	case 'f':
+		if ((v.has = o + 4 <= n)) {
+			u = be32(p + o);
+			memcpy(&fv, &u, 4);
+			v.num = fv;
+		}
+		break;
+	case 'd':
+		if ((v.has = o + 8 <= n)) {
+			w = be64(p + o);
+			memcpy(&dv, &w, 8);
+			v.num = dv;
+		}
+		break;
+	case 'T':
+		v.has = true;
+		v.num = 1;
+		break;
+	case 'F':
+		v.has = true;
+		v.num = 0;
+		break;
+	case 's':
+	case 'S':
+		if ((v.str = osc_string(p, n, &o)) != NULL) {
+			v.has = v.is_str = true;
+			v.num = !strcmp(v.str, "true") ? 1.0 : atof(v.str);
+		}
+		break;
+	}
+	if (v.has && !isfinite(v.num))
+		v.has = false;
+	return v;
+}
+
+static const struct pdef *find_pd(const char *key)
+{
+	for (size_t i = 0; i < NP; i++)
+		if (!strcmp(PD[i].key, key))
+			return &PD[i];
+	return NULL;
+}
+
+static void osc_unknown(const char *addr, const char *why)
+{
+	if (g_osc_warned < 20) {
+		g_osc_warned++;
+		LOG(LOG_INFO, "OSC: ignored %s (%s)", addr, why);
+	}
+}
+
+static bool osc_name_match(struct csf *f, const char *name)
+{
+	const char *fn = obs_source_get_name(f->ctx);
+	if (fn && !strcmp(fn, name))
+		return true;
+	obs_source_t *par = obs_filter_get_parent(f->ctx);
+	const char *pn = par ? obs_source_get_name(par) : NULL;
+	return pn && !strcmp(pn, name);
+}
+
+static double clamp(double x, double lo, double hi)
+{
+	return x < lo ? lo : x > hi ? hi : x;
+}
+
+/* 1 つのメッセージ (g_osc を持って呼ぶ) */
+static void osc_message(struct osc_rx *rx, const char *addr, struct osc_val v)
+{
+	const size_t np = strlen(OSC_PREFIX);
+	if (strncmp(addr, OSC_PREFIX, np) != 0)
+		return;
+	char buf[512];
+	snprintf(buf, sizeof buf, "%s", addr + np);
+	char *seg[4];
+	int ns = 0;
+	for (char *s = buf;;) {
+		if (ns == 4) {
+			osc_unknown(addr, "too many parts");
+			return;
+		}
+		seg[ns++] = s;
+		char *sl = strchr(s, '/');
+		if (!sl)
+			break;
+		*sl = 0;
+		s = sl + 1;
+	}
+	const bool norm = ns >= 2 && !strcmp(seg[ns - 1], "norm");
+	if (norm)
+		ns--;
+	if (ns > 2 || !seg[ns - 1][0] || (ns == 2 && !seg[0][0])) {
+		osc_unknown(addr, "address");
+		return;
+	}
+	const char *name = ns == 2 ? seg[0] : NULL, *key = seg[ns - 1];
+
+	obs_data_t *d = NULL;
+	const bool reset = !strcmp(key, "reset");
+	const struct pdef *pd = find_pd(key);
+	if (!reset && !v.has) {
+		osc_unknown(addr, "no value");
+		return;
+	}
+	if (reset) {
+		d = NULL; /* 値は見ない */
+	} else if (pd) {
+		d = obs_data_create();
+		if (pd->kind == K_BOOL)
+			obs_data_set_bool(d, key, norm ? v.num >= 0.5 : v.num != 0);
+		else
+			obs_data_set_double(d, key, clamp(norm ? pd->lo + clamp(v.num, 0, 1) * (pd->hi - pd->lo) : v.num, pd->lo, pd->hi));
+	} else if (!strcmp(key, "preset") && v.is_str) {
+		d = obs_data_create();
+		obs_data_set_string(d, key, v.str);
+	} else if (!strcmp(key, "aspect")) {
+		d = obs_data_create();
+		obs_data_set_int(d, key, (long long)clamp(floor((norm ? 2 * v.num : v.num) + 0.5), ASPECT_STRETCH, ASPECT_FIT));
+	} else if (!strcmp(key, "low_latency") || !strcmp(key, "gaps")) {
+		d = obs_data_create();
+		obs_data_set_bool(d, key, norm ? v.num >= 0.5 : v.num != 0);
+	} else {
+		osc_unknown(addr, "unknown setting");
+		return;
+	}
+	for (struct csf *f = g_osc_head; f; f = f->osc_next) {
+		if (f->osc_rx != rx || (name && !osc_name_match(f, name)))
+			continue;
+		if (reset)
+			reset_adjustments(f->ctx);
+		else
+			obs_source_update(f->ctx, d);
+	}
+	obs_data_release(d);
+}
+
+/* 1 つのパケット (メッセージか束。g_osc を持って呼ぶ) */
+static void osc_packet(struct osc_rx *rx, const uint8_t *p, size_t n, int depth)
+{
+	if (n >= 16 && !memcmp(p, "#bundle", 8)) {
+		if (depth >= 4)
+			return;
+		for (size_t o = 16; o + 4 <= n;) {
+			const size_t len = be32(p + o);
+			o += 4;
+			if (len > n - o || len % 4)
+				return;
+			osc_packet(rx, p + o, len, depth + 1);
+			o += len;
+		}
+		return;
+	}
+	size_t o = 0;
+	const char *addr = osc_string(p, n, &o);
+	if (addr && addr[0] == '/')
+		osc_message(rx, addr, osc_first_arg(p, n, o));
+}
+
+static void *osc_main(void *data)
+{
+	struct osc_rx *rx = data;
+	uint8_t *buf = bmalloc(65536);
+	while (!cs_flag_get(&rx->stop)) {
+		fd_set rd;
+		FD_ZERO(&rd);
+		FD_SET(rx->sock, &rd);
+		struct timeval tv = {0, 50000}; /* 止めるときに待つ長さの上限 */
+		const int r = select((int)rx->sock + 1, &rd, NULL, NULL, &tv);
+		if (r < 0)
+			os_sleep_ms(50);
+		if (r <= 0)
+			continue;
+		const int n = recv(rx->sock, (char *)buf, 65536, 0);
+		if (n <= 0)
+			continue; /* Windows は ICMP の到達不能でも失敗を返す */
+		cs_lock(&g_osc);
+		osc_packet(rx, buf, (size_t)n, 0);
+		cs_unlock(&g_osc);
+	}
+	bfree(buf);
+	return NULL;
+}
+
+#ifdef _WIN32
+static DWORD WINAPI osc_thread(LPVOID data)
+{
+	osc_main(data);
+	return 0;
+}
+#endif
+
+static const char *osc_host(bool remote)
+{
+	return remote ? "0.0.0.0" : "127.0.0.1";
+}
+
+static struct osc_rx *osc_open(int port, bool remote)
+{
+	cs_sock_t s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+	if (s == CS_BADSOCK) {
+		LOG(LOG_WARNING, "OSC: socket failed (%d)", cs_sockerr());
+		return NULL;
+	}
+	struct sockaddr_in a;
+	memset(&a, 0, sizeof a);
+	a.sin_family = AF_INET;
+	a.sin_port = htons((unsigned short)port);
+	a.sin_addr.s_addr = htonl(remote ? INADDR_ANY : INADDR_LOOPBACK);
+	if (bind(s, (struct sockaddr *)&a, sizeof a) != 0) {
+		LOG(LOG_WARNING, "OSC: cannot listen on %s:%d (error %d; another program may use the port)", osc_host(remote),
+		    port, cs_sockerr());
+		cs_closesocket(s);
+		return NULL;
+	}
+	struct osc_rx *rx = bzalloc(sizeof *rx);
+	rx->port = port;
+	rx->remote = remote;
+	rx->sock = s;
+#ifdef _WIN32
+	rx->th = CreateThread(NULL, 0, osc_thread, rx, 0, NULL);
+	const bool ok = rx->th != NULL;
+#else
+	const bool ok = pthread_create(&rx->th, NULL, osc_main, rx) == 0;
+#endif
+	if (!ok) {
+		LOG(LOG_WARNING, "OSC: thread failed");
+		cs_closesocket(s);
+		bfree(rx);
+		return NULL;
+	}
+	LOG(LOG_INFO, "OSC: listening on %s:%d", osc_host(remote), port);
+	return rx;
+}
+
+/* 受け手を止めて捨てる (g_osc を持たずに呼ぶ。一覧からは外してある) */
+static void osc_close(struct osc_rx *rx)
+{
+	cs_flag_set(&rx->stop);
+#ifdef _WIN32
+	WaitForSingleObject(rx->th, INFINITE);
+	CloseHandle(rx->th);
+#else
+	pthread_join(rx->th, NULL);
+#endif
+	cs_closesocket(rx->sock);
+	LOG(LOG_INFO, "OSC: stopped %s:%d", osc_host(rx->remote), rx->port);
+	bfree(rx);
+}
+
+/* フィルタの OSC の設定を合わせる (cs_update・cs_destroy。g_osc を持たずに呼ぶ) */
+static void osc_sync(struct csf *f, bool on, int port, bool remote)
+{
+	if (on == f->osc_on && (!on || (port == f->osc_port && remote == f->osc_remote)))
+		return;
+	f->osc_on = on;
+	f->osc_port = port;
+	f->osc_remote = remote;
+
+	/* 1. 今の受け手から外す (使う人がいなくなれば止める。同じポートで開き直す前に閉じる) */
+	struct osc_rx *drop = NULL;
+	cs_lock(&g_osc);
+	if (f->osc_rx) {
+		for (struct csf **pp = &g_osc_head; *pp; pp = &(*pp)->osc_next)
+			if (*pp == f) {
+				*pp = f->osc_next;
+				break;
+			}
+		if (--f->osc_rx->users == 0) {
+			for (struct osc_rx **pp = &g_osc_rx; *pp; pp = &(*pp)->next)
+				if (*pp == f->osc_rx) {
+					*pp = f->osc_rx->next;
+					break;
+				}
+			drop = f->osc_rx;
+		}
+		f->osc_rx = NULL;
+		f->osc_next = NULL;
+	}
+	cs_unlock(&g_osc);
+	if (drop)
+		osc_close(drop);
+	if (!on)
+		return;
+
+	/* 2. 同じ (ポート, 口) の受け手を使うか、開く */
+	cs_lock(&g_osc);
+	struct osc_rx *rx = g_osc_rx;
+	while (rx && (rx->port != port || rx->remote != remote))
+		rx = rx->next;
+	if (!rx && (rx = osc_open(port, remote)) != NULL) {
+		rx->next = g_osc_rx;
+		g_osc_rx = rx;
+	}
+	if (rx) {
+		rx->users++;
+		f->osc_rx = rx;
+		f->osc_next = g_osc_head;
+		g_osc_head = f;
+	}
+	cs_unlock(&g_osc);
+}
+
 /* ---- 設定 ---- */
 
 static const char *cs_name(void *unused)
@@ -238,6 +665,9 @@ static void cs_defaults(obs_data_t *s)
 	obs_data_set_default_int(s, "aspect", ASPECT_STRETCH);
 	obs_data_set_default_bool(s, "low_latency", false);
 	obs_data_set_default_bool(s, "gaps", false);
+	obs_data_set_default_bool(s, "osc", false);
+	obs_data_set_default_int(s, "osc_port", 9000);
+	obs_data_set_default_bool(s, "osc_remote", false);
 	for (size_t i = 0; i < NP; i++) {
 		if (PD[i].kind == K_BOOL)
 			obs_data_set_default_bool(s, PD[i].key, PD[i].def != 0);
@@ -268,6 +698,8 @@ static void cs_update(void *data, obs_data_t *s)
 		bfree(path);
 	}
 	cs_unlock(&f->lock);
+
+	osc_sync(f, obs_data_get_bool(s, "osc"), (int)obs_data_get_int(s, "osc_port"), obs_data_get_bool(s, "osc_remote"));
 }
 
 static bool reset_clicked(obs_properties_t *props, obs_property_t *p, void *data)
@@ -275,11 +707,7 @@ static bool reset_clicked(obs_properties_t *props, obs_property_t *p, void *data
 	struct csf *f = data;
 	if (!f)
 		return false;
-	obs_data_t *s = obs_source_get_settings(f->ctx);
-	for (size_t i = 0; i < NP; i++)
-		obs_data_unset_user_value(s, PD[i].key);
-	obs_source_update(f->ctx, s);
-	obs_data_release(s);
+	reset_adjustments(f->ctx);
 	UNUSED_PARAMETER(props);
 	UNUSED_PARAMETER(p);
 	return true;
@@ -349,6 +777,14 @@ static obs_properties_t *cs_properties(void *data)
 			obs_property_set_long_description(gr, T_("G.Channel.Description"));
 	}
 	obs_properties_add_button2(p, "reset", T_("Reset"), reset_clicked, data);
+
+	/* 外部からの操作 (見出しのチェックが設定の osc) */
+	obs_properties_t *go = obs_properties_create();
+	obs_properties_add_int(go, "osc_port", T_("Osc.Port"), 1024, 65535, 1);
+	obs_property_t *rm = obs_properties_add_bool(go, "osc_remote", T_("Osc.Remote"));
+	obs_property_set_long_description(rm, T_("Osc.Remote.Description"));
+	obs_properties_add_text(go, "osc_help", T_("Osc.Help"), OBS_TEXT_INFO);
+	obs_properties_add_group(p, "osc", T_("Osc"), OBS_GROUP_CHECKABLE, go);
 	return p;
 }
 
@@ -380,6 +816,7 @@ static void *cs_create(obs_data_t *settings, obs_source_t *source)
 static void cs_destroy(void *data)
 {
 	struct csf *f = data;
+	osc_sync(f, false, 0, false); /* 受け手が f に書かなくなる */
 	cs_lock(&f->lock);
 	f->want_gen++; /* 読み込み中の結果は捨てる */
 	f->want[0] = 0;
@@ -787,8 +1224,31 @@ bool obs_module_load(void)
 		LOG(LOG_ERROR, "compositesim_rt.dll ABI %u, expected %u", csrt_abi_version(), CSRT_ABI_VERSION);
 		return false;
 	}
+#ifdef _WIN32
+	WSADATA wsa;
+	g_wsa = WSAStartup(MAKEWORD(2, 2), &wsa) == 0;
+#endif
 	obs_register_source(&cs_filter);
 	return true;
+}
+
+void obs_module_unload(void)
+{
+	/* フィルタはすべて捨てられている (残っていれば止めるだけ) */
+	cs_lock(&g_osc);
+	struct osc_rx *rx = g_osc_rx;
+	g_osc_rx = NULL;
+	g_osc_head = NULL;
+	cs_unlock(&g_osc);
+	while (rx) {
+		struct osc_rx *next = rx->next;
+		osc_close(rx);
+		rx = next;
+	}
+#ifdef _WIN32
+	if (g_wsa)
+		WSACleanup();
+#endif
 }
 
 const char *obs_module_description(void)

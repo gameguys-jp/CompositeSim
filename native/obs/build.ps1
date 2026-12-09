@@ -72,11 +72,11 @@ $obj = Join-Path $build "obj"
 New-Item -ItemType Directory -Force $obj | Out-Null
 cl /nologo /O2 /W3 /utf-8 /std:c11 /LD /I "$src\libobs" /I "$root\include" /I "$rt\include" `
     "$root\src\compositesim-obs.c" "/Fo$obj\\" "/Fe$build\compositesim.dll" `
-    /link $obsLib "$rt\target\release\compositesim_rt.dll.lib"
+    /link $obsLib "$rt\target\release\compositesim_rt.dll.lib" ws2_32.lib
 Assert-Ok "プラグインのビルド"
 # GUI なしの確認用のホスト (tests/test_obs.py)
 cl /nologo /O2 /W3 /utf-8 /std:c11 /I "$src\libobs" /I "$root\include" "$root\test\obs_smoke.c" "/Fo$obj\\" `
-    "/Fe$build\obs_smoke.exe" /link $obsLib
+    "/Fe$build\obs_smoke.exe" /link $obsLib ws2_32.lib
 Assert-Ok "確認用のホストのビルド"
 
 # プラグインの形

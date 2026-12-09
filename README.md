@@ -24,7 +24,7 @@
   画素だけを TCP で送って別の PC で鎖全体を回す「リンク」(`native/link` → `native/tv`)。
 - **OBS のフィルタ** (`native/obs`): 既存の映像 (OBS のソース) に鎖をかける。生成側は DAC を広げた回路 (横 768 ドット・
   各色 8 ビット)、240p と 480i。画質、受像機のループ (H・V ホールド、色の PLL など)、伝送路 (雑音、ハム、ケーブルの反射) を
-  スライダーで変えられる (C ABI の `csrt_chain_set_param`)。
+  スライダーで変えられる (C ABI の `csrt_chain_set_param`)。OSC で外からも操作できる。
 
 ## 性能の目安
 
@@ -93,6 +93,18 @@ powershell -ExecutionPolicy Bypass -File native/obs/build.ps1 -Install   # ビ�
 
 OBS でソースを右クリック →「フィルタ」→ エフェクトフィルタの「コンポジット映像 (CompositeSim)」。表示は 2 フレーム遅れる
 (「低遅延」で 0 にできるが、OBS の描画のスレッドが GPU を待つ)。音声の同期オフセットで合わせる。
+
+設定の「外部からの操作を受ける (OSC)」を入れると、OSC (UDP、既定のポート 9000) で設定を変えられる:
+
+```
+/compositesim/hue 30.0              OSC を受けるすべてのフィルタの色相を 30°
+/compositesim/ゲーム画面/noise 50   ソース (かフィルタ) の名前が「ゲーム画面」のものの雑音を 50 mV
+/compositesim/v_free/norm 0.4       0〜1 をスライダーの範囲に直す
+/compositesim/preset "480i"         回路を変える (読み込みの間は元の映像)
+/compositesim/reset                 調整を元に戻す
+```
+
+項目の名前はプロパティの画面に一覧がある (設定の名前と同じ。OBS の WebSocket の `SetSourceFilterSettings` でも同じ名前で変えられる)。
 
 ## 試験
 

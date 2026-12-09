@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import socket
 import subprocess
 import sys
 from pathlib import Path
@@ -93,33 +94,60 @@ def test_obs_passthrough(plugin, tmp_path):
     assert np.array_equal(a, plugin[2].astype(float))
 
 
+XS = [int((i + 0.5) * 1920 / 7) for i in range(7)]
+BAND = slice(300, 800)
+
+
+def _bar_uv(img):
+    return _uv([img[BAND, x - 40 : x + 40].mean(axis=(0, 1)) for x in XS])
+
+
+def _assert_changed(a, b):
+    """途中で色相 +90° と雑音 30 mV にした: 色が回って揺れる。"""
+    _, ua, va = _bar_uv(a)
+    _, ub, vb = _bar_uv(b)
+    # 回した色の一部は RGB の範囲を出て切られるので、角度はバーごとに 75〜107° になる (向きは受像機の色相の規約)
+    rot = np.abs(np.degrees(np.angle((ub[1:] + 1j * vb[1:]) / (ua[1:] + 1j * va[1:]))))
+    assert abs(np.median(rot) - 90) < 5 and np.all(np.abs(rot - 90) < 25)
+    assert b[BAND].std(axis=0).mean() > a[BAND].std(axis=0).mean() + 1  # 雑音
+
+
 def test_obs_filter_bars(plugin, tmp_path):
     """フィルタの出力: 回路の選択肢と UI の項目、カラーバーの色 (色相 5° 以内、色の濃さ 15 % 以内、輝度 8/255 以内)、
     途中で色相 +90° と雑音を足すと色が回って揺れる。"""
     out, (a, b) = _smoke(plugin, tmp_path / "f", "t", 8)
-    assert 'presets: t="t"' in out and "properties 8" in out and "chain: pixels 768x240 (8 bit), display 960x480, 240p" in out
-    xs = [int((i + 0.5) * 1920 / 7) for i in range(7)]
-    band = slice(300, 800)
-    ya, ua, va = _uv([a[band, x - 40 : x + 40].mean(axis=(0, 1)) for x in xs])
-    yb, ub, vb = _uv([b[band, x - 40 : x + 40].mean(axis=(0, 1)) for x in xs])
+    assert 'presets: t="t"' in out and "properties 9" in out and "chain: pixels 768x240 (8 bit), display 960x480, 240p" in out
+    assert "OSC:" not in out  # 既定は受けない
+    ya, ua, va = _bar_uv(a)
     y0, u0, v0 = _uv(BARS)
     assert np.abs(ya - y0).max() < 8
     sat = np.hypot(u0, v0)[1:]
     assert np.all(np.abs(np.hypot(ua, va)[1:] / sat - 1) < 0.15)
     dh = np.angle((ua[1:] + 1j * va[1:]) / (u0[1:] + 1j * v0[1:]))
     assert np.degrees(np.abs(dh)).max() < 5
-    # 回した色の一部は RGB の範囲を出て切られるので、角度はバーごとに 75〜107° になる (向きは受像機の色相の規約)
-    rot = np.abs(np.degrees(np.angle((ub[1:] + 1j * vb[1:]) / (ua[1:] + 1j * va[1:]))))
-    assert abs(np.median(rot) - 90) < 5 and np.all(np.abs(rot - 90) < 25)
-    assert b[band].std(axis=0).mean() > a[band].std(axis=0).mean() + 1  # 雑音
+    _assert_changed(a, b)
+    assert "settings hue=90.0 noise=30.0 brightness=0.0 killer=1" in out
     # バーの境 (青の成分が 191 ↔ 0 で切り替わる) の位置は元の画像と 8 px 以内 (表示の窓が生成回路の遅れにそろっている)
-    v = a[band, :, 2].mean(axis=0)
+    v = a[BAND, :, 2].mean(axis=0)
     for i in range(1, 7):
         e = i * 1920 // 7
         seg = v[e - 30 : e + 30]
         mid = (seg[:8].mean() + seg[-8:].mean()) / 2
         k = np.nonzero(np.diff(np.sign(seg - mid)))[0]
         assert len(k) and abs(e - 30 + k[0] + 0.5 - e) < 8, (i, k)
+
+
+def test_obs_osc(plugin, tmp_path):
+    """OSC (UDP) で途中から色相 +90° と雑音 30 mV にする: 束の中の順に、フィルタの名前の宛先と 0〜1 の norm、ソースの
+    名前の宛先 (明るさ 0.5)。ほかの宛先・ない名前 (色相 0)・ない項目は無視する。受けた値はフィルタの設定に残る。"""
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    out, (a, b) = _smoke(plugin, tmp_path / "o", "t", 8, "osc=true", f"osc_port={port}")
+    assert f"OSC: listening on 127.0.0.1:{port}" in out and f"OSC: stopped 127.0.0.1:{port}" in out
+    assert "OSC: ignored /compositesim/bogus (unknown setting)" in out
+    assert "settings hue=90.0 noise=30.0 brightness=0.5 killer=1" in out
+    _assert_changed(a, b)
 
 
 def test_obs_crop_low_latency(plugin, tmp_path):
